@@ -53,7 +53,7 @@ fn tier_price_label(tier: &str) -> &'static str {
 /// Upgrade a customer's tier in Redis. Updates both tier:{customer_id}
 /// and the account JSON in apikey:{api_key}.
 pub async fn upgrade_tier(
-    conn: &mut redis::aio::MultiplexedConnection,
+    conn: &mut redis::aio::ConnectionManager,
     customer_id: &str,
     new_tier: Tier,
 ) -> Result<(), HeraldError> {

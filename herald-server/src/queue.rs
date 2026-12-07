@@ -62,7 +62,7 @@ fn notify_channel(customer_id: &str, endpoint: &str) -> String {
 
 /// Check if a fingerprint already exists (deduplication).
 pub async fn check_dedup(
-    conn: &mut redis::aio::MultiplexedConnection,
+    conn: &mut redis::aio::ConnectionManager,
     customer_id: &str,
     endpoint: &str,
     fp: &str,
@@ -73,7 +73,7 @@ pub async fn check_dedup(
 
 /// Check and increment rate limit. Returns true if within limit.
 pub async fn check_rate_limit(
-    conn: &mut redis::aio::MultiplexedConnection,
+    conn: &mut redis::aio::ConnectionManager,
     customer_id: &str,
     max_per_day: u64,
 ) -> Result<bool, HeraldError> {
@@ -88,7 +88,7 @@ pub async fn check_rate_limit(
 
 /// Check queue depth against limit.
 pub async fn check_queue_depth(
-    conn: &mut redis::aio::MultiplexedConnection,
+    conn: &mut redis::aio::ConnectionManager,
     customer_id: &str,
     endpoint: &str,
     max_depth: u64,
@@ -100,7 +100,7 @@ pub async fn check_queue_depth(
 /// Current depth of the main queue (LLEN). Used to populate `queue_depth`
 /// in poll responses.
 pub async fn depth(
-    conn: &mut redis::aio::MultiplexedConnection,
+    conn: &mut redis::aio::ConnectionManager,
     customer_id: &str,
     endpoint: &str,
 ) -> Result<u64, HeraldError> {
@@ -110,7 +110,7 @@ pub async fn depth(
 
 /// Enqueue a message. Returns true if enqueued, false if deduplicated.
 pub async fn enqueue(
-    conn: &mut redis::aio::MultiplexedConnection,
+    conn: &mut redis::aio::ConnectionManager,
     customer_id: &str,
     msg: &Message,
     retention_secs: u64,
@@ -172,7 +172,7 @@ pub async fn enqueue(
 /// Fetch messages from the queue (polling).
 /// Moves messages from queue to inflight atomically.
 pub async fn fetch(
-    conn: &mut redis::aio::MultiplexedConnection,
+    conn: &mut redis::aio::ConnectionManager,
     customer_id: &str,
     endpoint: &str,
     limit: usize,
@@ -261,7 +261,7 @@ pub async fn fetch(
 
 /// Acknowledge a message — remove from inflight, delete metadata.
 pub async fn ack(
-    conn: &mut redis::aio::MultiplexedConnection,
+    conn: &mut redis::aio::ConnectionManager,
     customer_id: &str,
     endpoint: &str,
     message_id: &str,
@@ -284,7 +284,7 @@ pub async fn ack(
 
 /// Negative-acknowledge a message — move back to queue or to DLQ.
 pub async fn nack(
-    conn: &mut redis::aio::MultiplexedConnection,
+    conn: &mut redis::aio::ConnectionManager,
     customer_id: &str,
     endpoint: &str,
     message_id: &str,
@@ -329,7 +329,7 @@ pub async fn nack(
 
 /// Move a message to the dead letter queue.
 async fn move_to_dlq(
-    conn: &mut redis::aio::MultiplexedConnection,
+    conn: &mut redis::aio::ConnectionManager,
     customer_id: &str,
     endpoint: &str,
     message_id: &str,
@@ -342,7 +342,7 @@ async fn move_to_dlq(
 
 /// Extend visibility timeout for a message (heartbeat).
 pub async fn heartbeat(
-    conn: &mut redis::aio::MultiplexedConnection,
+    conn: &mut redis::aio::ConnectionManager,
     message_id: &str,
     extend_secs: u64,
 ) -> Result<bool, HeraldError> {
@@ -358,7 +358,7 @@ pub async fn heartbeat(
 /// Reaper: find expired visibility keys and requeue their messages.
 /// This should be called periodically (e.g., every 10 seconds).
 pub async fn reap_expired(
-    conn: &mut redis::aio::MultiplexedConnection,
+    conn: &mut redis::aio::ConnectionManager,
     max_retries: u32,
 ) -> Result<u32, HeraldError> {
     // Scan inflight:* keys for messages whose visibility key has expired

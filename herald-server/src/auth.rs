@@ -54,7 +54,7 @@ pub fn extract_bearer_from_headers(headers: &HeaderMap) -> Result<String, Herald
 
 /// Look up an account by API key from Redis.
 pub async fn lookup_account(
-    conn: &mut redis::aio::MultiplexedConnection,
+    conn: &mut redis::aio::ConnectionManager,
     api_key: &str,
 ) -> Result<Account, HeraldError> {
     let account_json: Option<String> = redis::cmd("GET")
@@ -94,7 +94,7 @@ pub async fn lookup_account(
 
 /// Register an account in Redis. Returns the created_at timestamp written.
 pub async fn register_account(
-    conn: &mut redis::aio::MultiplexedConnection,
+    conn: &mut redis::aio::ConnectionManager,
     api_key: &str,
     customer_id: &str,
     tier: Tier,
@@ -138,7 +138,7 @@ pub enum IngestAuth {
 
 /// Store ingest auth config in Redis (encrypted).
 pub async fn store_ingest_auth(
-    conn: &mut redis::aio::MultiplexedConnection,
+    conn: &mut redis::aio::ConnectionManager,
     customer_id: &str,
     auth: &IngestAuth,
     encryption_key: &[u8; 32],
@@ -159,7 +159,7 @@ pub async fn store_ingest_auth(
 
 /// Load ingest auth config from Redis (decrypt). Returns None if not configured.
 pub async fn load_ingest_auth(
-    conn: &mut redis::aio::MultiplexedConnection,
+    conn: &mut redis::aio::ConnectionManager,
     customer_id: &str,
     encryption_key: &[u8; 32],
 ) -> Result<Option<IngestAuth>, HeraldError> {
@@ -299,7 +299,7 @@ impl CustomerConfig {
 
 /// Store customer config in Redis (plain JSON — no secrets in config).
 pub async fn store_customer_config(
-    conn: &mut redis::aio::MultiplexedConnection,
+    conn: &mut redis::aio::ConnectionManager,
     customer_id: &str,
     config: &CustomerConfig,
 ) -> Result<(), HeraldError> {
@@ -317,7 +317,7 @@ pub async fn store_customer_config(
 
 /// Load customer config from Redis. Returns default if not configured.
 pub async fn load_customer_config(
-    conn: &mut redis::aio::MultiplexedConnection,
+    conn: &mut redis::aio::ConnectionManager,
     customer_id: &str,
 ) -> Result<CustomerConfig, HeraldError> {
     let json: Option<String> = redis::cmd("GET")

@@ -196,7 +196,7 @@ fn client_ip(headers: &HeaderMap) -> Option<String> {
 }
 
 async fn enforce_register_rate_limit(
-    conn: &mut redis::aio::MultiplexedConnection,
+    conn: &mut redis::aio::ConnectionManager,
     ip: &str,
 ) -> Result<(), HeraldError> {
     let burst_key = format!("register_burst:{ip}");

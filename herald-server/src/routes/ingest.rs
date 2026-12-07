@@ -150,7 +150,7 @@ fn serialize_headers(headers: &HeaderMap) -> String {
 }
 
 /// Look up the tier for a customer. Falls back to Free if unknown.
-async fn lookup_tier(conn: &mut redis::aio::MultiplexedConnection, customer_id: &str) -> Tier {
+async fn lookup_tier(conn: &mut redis::aio::ConnectionManager, customer_id: &str) -> Tier {
     let tier_str: Option<String> = redis::cmd("GET")
         .arg(format!("tier:{customer_id}"))
         .query_async(conn)

@@ -9,6 +9,8 @@ mod state;
 
 use std::time::Duration;
 
+use axum::extract::State;
+use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::Router;
 use tower_http::trace::TraceLayer;
@@ -37,8 +39,7 @@ async fn main() {
     // Connect to Redis
     let redis_client =
         redis::Client::open(config.redis_url.as_str()).expect("invalid Redis URL");
-    let redis_conn = redis_client
-        .get_multiplexed_async_connection()
+    let redis_conn = redis::aio::ConnectionManager::new(redis_client)
         .await
         .expect("failed to connect to Redis");
 
@@ -116,6 +117,15 @@ async fn main() {
     axum::serve(listener, app).await.expect("server error");
 }
 
-async fn health_check() -> &'static str {
-    "ok"
+async fn health_check(State(state): State<AppState>) -> (StatusCode, &'static str) {
+    let mut conn = state.redis.clone();
+    match tokio::time::timeout(
+        Duration::from_secs(2),
+        redis::cmd("PING").query_async::<String>(&mut conn),
+    )
+    .await
+    {
+        Ok(Ok(reply)) if reply == "PONG" => (StatusCode::OK, "ok"),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "storage unavailable"),
+    }
 }

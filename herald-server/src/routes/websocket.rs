@@ -214,7 +214,7 @@ async fn authenticate(
 }
 
 async fn handle_client_message(
-    conn: &mut redis::aio::MultiplexedConnection,
+    conn: &mut redis::aio::ConnectionManager,
     socket: &mut WebSocket,
     account: &auth::Account,
     endpoint_name: &str,
