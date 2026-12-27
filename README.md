@@ -1,10 +1,10 @@
-# Herald
+# Bianor (formerly Herald)
 
-Your agent doesn't need to be always-on. Herald is.
+The relay and message queue for AI agents and local services that cannot expose a public endpoint.
 
-Lightweight webhook relay and message queue for AI agents and local services that can't expose a public endpoint. Give your agent a stable URL. Herald receives, queues, and delivers.
+**[Bianor product page](https://centaur.tools/bianor/)** | **[Routing and message lifecycle reference](https://centaur.tools/bianor/docs/)** | **[Specification](SPEC.md)**
 
-**[herald.tools](https://herald.tools)** | **[Specification](SPEC.md)** | **[proxy.herald.tools](https://proxy.herald.tools/health)**
+This repository is the canonical Wander-owned source. Existing protocol, package, binary and configuration names retain their Herald spelling. Bianor's hosted access and organizational sign-in remain in development; the public product documentation does not announce a live hosted routing service.
 
 ## How it works
 
@@ -18,7 +18,9 @@ GitHub/Stripe/etc.  ──POST──▶  Herald  ◀──poll/ws──  Your Ag
 3. Your agent polls or streams via WebSocket when it's ready
 4. ACK processed messages. Failed? Requeued or sent to DLQ.
 
-## Quick start
+## Legacy integration reference
+
+These examples describe the existing Herald protocol and historical relay address, not a new Bianor endpoint or an invitation to register. Use only an approved deployment and its current operational configuration.
 
 ```bash
 # 1. Register and get an API key
@@ -59,8 +61,8 @@ Herald is a single Rust binary + Redis.
 
 ```bash
 # Clone and build
-git clone https://github.com/jmcentire/herald.git
-cd herald
+git clone https://github.com/wandercom/bianor.git
+cd bianor
 cargo build --release -p herald-server
 
 # Run (requires Redis)
@@ -117,7 +119,7 @@ cargo build --release -p herald-cli
 
 ## Ecosystem
 
-Herald is the ears. [Kindex](https://kindex.tools) is the memory. Your agent is the brain.
+Bianor is the ears. [Kindex](https://kindex.tools) is the memory. Your agent is the brain.
 
 Part of the [Exemplar](https://exemplar.tools) stack.
 
