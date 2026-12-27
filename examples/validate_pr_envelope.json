@@ -1,0 +1,18 @@
+{
+  "fixture_only": true,
+  "envelope": {
+    "kind": "validate_pr",
+    "request_id": "fixture-request-1",
+    "repo": "fixture-repo",
+    "pr": 12,
+    "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "options": {"profile": "fixture-standard", "unused": "fixture-ignore"}
+  },
+  "rules": {
+    "allowed_repo": "fixture-repo",
+    "allowed_pr": 12,
+    "current_head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "allowed_profiles": ["fixture-standard", "fixture-fast"]
+  },
+  "prior_receipt": null
+}
