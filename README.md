@@ -13,7 +13,7 @@ GitHub/Stripe/etc.  ──POST──▶  Herald  ◀──poll/ws──  Your Ag
                                (queue)                (when ready)
 ```
 
-1. Point webhooks at `https://proxy.herald.tools/<you>/<endpoint>`
+1. Historically, webhooks were pointed at `https://proxy.herald.tools/<you>/<endpoint>` (see the legacy integration reference below).
 2. Herald encrypts and queues them (FIFO, deduplicated)
 3. Your agent polls or streams via WebSocket when it's ready
 4. ACK processed messages. Failed? Requeued or sent to DLQ.
