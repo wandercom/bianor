@@ -52,6 +52,53 @@ reviewed interface demonstrates equivalent source authorization, provenance,
 revocation and coverage. Keep source-specific payload handling with the owner;
 do not expand Herald's existing opaque relay into unrestricted content access.
 
+## Cloud-first collaboration and worker acceptance
+
+The product direction is cloud-first: a closed engineer laptop must not prevent
+authorized work from being recorded, observed or continued by an approved
+cloud worker. The laptop is an optional access and authoring client, not the
+durable coordinator or the default worker host. Agora owns the engineer's
+durable work/attention view; Herald delivers a recipient-scoped, non-sensitive
+wake or communication envelope. A wake hint is not a task authorization or
+instruction to execute. The approved task owner and execution system remain
+responsible for task eligibility, scope and accountable outcomes.
+
+A first bounded worker interface is an explicitly typed `validate_pr` request
+with an immutable repository/PR/head and canonical request identity. Only
+known task types and permitted parameters are eligible for independently
+authorized handling. The execution service, not the transport, must check
+owner scope, fixed admission policy and current head. No arbitrary command,
+prompt expansion, authority transfer, automatic merge, external destination
+or credential propagation follows from the message. A cloud job may be
+ephemeral; its work and evidence must be durable outside its lifecycle.
+Existing native Factory launch and authorization controls are unchanged.
+
+Acceptance distinguishes separate observable facts:
+
+| Evidence | Establishes | Does not establish |
+| --- | --- | --- |
+| Durable typed receipt | Exact event/request scope recorded | Worker launched or running |
+| Independently observed execution start | Exact bounded job started | Actual meaningful work on the PR |
+| Current attributable progress or heartbeat | Fresh explicit observation of that execution | Acceptance, indefinite liveness, or completion |
+| Terminal worker result | Exact execution ended with recorded disposition | Accepted validation, review approval or merge |
+| Separate validation and acceptance receipt | Exact candidate evidence and owning review disposition | Deployment or future worker availability |
+
+A duplicate delivery must not imply a second execution. An ambiguous lost
+response or expired observation remains unknown until an authorized
+authoritative readback establishes its outcome. A subsequent authorized
+worker, receipt consumer and UI must not conflate stale, unverified or
+unavailable observations with active work or successful completion.
+
+A bounded synthetic cloud-job launcher pilot has demonstrated job execution;
+it did not validate a real PR or establish continuous worker attendance.
+The local fixture envelope, mock lifecycle and receipt correlation examples
+specify metadata boundaries only. The real Factory-backed acceptance still
+requires a separately authorized exact typed task, genuinely attributable
+start, progress and terminal receipts, and downstream accepted result.
+A laptop-off journey is only delivered when that complete scoped flow is
+observed without local laptop availability; no deployment or runtime change
+follows from this document.
+
 ## Incremental delivery, ordered by actual prerequisites
 
 1. Complete the currently separate Herald work on persona/product login, local
