@@ -1,0 +1,26 @@
+{
+  "schema": "herald-cloud-job-reference/1",
+  "reference_only": true,
+  "resource": {
+    "project": "<owner-approved-project>",
+    "region": "<owner-approved-region>",
+    "runtime_identity": "<dedicated-no-data-workload-identity>",
+    "job": "bianor-worker-launch-pilot"
+  },
+  "taskCount": 1,
+  "parallelism": 1,
+  "maxRetries": 0,
+  "timeoutSeconds": 60,
+  "container": {
+    "image": "us-docker.pkg.dev/cloudrun/container/job@sha256:d07c0448d1580a80a0b01595f94e0d9ffba674c2baef19d34c3c47506e32f6b5",
+    "cpu": "1",
+    "memory": "512Mi",
+    "env": [],
+    "args": [],
+    "command": [],
+    "secrets": []
+  },
+  "public_ingress": false,
+  "additional_network_configuration": null,
+  "purpose": "synthetic-sample-no-data"
+}
