@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shlex
 import signal
 import subprocess
 import sys
@@ -258,8 +259,12 @@ class Delivery(Wake):
         if previous:
             header.append("Handed on from: " + ", ".join(previous))
         self.assertEqual(lines[:-1], header + [""] + body.split("\n"))
-        self.assertIn(f"bianor-wake ack {rid} --bot {bot}", lines[-1])
-        self.assertIn(f"bianor-wake decline {rid} --bot {bot} --reason", lines[-1])
+        # Reply-path task: the old bare `bianor-wake ack ...` text became
+        # `Q(BIN) --root Q(ROOT) ack ...`. CLI is resolved, so BIN is exactly its text.
+        prefix = f"{shlex.quote(str(CLI))} --root "
+        self.assertIn(f"run `{prefix}", lines[-1])
+        self.assertRegex(lines[-1], rf" ack {rid} --bot {bot}`;")
+        self.assertRegex(lines[-1], rf" decline {rid} --bot {bot} --reason TEXT`;")
 
     def pending(self, p):
         # The listener has no readiness handshake. Observe an interval with
