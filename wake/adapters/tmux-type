@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Type the request on stdin into one tmux pane as a bracketed paste, then Enter.
+
+    tmux-type --socket NAME|PATH --target PANE
+
+PANE is a pane id (%3) or SESSION:WINDOW.PANE (session by exact name, window
+and pane by index). Typing into the wrong pane is the damaging failure, so the
+target is resolved to exactly one pane id before anything is loaded or typed.
+Returns as soon as the text and the Enter are handed to tmux; it never waits
+for the session's answer. Exit 0 only if both succeeded, 1 on refusal or
+failure (reason on stderr), 2 on bad options.
+"""
+import argparse
+import os
+import re
+import secrets
+import subprocess
+import sys
+import time
+import unicodedata
+
+BUDGET = 25.0       # all tmux calls together; tick kills an adapter at 30 s
+PER_CALL = 5.0
+ENTER_GAP = 0.3     # lets a TUI finish the paste before it sees Enter
+
+
+class Refused(Exception):
+    """A reason to exit 1; its text goes to stderr."""
+
+
+class Args(argparse.ArgumentParser):
+    def error(self, message):
+        sys.stderr.write("tmux-type: %s\n" % message)
+        sys.exit(2)
+
+
+class Tmux:
+    """tmux on one explicit socket, never the default server, with a time budget."""
+
+    def __init__(self, socket):
+        flag = "-S" if "/" in socket else "-L"
+        self.base = ["tmux", flag, socket]
+        self.deadline = time.monotonic() + BUDGET
+        self.env = {k: v for k, v in os.environ.items() if k != "TMUX"}
+
+    def run(self, *args, data=None):
+        left = min(PER_CALL, self.deadline - time.monotonic())
+        if left <= 0:
+            raise Refused("out of time")
+        try:
+            done = subprocess.run(
+                self.base + list(args), input=data, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, env=self.env, timeout=left)
+        except FileNotFoundError:
+            raise Refused("tmux is not on PATH")
+        except subprocess.TimeoutExpired:
+            raise Refused("tmux %s timed out" % args[0])
+        if done.returncode != 0:
+            err = done.stderr.decode("utf-8", "replace").strip().splitlines()
+            raise Refused("tmux %s failed: %s" % (args[0], err[0] if err else done.returncode))
+        return done.stdout.decode("utf-8", "replace")
+
+
+def resolve(tmux, target):
+    """The one pane id that ``target`` names exactly, else ``Refused``."""
+    by_id = re.fullmatch(r"%[0-9]+", target)
+    named = re.fullmatch(r"(.+):([0-9]+)\.([0-9]+)", target)
+    if not by_id and not named:
+        raise Refused("target %r is not a pane id or SESSION:WINDOW.PANE" % target)
+    listing = tmux.run("list-panes", "-a", "-F",
+                       "#{pane_id} #{window_index} #{pane_index} #{pane_in_mode} #{pane_dead} #{session_name}")
+    found = []
+    for line in listing.splitlines():
+        pane, window, index, in_mode, dead, session = line.split(" ", 5)
+        if by_id and pane == target or named and (session, window, index) == named.groups():
+            found.append((pane, in_mode, dead))
+    if len(found) != 1:
+        raise Refused("target %r is not exactly one pane (%d found)" % (target, len(found)))
+    pane, in_mode, dead = found[0]
+    # A pane in a tmux mode (copy mode, say) would swallow the Enter and the
+    # program never get the line, yet we would report a hand-over; refuse and
+    # let tick retry. The operator's mode is left alone.
+    if dead == "1":
+        raise Refused("pane %s is dead; nothing typed" % pane)
+    if in_mode == "1":
+        raise Refused("pane %s is in a tmux mode (copy mode?); nothing typed" % pane)
+    return pane
+
+
+def clean(raw):
+    """Drop every Cc character but newline, so no ESC can end the paste early."""
+    text = "".join(c for c in raw if c == "\n" or unicodedata.category(c) != "Cc")
+    return text.rstrip("\n")
+
+
+def main():
+    parser = Args(prog="tmux-type", allow_abbrev=False)
+    parser.add_argument("--socket", required=True)
+    parser.add_argument("--target", required=True)
+    opts = parser.parse_args()
+    try:
+        text = clean(sys.stdin.buffer.read().decode("utf-8"))
+    except UnicodeDecodeError:
+        sys.stderr.write("tmux-type: stdin is not UTF-8\n")
+        return 1
+    if not text.strip():
+        sys.stderr.write("tmux-type: nothing to type (empty request)\n")
+        return 1
+    tmux = Tmux(opts.socket)
+    buffer = "bianor-%d-%s" % (os.getpid(), secrets.token_hex(4))
+    try:
+        pane = resolve(tmux, opts.target)
+        try:
+            tmux.run("load-buffer", "-b", buffer, "-", data=text.encode("utf-8"))
+            tmux.run("paste-buffer", "-p", "-d", "-b", buffer, "-t", pane)
+        finally:
+            try:
+                tmux.run("delete-buffer", "-b", buffer)  # normally gone already (-d)
+            except Refused:
+                pass
+        time.sleep(ENTER_GAP)
+        tmux.run("send-keys", "-t", pane, "Enter")
+    except Refused as exc:
+        sys.stderr.write("tmux-type: %s\n" % exc)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
