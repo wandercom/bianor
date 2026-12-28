@@ -13,5 +13,7 @@ Module map (one owner per concern):
 * ``runner``    runs one wake command as a bounded child
 * ``commands``  the commands that only touch state
 * ``delivery``  ``tick`` and ``wait``, which deliver
+* ``serve``     the ``serve`` loop around ``tick``
+* ``adapters/`` stand-alone wake commands: ``tmux-type`` and ``codex-queue``
 * ``cli``       argument parsing, JSON output, exit codes
 """

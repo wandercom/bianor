@@ -2,6 +2,7 @@
 import secrets
 import sys
 import time
+from contextlib import contextmanager
 
 from . import clock, commands, lifecycle, runner, text
 from .errors import UsageError
@@ -45,27 +46,46 @@ def wait(store, bot, timeout, out):
             time.sleep(POLL_SECONDS)
 
 
+@contextmanager
+def _recorded(store, sink):
+    """A transaction that also appends to ``sink`` the events its block added."""
+    with store.transaction() as data:
+        start = len(data["events"])
+        yield data
+        sink.extend(data["events"][start:])
+
+
 def tick(store):
     """Hand on what is due, then make at most one wake attempt per request."""
+    return tick_with_events(store)[0]
+
+
+def tick_with_events(store):
+    """Like ``tick``; also returns the events this tick added, oldest first.
+
+    ``serve`` decides "changed" from the events: a hand-over by time has no
+    attempt, and it is exactly what serve exists to apply.
+    """
+    added = []
     now = clock.now()
-    with store.transaction() as data:
+    with _recorded(store, added) as data:
         commands._due_all(data, now)
         candidates = [r["id"] for r in data["requests"]
                       if lifecycle.wake_due(r, data["bots"])]
     attempts = []
     for rid in candidates:
-        outcome = _attempt(store, rid)
+        outcome = _attempt(store, rid, added)
         if outcome:
             attempts.append(outcome)
-    with store.transaction() as data:
+    with _recorded(store, added) as data:
         commands._due_all(data, clock.now())
-    return {"ok": True, "attempts": attempts}
+    return {"ok": True, "attempts": attempts}, added
 
 
-def _attempt(store, rid):
+def _attempt(store, rid, added):
     """Claim, run and settle one wake attempt; the lock is not held while it runs."""
     token = secrets.token_hex(8)
-    with store.transaction() as data:
+    with _recorded(store, added) as data:
         now = clock.now()
         commands._due_all(data, now)
         req = commands.find(data, rid)
@@ -83,7 +103,7 @@ def _attempt(store, rid):
         block = text.render(req, bot, now)
         lifecycle.claim_attempt(req, token, time.time())
     ok, detail = runner.run(argv, block, rid, store.root)
-    with store.transaction() as data:
+    with _recorded(store, added) as data:
         now = clock.now()
         commands._due_all(data, now)
         req = commands.find(data, rid)

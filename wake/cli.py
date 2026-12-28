@@ -9,7 +9,7 @@ import os
 import re
 import sys
 
-from . import clock, commands, delivery, text
+from . import clock, commands, delivery, serve, text
 from .errors import StoreError, UsageError
 from .store import Store
 
@@ -26,6 +26,7 @@ SPEC = {
     "decline": (["REQUEST"], {"--bot": True, "--reason": True}),
     "done": (["REQUEST"], {"--bot": True, "--result": True}),
     "tick": ([], {}),
+    "serve": ([], {"--every": False}),
     "status": (["REQUEST?"], {}),
     "log": (["REQUEST?"], {}),
 }
@@ -158,6 +159,17 @@ def _run(argv, out):
         else:
             reply = commands.done(store, pos[0], bot, _nonempty(opts["--result"], "--result"))
         return _emit(out, reply)
+    if command == "serve":
+        every = serve.DEFAULT_EVERY
+        if "--every" in opts:
+            try:
+                every = float(opts["--every"])
+            except ValueError:
+                every = -1.0
+            if not 0 < every <= serve.MAX_EVERY:  # false for NaN as well
+                raise UsageError("--every must be a number of seconds above 0 and at most %d"
+                                 % serve.MAX_EVERY)
+        return serve.serve(Store(root), every, out)
     store = Store(root)
     if command == "bots":
         return _emit(out, commands.bots(store))
