@@ -1,0 +1,91 @@
+"""The state directory: one lock file and one atomically replaced state file.
+
+Layout of the root::
+
+    lock        flock'ed around every read-modify-write
+    state.json  {"bots": {...}, "requests": [...], "events": [...]}
+
+A reader that takes the lock always sees a whole file, because the file is
+written to a temporary name in the same directory and renamed over the old one.
+"""
+import fcntl
+import json
+import os
+import tempfile
+from contextlib import contextmanager
+
+from .errors import StoreError
+
+
+def _empty():
+    return {"bots": {}, "requests": [], "events": []}
+
+
+class Store:
+    """Access to one root directory."""
+
+    def __init__(self, root):
+        self.root = root
+        try:
+            os.makedirs(root, exist_ok=True)
+        except OSError as exc:
+            raise StoreError("cannot create root %s: %s" % (root, exc))
+        self._state = os.path.join(root, "state.json")
+        self._lock = os.path.join(root, "lock")
+
+    @contextmanager
+    def transaction(self):
+        """Hold the lock, yield the state, and save it if the block changed it.
+
+        Nothing is saved when the block raises. Never run a wake command inside
+        a transaction: it may call back into this root.
+        """
+        try:
+            fd = os.open(self._lock, os.O_RDWR | os.O_CREAT, 0o644)
+        except OSError as exc:
+            raise StoreError("cannot open lock: %s" % exc)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            data = self._load()
+            before = json.dumps(data, sort_keys=True)
+            yield data
+            if json.dumps(data, sort_keys=True) != before:
+                self._save(data)
+        finally:
+            os.close(fd)  # closing releases the flock
+
+    def _load(self):
+        try:
+            with open(self._state, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except FileNotFoundError:
+            return _empty()
+        except (OSError, ValueError) as exc:
+            raise StoreError("cannot read %s: %s" % (self._state, exc))
+        if not isinstance(data, dict) or not {"bots", "requests", "events"} <= set(data):
+            raise StoreError("%s is not a bianor-wake state file" % self._state)
+        return data
+
+    def _save(self, data):
+        tmp = None
+        try:
+            fd, tmp = tempfile.mkstemp(dir=self.root, prefix=".state-", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(data, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, self._state)
+            tmp = None
+            dir_fd = os.open(self.root, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError as exc:
+            raise StoreError("cannot write %s: %s" % (self._state, exc))
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass

@@ -1,0 +1,91 @@
+"""Getting a request into a session: ``wait`` (listener) and ``tick`` (command)."""
+import secrets
+import sys
+import time
+
+from . import clock, commands, lifecycle, runner, text
+from .errors import UsageError
+
+POLL_SECONDS = 0.2
+
+
+def wait(store, bot, timeout, out):
+    """Block until a request is addressed to ``bot``; print it; return 0 (3 on timeout).
+
+    Delivery is at-least-once in the sense that a request is *marked* delivered
+    first, under the lock, and printed after the lock is released, so a slow or
+    stalled reader can never block other commands, and two waits never print
+    the same request. If the process dies between the two, the log shows
+    ``delivered`` and the running limit still hands the request on.
+    """
+    with store.transaction() as data:
+        if bot not in data["bots"]:
+            raise UsageError("bot %r is not registered" % bot)
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while True:
+        blocks = []
+        with store.transaction() as data:
+            now = clock.now()
+            for req in data["requests"]:
+                data["events"].extend(lifecycle.apply_due(req, now))
+            for req in data["requests"]:
+                if req["state"] == lifecycle.SENT and lifecycle.holder(req) == bot:
+                    blocks.append(text.render(req, bot, now))
+                    data["events"].extend(lifecycle.mark_delivered(req, now))
+        if blocks:
+            out.write("\n".join(blocks).encode("utf-8"))
+            out.flush()
+            return 0
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return 3
+            time.sleep(min(POLL_SECONDS, left))
+        else:
+            time.sleep(POLL_SECONDS)
+
+
+def tick(store):
+    """Hand on what is due, then make at most one wake attempt per request."""
+    now = clock.now()
+    with store.transaction() as data:
+        commands._due_all(data, now)
+        candidates = [r["id"] for r in data["requests"]
+                      if lifecycle.wake_due(r, data["bots"])]
+    attempts = []
+    for rid in candidates:
+        outcome = _attempt(store, rid)
+        if outcome:
+            attempts.append(outcome)
+    with store.transaction() as data:
+        commands._due_all(data, clock.now())
+    return {"ok": True, "attempts": attempts}
+
+
+def _attempt(store, rid):
+    """Claim, run and settle one wake attempt; the lock is not held while it runs."""
+    token = secrets.token_hex(8)
+    with store.transaction() as data:
+        now = clock.now()
+        commands._due_all(data, now)
+        req = commands.find(data, rid)
+        if req is None:
+            return None
+        if req["claim"]:
+            turn = len(req["holders"])
+            data["events"].extend(lifecycle.expire_stale_claim(req, now, time.time()))
+            if len(req["holders"]) != turn:
+                return None  # handed on by the third failure: next bot waits for a later tick
+        argv = lifecycle.wake_due(req, data["bots"])
+        if argv is None or req["claim"]:
+            return None  # moved on meanwhile, or another tick is running it
+        bot = lifecycle.holder(req)
+        block = text.render(req, bot, now)
+        lifecycle.claim_attempt(req, token, time.time())
+    ok, detail = runner.run(argv, block, rid, store.root)
+    with store.transaction() as data:
+        now = clock.now()
+        commands._due_all(data, now)
+        req = commands.find(data, rid)
+        data["events"].extend(lifecycle.settle_attempt(req, token, ok, detail, now))
+    return {"request": rid, "bot": bot, "ok": ok, "detail": detail}
