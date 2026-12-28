@@ -255,7 +255,14 @@ upstream (anything else is refused before a single file is touched, so a mail
 folder inside some other repository cannot get that repository pushed). `git`
 is found on `PATH`, run without a shell, with stdin closed, in a session of its
 own so that nothing can ask on a terminal, and every call ends within 120
-seconds or is killed. It is the only program run.
+seconds or is killed. It is the only program the tool runs.
+
+That is a statement about the tool, not about `git`. `git` itself starts
+whatever its transport and the owner's Git configuration name: `ssh`, a
+credential helper, a filter driver named by a `.gitattributes` file that a pull
+brings in, when the owner's configuration defines that driver. The tool switches
+off hooks, the file-system monitor and commit signing, and nothing else of that
+kind.
 
 - A pass pulls (`git pull --no-rebase`, a merge, never a rebase), does its
   work, commits exactly the envelope files that are due and not yet committed
@@ -320,10 +327,11 @@ three minutes, or an answer made in time is late at the sender.
 
 ## A real run through a plain folder
 
-Two roots on one machine. Change the first line if the repository is elsewhere.
+Two roots on one machine. Paste the block from inside a checkout of this
+repository: its first line finds `bin/bianor-wake` from there.
 
 ```sh
-WAKE=/Users/jmc/Code/wandercom/bianor-lanes/across-coder/bin/bianor-wake
+WAKE="$(git rev-parse --show-toplevel)/bin/bianor-wake"
 T=$(mktemp -d)
 MAIL="$T/mail"; mkdir "$MAIL"
 DESK="$T/root-desk"; LAB="$T/root-lab"
@@ -351,7 +359,9 @@ RID=$(sed -n 's/^Request: //p' "$LAB/rev.stdin")
 "$WAKE" --root "$LAB" log
 ```
 
-Output, unedited (macOS, `python3` was 3.9.6, run as a zsh script):
+Output, unedited (macOS, `python3` was 3.9.6, run as a zsh script). It is a
+record: the paths in it are those of the checkout and the temporary directory
+it was run in, and the ids and times are that run's.
 
 ```
 {"ok": true, "node": "desk"}
@@ -397,10 +407,11 @@ on each side does nothing; the folder holds three envelopes; the request is
 
 ## A real run through a Git working copy
 
-A local bare repository and two working copies, nothing seeded by hand.
+A local bare repository and two working copies, nothing seeded by hand. Paste
+the block from inside a checkout of this repository, as above.
 
 ```sh
-WAKE=/Users/jmc/Code/wandercom/bianor-lanes/across-coder/bin/bianor-wake
+WAKE="$(git rev-parse --show-toplevel)/bin/bianor-wake"
 T=$(mktemp -d)
 git init -q --bare "$T/mail.git"
 git clone -q "$T/mail.git" "$T/mail-desk"
@@ -430,7 +441,8 @@ git -C "$T/mail.git" ls-tree -r --name-only HEAD
 "$WAKE" --root "$LAB" log
 ```
 
-Output, unedited (git 2.54.0; the two warnings are `git clone`'s):
+Output, unedited (git 2.54.0; the two warnings are `git clone`'s). The paths,
+ids and times are again those of the run it records:
 
 ```
 warning: You appear to have cloned an empty repository.
@@ -520,6 +532,9 @@ with no node name prints what it printed before, except `where`'s added key.
   `https` remotes, credential helpers, what a remote that asks for a password
   does without a terminal (it should fail, not hang; the 120 second limit is the
   backstop), a slow link against that limit.
+- **A filter driver.** Not tried: a `.gitattributes` file arriving by a pull
+  that names a filter driver the owner's Git configuration defines. `git` would
+  run that driver; the tool does nothing about it.
 - **A mounted share.** Only a local directory. Not run: SMB or NFS, a share
   without hard links (that fallback was never executed), a share that hangs.
 - **Other sync tools** (Dropbox, iCloud, Syncthing and the like). Not run.
