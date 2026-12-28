@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 from test_wake_serve import REPO, WakeCase
 
@@ -81,7 +82,10 @@ class Queue(WakeCase):
 
     def test_missing(self):
         """No executable must be a hand-over failure, not success or usage error."""
-        self.program.unlink()
+        tools = self.home / "tools"
+        tools.mkdir()
+        (tools / "python3").symlink_to(sys.executable)
+        self.options["env"]["PATH"] = str(tools)
         self.invoke(1, "absent")
 
     def test_invalid(self):

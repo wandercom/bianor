@@ -23,7 +23,7 @@ import os, sys, tty
 tty.setraw(0)
 with open(sys.argv[1], 'wb', buffering=0) as stream:
     if sys.argv[2] == 'bracketed':
-        os.write(1, b'\x1b[?2004h')
+        os.write(1, b'\x1b[?2004hPASTE-READY')
     open(sys.argv[1] + '.ready', 'w').close()
     while True:
         chunk = os.read(0, 65536)
@@ -100,8 +100,8 @@ class Panes(WakeCase):
         self.files[pane] = path
         until(Path(str(path) + ".ready").exists, f"ready marker for {pane}")
         if mode == "bracketed":
-            until(lambda: self.tmux("display-message", "-p", "-t", pane,
-                                    "#{bracket_paste_flag}").stdout.strip() == b"1",
+            # tmux parses the mode escape before drawing the following marker.
+            until(lambda: b"PASTE-READY" in self.tmux("capture-pane", "-p", "-t", pane).stdout,
                   f"tmux bracketed paste for {pane}")
         return pane
 
