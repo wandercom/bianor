@@ -11,13 +11,53 @@ HEADER = "BIANOR REQUEST from a bot. This is a request, not approval from a pers
 LINE_SEPARATORS = "\u2028\u2029"
 
 _BOT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_NODE = re.compile(r"[a-z0-9-]{1,32}")
+
+
+def is_bot(name):
+    return isinstance(name, str) and bool(_BOT.fullmatch(name))
+
+
+def is_node(name):
+    return isinstance(name, str) and bool(_NODE.fullmatch(name))
 
 
 def check_bot(name, what="bot"):
     """Return ``name`` if it is a valid bot name, else raise ``UsageError``."""
-    if not _BOT.fullmatch(name):
+    if not is_bot(name):
         raise UsageError("%s %r is not a valid bot name" % (what, name))
     return name
+
+
+def check_node(name, what="node"):
+    """Return ``name`` if it is a valid node name, else raise ``UsageError``."""
+    if not is_node(name):
+        raise UsageError("%s %r is not a valid node name" % (what, name))
+    return name
+
+
+def split_address(entry):
+    """``BOT`` or ``BOT@NODE`` as ``(bot, node)``; ``node`` is ``None`` for a plain ``BOT``.
+
+    A bot name cannot hold ``@``, so an addressee on another machine is never
+    equal to a local bot's name: nothing local delivers to it or answers for it.
+    """
+    bot, at, node = entry.partition("@")
+    return bot, (node if at else None)
+
+
+def address(bot, node):
+    """How an addressee is stored and shown: ``BOT``, or ``BOT@NODE`` on another node."""
+    return bot if node is None else "%s@%s" % (bot, node)
+
+
+def check_address(entry, what):
+    """Return ``entry`` if it is ``BOT`` or ``BOT@NODE``, else raise ``UsageError``."""
+    bot, node = split_address(entry)
+    check_bot(bot, what)
+    if node is not None:
+        check_node(node, "%s node" % what)
+    return entry
 
 
 def clean(text, keep_newline=False):

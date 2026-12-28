@@ -9,14 +9,18 @@ import os
 import re
 import sys
 
-from . import clock, commands, delivery, serve, text
-from .errors import StoreError, UsageError
-from .store import Store
+from . import carry, clock, commands, delivery, errors, serve, text
+from .errors import GitError, MailError, StoreError, UsageError
+from .store import Store, peek_node
 
 MAX_ACK_WITHIN = 10 ** 9
 
-# command -> (positional names, {option: required})
+# command -> (positional names, {option: required}); an option in FLAGS takes no value
+FLAGS = ("--git",)
 SPEC = {
+    "node": (["NAME"], {}),
+    "peer": (["add|remove", "NAME"], {}),
+    "peers": ([], {}),
     "register": (["BOT"], {"--wake": True, "--argv": False}),
     "where": ([], {}),
     "bots": ([], {}),
@@ -28,6 +32,7 @@ SPEC = {
     "done": (["REQUEST"], {"--bot": True, "--result": True}),
     "tick": ([], {}),
     "serve": ([], {"--every": False}),
+    "carry": ([], {"--mail": True, "--git": False, "--every": False}),
     "status": (["REQUEST?"], {}),
     "log": (["REQUEST?"], {}),
 }
@@ -45,7 +50,11 @@ def _parse(command, tokens):
             name, eq, value = tok.partition("=")
             if name not in options:
                 raise UsageError("unknown option %s for %s" % (name, command))
-            if not eq:
+            if name in FLAGS:
+                if eq:
+                    raise UsageError("%s takes no value" % name)
+                value = True
+            elif not eq:
                 if i + 1 >= len(tokens):
                     raise UsageError("%s needs a value" % name)
                 i += 1
@@ -85,6 +94,19 @@ def _body(value):
     return _nonempty(value, "body", keep_newline=True)
 
 
+def _every(opts, default):
+    if "--every" not in opts:
+        return default
+    try:
+        every = float(opts["--every"])
+    except ValueError:
+        every = -1.0
+    if not 0 < every <= serve.MAX_EVERY:  # false for NaN as well
+        raise UsageError("--every must be a number of seconds above 0 and at most %d"
+                         % serve.MAX_EVERY)
+    return every
+
+
 def _run(argv, out, program):
     rest = list(argv)
     root = None
@@ -112,7 +134,14 @@ def _run(argv, out, program):
     clock.now()  # a bad BIANOR_WAKE_NOW is a usage error for every command
 
     if command == "where":
-        return _emit(out, {"ok": True, "bin": program, "root": root})
+        return _emit(out, {"ok": True, "bin": program, "root": root, "node": peek_node(root)})
+    if command == "node":
+        return _emit(out, commands.node(Store(root), text.check_node(pos[0])))
+    if command == "peer":
+        if pos[0] not in ("add", "remove"):
+            raise UsageError("peer takes add NAME or remove NAME")
+        name = text.check_node(pos[1])
+        return _emit(out, commands.peer(Store(root), name, pos[0] == "add"))
     if command == "register":
         bot = text.check_bot(pos[0])
         wake, raw = opts["--wake"], opts.get("--argv")
@@ -134,8 +163,8 @@ def _run(argv, out, program):
         return _emit(out, commands.register(Store(root), bot, wake, parsed))
     if command == "send":
         to = opts["--to"].split(",")
-        for name in to:
-            text.check_bot(name, "--to entry")
+        for entry in to:
+            text.check_address(entry, "--to entry")
         within = opts.get("--ack-within", "300")
         if not re.fullmatch(r"[0-9]+", within) or not 0 < int(within) <= MAX_ACK_WITHIN:
             raise UsageError("--ack-within must be a positive integer")
@@ -168,19 +197,16 @@ def _run(argv, out, program):
             reply = commands.done(store, pos[0], bot, _nonempty(opts["--result"], "--result"))
         return _emit(out, reply)
     if command == "serve":
-        every = serve.DEFAULT_EVERY
-        if "--every" in opts:
-            try:
-                every = float(opts["--every"])
-            except ValueError:
-                every = -1.0
-            if not 0 < every <= serve.MAX_EVERY:  # false for NaN as well
-                raise UsageError("--every must be a number of seconds above 0 and at most %d"
-                                 % serve.MAX_EVERY)
+        every = _every(opts, serve.DEFAULT_EVERY)
         return serve.serve(Store(root), every, out, program)
+    if command == "carry":
+        return carry.carry(Store(root), opts["--mail"], "--git" in opts,
+                           _every(opts, None), out)
     store = Store(root)
     if command == "bots":
         return _emit(out, commands.bots(store))
+    if command == "peers":
+        return _emit(out, commands.peers(store))
     if command == "tick":
         return _emit(out, delivery.tick(store, program))
     rid = pos[0] if pos else None
@@ -212,6 +238,9 @@ def main(argv=None, *, program=None):
         return 1
     except KeyboardInterrupt:
         return 130
+    except (GitError, MailError) as exc:
+        sys.stderr.write(json.dumps(errors.shown(exc)) + "\n")
+        return 1
     except StoreError as exc:
         _fail("internal", exc)
         return 1

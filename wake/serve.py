@@ -1,10 +1,10 @@
-"""``serve``: run ``tick`` every few seconds until stopped."""
+"""``serve``: run ``tick`` every few seconds until stopped; the loop ``carry`` shares."""
 import json
 import signal
 import sys
 import time
 
-from . import delivery
+from . import delivery, errors
 
 DEFAULT_EVERY = 10.0
 MAX_EVERY = 86400.0
@@ -20,13 +20,28 @@ def serve(store, every, out, program):
     """Tick now and then ``every`` seconds after each tick ends; return the exit code.
 
     A line is printed for a tick only when it added events, so a hand-over by
-    time (no attempt) is reported too. A tick that raises is shown on stderr
-    like any other failure and the loop goes on: one unreadable state file must
-    not silently stop time limits from being applied. SIGTERM ends with 0 and
-    SIGINT with 130. The handler only stores the code in a plain variable (no
-    lock, so it cannot deadlock against the thread it interrupts, and it does
-    not raise, so a tick is never cut inside a transaction); the loop sleeps in
-    short slices and looks at it.
+    time (no attempt) is reported too.
+    """
+    def step(stop):
+        result, events = delivery.tick_with_events(store, program, stop)
+        if events:
+            return {"ok": True, "attempts": result["attempts"], "events": events}
+        return None
+
+    return loop(every, out, step)
+
+
+def loop(every, out, step):
+    """Call ``step(stop)`` now and then ``every`` seconds after each call ends.
+
+    ``step`` returns the object to print as one line, or ``None`` for nothing;
+    ``stop()`` tells it that a signal has asked the loop to end. A step that
+    raises is shown on stderr like any other failure and the loop goes on: one
+    unreadable state file must not silently stop time limits from being
+    applied. SIGTERM ends with 0 and SIGINT with 130. The handler only stores
+    the code in a plain variable (no lock, so it cannot deadlock against the
+    thread it interrupts, and it does not raise, so a step is never cut inside
+    a transaction); the loop sleeps in short slices and looks at it.
     """
     code = []
 
@@ -38,15 +53,13 @@ def serve(store, every, out, program):
     signal.signal(signal.SIGINT, on_signal)
     while not code:
         try:
-            result, events = delivery.tick_with_events(
-                store, program, lambda: bool(code))
-            if events:
-                _line(out, {"ok": True, "attempts": result["attempts"], "events": events})
+            line = step(lambda: bool(code))
+            if line is not None:
+                _line(out, line)
         except BrokenPipeError:
             return 1  # nobody reads our output any more
         except Exception as exc:  # never a traceback, never stop the loop
-            sys.stderr.write(json.dumps({"error": "internal", "message": "%s: %s" % (
-                type(exc).__name__, exc)}) + "\n")
+            sys.stderr.write(json.dumps(errors.shown(exc)) + "\n")
             sys.stderr.flush()
         until = time.monotonic() + every
         while not code and time.monotonic() < until:
