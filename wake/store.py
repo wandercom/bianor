@@ -5,6 +5,10 @@ Layout of the root::
     lock        flock'ed around every read-modify-write
     state.json  {"bots": {...}, "requests": [...], "events": [...]}
 
+Keys added later are optional, so a state file written before them still
+loads: ``node`` (this root's node name) and ``peers`` (the node names it
+accepts).
+
 A reader that takes the lock always sees a whole file, because the file is
 written to a temporary name in the same directory and renamed over the old one.
 """
@@ -19,6 +23,20 @@ from .errors import StoreError
 
 def _empty():
     return {"bots": {}, "requests": [], "events": []}
+
+
+def peek_node(root):
+    """The node name of ``root``, or ``None``; creates nothing and takes no lock.
+
+    The state file is replaced atomically, so a read without the lock still
+    sees a whole file. A root that is missing or cannot be read has no name.
+    """
+    try:
+        with open(os.path.join(root, "state.json"), encoding="utf-8") as handle:
+            name = json.load(handle).get("node")
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return None
+    return name if isinstance(name, str) else None
 
 
 class Store:

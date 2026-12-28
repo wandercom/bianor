@@ -1,5 +1,10 @@
 """The life of a request, as functions over a request dict and a time.
 
+An addressee is a local bot's name or ``BOT@NODE`` for a bot on another
+machine. The rules below do not tell them apart: an answer that arrives from
+another machine goes through the same ``ack``, ``decline`` and ``done`` as a
+local one, with ``BOT@NODE`` as the bot.
+
 No file or process code lives here. Every function mutates the request it is
 given and returns the events to append to the log. Refusals are returned as
 values (``{"ok": False, "reason": ...}``), never raised.
@@ -8,6 +13,7 @@ A request is addressed to ``to[idx]``. Each time it becomes addressed to a bot
 a *turn* starts: a new entry in ``holders``, a fresh limit (``ack_by``) and a
 zero count of failed wake attempts.
 """
+import secrets
 from datetime import timedelta
 
 from . import clock
@@ -25,6 +31,18 @@ def _event(now, rid, kind, bot, detail=None):
     return {"at": clock.format(now), "request": rid, "kind": kind, "bot": bot, "detail": detail}
 
 
+event = _event  # for the modules that log what happens to mail
+
+
+def fresh_id(requests):
+    """A request id that none of ``requests`` has."""
+    taken = {r["id"] for r in requests}
+    rid = "r-" + secrets.token_hex(5)
+    while rid in taken:
+        rid = "r-" + secrets.token_hex(5)
+    return rid
+
+
 def holder(req):
     """The bot of the latest turn (the finisher once the request is done)."""
     return req["holders"][-1]["bot"]
@@ -40,6 +58,22 @@ def new_request(rid, key, sender, to, subject, body, ack_within, escalate, now):
     }
     _begin_turn(req, 0, now)
     return req, [_event(now, rid, "sent", to[0])]
+
+
+def received(rid, sender, bot, subject, body, ack_by, origin, now):
+    """A request that came from another machine; returns ``(request, events)``.
+
+    It is for one local bot and has no escalation: the machine that sent it
+    stays in charge of handing it on. Its limit is the sender's ``ack_by``, not
+    a fresh one, so a copy that arrives after that limit is ``unclaimed`` at
+    once and is never delivered. ``origin`` says where it came from; it also
+    keeps the copy out of ``needs_person``. It has no duplicate key: only a
+    ``send`` typed here can be a duplicate of another.
+    """
+    left = max(0, int((clock.parse(ack_by) - now).total_seconds()))
+    req, events = new_request(rid, None, sender, [bot], subject, body, left, None, now)
+    req["ack_by"], req["origin"] = ack_by, origin
+    return req, events + apply_due(req, now)
 
 
 def _begin_turn(req, idx, now):
@@ -183,7 +217,7 @@ def _fail(req, now, detail):
 def view(req):
     """The ``request`` object that ``status`` prints."""
     lost = req["state"] == UNCLAIMED
-    return {
+    shown = {
         "id": req["id"], "from": req["from"], "subject": req["subject"],
         "state": req["state"], "to": None if lost else holder(req),
         "then": [] if lost else req["to"][req["idx"] + 1:],
@@ -191,3 +225,6 @@ def view(req):
         "result": req["result"], "escalate": req["escalate"],
         "body": req["body"], "ack_within": req["ack_within"], "created": req["created"],
     }
+    if "origin" in req:
+        shown["origin"] = {"node": req["origin"]["node"], "request": req["origin"]["request"]}
+    return shown

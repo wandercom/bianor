@@ -1,9 +1,8 @@
 """Commands that only touch state. Each returns the JSON object to print."""
 import hashlib
 import json
-import secrets
 
-from . import clock, lifecycle
+from . import clock, envelope, exchange, lifecycle, text
 
 
 def _due_all(data, now):
@@ -33,22 +32,73 @@ def bots(store):
     return {"ok": True, "bots": listing}
 
 
+def node(store, name):
+    """Name this root once; the same name again is fine, another is refused."""
+    with store.transaction() as data:
+        current = data.get("node")
+        if current is not None and current != name:
+            return {"ok": False, "reason": "node-already-named", "node": current}
+        data["node"] = name
+    return {"ok": True, "node": name}
+
+
+def peer(store, name, present):
+    """Put ``name`` on the peer list or take it off; twice is the same as once."""
+    with store.transaction() as data:
+        if present and name == data.get("node"):
+            return {"ok": False, "reason": "own-node"}
+        names = set(data.get("peers", ()))
+        if present:
+            names.add(name)
+        else:
+            names.discard(name)
+        if names or "peers" in data:
+            data["peers"] = sorted(names)
+        return {"ok": True, "peers": sorted(names)}
+
+
+def peers(store):
+    with store.transaction() as data:
+        return {"ok": True, "node": data.get("node"), "peers": sorted(data.get("peers", ()))}
+
+
+def _resolve(data, to):
+    """Check a ``--to`` list entry by entry; ``(addressees, None)`` or ``(None, refusal)``.
+
+    ``BOT@NODE`` with this root's own node name is the local ``BOT``. A bot on
+    another node cannot be checked here; its own machine answers for it.
+    """
+    own, accepted, resolved = data.get("node"), exchange.peers(data), []
+    for entry in to:
+        bot, where = text.split_address(entry)
+        if where is None or where == own:
+            if bot not in data["bots"]:
+                return None, {"ok": False, "reason": "unknown-bot", "bot": bot}
+            resolved.append(bot)
+        elif own is None:
+            return None, {"ok": False, "reason": "no-node"}
+        elif where not in accepted:
+            return None, {"ok": False, "reason": "unknown-peer", "node": where}
+        else:
+            resolved.append(entry)
+    return resolved, None
+
+
 def send(store, sender, to, subject, body, ack_within, escalate):
-    key = hashlib.sha256(json.dumps([sender, to, subject, body]).encode("utf-8")).hexdigest()
     with store.transaction() as data:
         now = clock.now()  # judged while the lock is held
         _due_all(data, now)
-        for name in to:
-            if name not in data["bots"]:
-                return {"ok": False, "reason": "unknown-bot", "bot": name}
+        to, refusal = _resolve(data, to)
+        if refusal:
+            return refusal
+        key = hashlib.sha256(json.dumps([sender, to, subject, body]).encode("utf-8")).hexdigest()
         for req in data["requests"]:
             if req["key"] == key and req["state"] in lifecycle.OPEN_STATES:
                 return {"ok": True, "request": req["id"], "to": lifecycle.holder(req),
                         "ack_by": req["ack_by"], "duplicate": True}
-        taken = {r["id"] for r in data["requests"]}
-        rid = "r-" + secrets.token_hex(5)
-        while rid in taken:
-            rid = "r-" + secrets.token_hex(5)
+        if not exchange.request_fits(data, to, sender, subject, body):
+            return {"ok": False, "reason": "too-large"}
+        rid = lifecycle.fresh_id(data["requests"])
         req, events = lifecycle.new_request(
             rid, key, sender, to, subject, body, ack_within, escalate, now)
         data["requests"].append(req)
@@ -57,28 +107,42 @@ def send(store, sender, to, subject, body, ack_within, escalate):
                 "duplicate": False}
 
 
-def _act(store, rid, operation, *args):
+_ANSWER = {envelope.ACK: lifecycle.ack, envelope.DECLINE: lifecycle.decline,
+           envelope.DONE: lifecycle.done}
+
+
+def _act(store, rid, kind, bot, words=None):
+    """A bot's ``ack``, ``decline`` or ``done``.
+
+    When the request came from another machine, the answer is also owed to
+    that machine: the next ``carry`` writes it. An answer that no envelope
+    could hold is refused here, where the bot can still shorten it.
+    """
     with store.transaction() as data:
         now = clock.now()
         _due_all(data, now)  # also hands on requests other than this one
         req = find(data, rid)
         if req is None:
             return {"ok": False, "reason": "unknown-request"}
-        reply, events = operation(req, *args, now)
+        if not exchange.answer_fits(data, req, kind, bot, words, now):
+            return {"ok": False, "reason": "too-large"}
+        args = (req, bot, now) if kind == envelope.ACK else (req, bot, words, now)
+        reply, events = _ANSWER[kind](*args)
         data["events"].extend(events)
+        exchange.note_answer(data, req, kind, bot, words, events, now)
         return reply
 
 
 def ack(store, rid, bot):
-    return _act(store, rid, lifecycle.ack, bot)
+    return _act(store, rid, envelope.ACK, bot)
 
 
 def decline(store, rid, bot, reason):
-    return _act(store, rid, lifecycle.decline, bot, reason)
+    return _act(store, rid, envelope.DECLINE, bot, reason)
 
 
 def done(store, rid, bot, result):
-    return _act(store, rid, lifecycle.done, bot, result)
+    return _act(store, rid, envelope.DONE, bot, result)
 
 
 def status(store, rid):
@@ -94,8 +158,9 @@ def status(store, rid):
             "ok": True,
             "open": [lifecycle.view(r) for r in data["requests"]
                      if r["state"] in lifecycle.OPEN_STATES],
+            # only requests sent from this root: a copy's sender stays in charge of it
             "needs_person": [lifecycle.view(r) for r in data["requests"]
-                             if r["state"] == lifecycle.UNCLAIMED],
+                             if r["state"] == lifecycle.UNCLAIMED and "origin" not in r],
         }
 
 
