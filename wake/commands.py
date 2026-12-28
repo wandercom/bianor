@@ -34,9 +34,9 @@ def bots(store):
 
 
 def send(store, sender, to, subject, body, ack_within, escalate):
-    now = clock.now()
     key = hashlib.sha256(json.dumps([sender, to, subject, body]).encode("utf-8")).hexdigest()
     with store.transaction() as data:
+        now = clock.now()  # judged while the lock is held
         _due_all(data, now)
         for name in to:
             if name not in data["bots"]:
@@ -58,8 +58,8 @@ def send(store, sender, to, subject, body, ack_within, escalate):
 
 
 def _act(store, rid, operation, *args):
-    now = clock.now()
     with store.transaction() as data:
+        now = clock.now()
         _due_all(data, now)  # also hands on requests other than this one
         req = find(data, rid)
         if req is None:
@@ -82,8 +82,8 @@ def done(store, rid, bot, result):
 
 
 def status(store, rid):
-    now = clock.now()
     with store.transaction() as data:
+        now = clock.now()
         _due_all(data, now)
         if rid is not None:
             req = find(data, rid)
@@ -100,8 +100,8 @@ def status(store, rid):
 
 
 def log(store, rid):
-    now = clock.now()
     with store.transaction() as data:
+        now = clock.now()
         _due_all(data, now)
         if rid is not None and find(data, rid) is None:
             return {"ok": False, "reason": "unknown-request"}

@@ -41,7 +41,7 @@ def parse(text):
 def format(moment):
     """Render an instant as RFC 3339 UTC, with fractions only when present."""
     moment = moment.astimezone(timezone.utc)
-    stamp = moment.strftime("%Y-%m-%dT%H:%M:%S")
+    stamp = "%04d-%s" % (moment.year, moment.strftime("%m-%dT%H:%M:%S"))
     if moment.microsecond:
         stamp += (".%06d" % moment.microsecond).rstrip("0")
     return stamp + "Z"

@@ -1,6 +1,5 @@
 """Getting a request into a session: ``wait`` (listener) and ``tick`` (command)."""
 import secrets
-import sys
 import time
 from contextlib import contextmanager
 
@@ -30,7 +29,11 @@ def wait(store, bot, timeout, out, program):
             for req in data["requests"]:
                 data["events"].extend(lifecycle.apply_due(req, now))
             for req in data["requests"]:
-                if req["state"] == lifecycle.SENT and lifecycle.holder(req) == bot:
+                if req["state"] == lifecycle.SENT and req["claim"]:
+                    # a wake command is running for it (or its tick died)
+                    data["events"].extend(lifecycle.expire_stale_claim(req, now, time.time()))
+                if (req["state"] == lifecycle.SENT and not req["claim"]
+                        and lifecycle.holder(req) == bot):
                     blocks.append(text.render(req, bot, now, program, store.root))
                     data["events"].extend(lifecycle.mark_delivered(req, now))
         if blocks:
@@ -60,20 +63,24 @@ def tick(store, program):
     return tick_with_events(store, program)[0]
 
 
-def tick_with_events(store, program):
+def tick_with_events(store, program, stop=None):
     """Like ``tick``; also returns the events this tick added, oldest first.
 
     ``serve`` decides "changed" from the events: a hand-over by time has no
-    attempt, and it is exactly what serve exists to apply.
+    attempt, and it is exactly what serve exists to apply. ``stop``, if given,
+    is looked at between attempts: once true no further wake command is
+    started (one already running is never cut).
     """
     added = []
-    now = clock.now()
     with _recorded(store, added) as data:
+        now = clock.now()
         commands._due_all(data, now)
         candidates = [r["id"] for r in data["requests"]
                       if lifecycle.wake_due(r, data["bots"])]
     attempts = []
     for rid in candidates:
+        if stop is not None and stop():
+            break
         outcome = _attempt(store, rid, added, program)
         if outcome:
             attempts.append(outcome)

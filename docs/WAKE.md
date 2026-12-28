@@ -60,8 +60,11 @@ The launcher supplies its own path. When called without
   Events that other processes add (a session's own `ack` and `done`) are not
   that tick's and do not appear in serve's output; read them with `log`. A tick
   that raises is shown on stderr as the usual JSON error line and the loop
-  goes on. Stopping takes effect between ticks (within about 0.2 s), never in the
-  middle of a state transaction.
+  goes on. Stopping takes effect within about 0.2 s of the signal when idle. During a
+  tick no further wake command is started after the signal; one already running
+  finishes and its outcome is recorded, that tick's line is printed, and `serve`
+  exits. Requests not attempted stay `sent` for a later tick. A state
+  transaction is never cut.
 - **Life of a request.** `send` addresses the first bot; the limit runs from
   then, delivered or not. Past the limit without `ack`, the next command that
   reads the request (a `tick`, a `status`, another bot's running `wait`, ...)
@@ -118,7 +121,16 @@ server and `$TMUX` are never used. `--target` is a pane id (`%3`) or
 target is resolved to exactly one pane id from `list-panes -a` *before* anything
 is loaded; a missing pane, a dead pane (`#{pane_dead}`) or a pane in a tmux mode
 such as copy mode (`#{pane_in_mode}`, which would swallow the Enter) is refused
-with exit 1 and nothing typed. Then it loads a buffer named uniquely to the run,
+with exit 1 and nothing typed; so is a pane whose input is disabled
+(`select-pane -d`, `#{pane_input_off}`) and a pane in a window with
+`synchronize-panes` on (the Enter would reach every pane of the window). A pane
+id that tmux lists under several grouped sessions is one pane. Runs at the same
+pane of the same server take turns: each holds an `flock` on
+`/tmp/bianor-wake-UID/HASH.lock` (HASH of the server's socket path as tmux
+reports it and the pane id, so `--socket NAME` and `--socket PATH` for one
+server meet) from before the paste until the process ends, so the OS releases it
+however the run ends. Waiting for the turn stays inside the 25 s budget; a run
+that cannot get its turn exits 1 with nothing typed. Then it loads a buffer named uniquely to the run,
 pastes it with `paste-buffer -p -d` into that pane id, deletes the buffer on
 every path, waits a fixed 0.3 s so a terminal UI has finished the paste, and
 sends one Enter. Control characters (Cc) other than newline are dropped from the
@@ -493,13 +505,14 @@ no request was sent to any of them.
   then re-reads the request and applies the result only if it is still `sent`,
   with the same addressee and turn.
 - **Stale claim.** A claim older than 45 s of real time belongs to a `tick` that
-  died (the command gets 30 s). The next tick counts it as one failed attempt
+  died (the command gets 30 s). The next tick, or a `wait`, counts it as one failed attempt
   (`wake-attempt-failed`, "abandoned") and may try again, so a request cannot
   wedge and still reaches `wake-failed` after three.
 - **`wait` order.** Under the lock the request is marked `delivered` and its
   event written; after the lock is released the block is printed. Two `wait`s
   for one bot never print the same request and a stalled reader cannot block
-  other commands. If the process dies between the two, the log shows
+  other commands. A `wait` leaves a request alone while a wake command for it
+  is running (it has a claim), so a request reaches its bot one way only. If the process dies between the two, the log shows
   `delivered` and the running limit still hands the request on.
 - `send` removes Unicode control characters (Cc) from every field, and U+2028 and
   U+2029 from `--from`, `--subject` and `--escalate`; only the body keeps
@@ -599,6 +612,10 @@ To take this request run `/Users/jmc/Code/wandercom/bianor-lanes/replypath-coder
 - The 30 s kill was exercised by hand with a shell command that leaves a
   background child; not tested on Linux or with other process trees.
 - A stale claim (a `tick` killed mid-run) was reasoned about, not reproduced.
+- The year formatting fault (year 999 written without padding) was not reproduced;
+  macOS pads the year.
+- Nothing in the review-14 fixes was run on tmux 3.4 or on Linux.
+- The per-pane lock files under `/tmp/bianor-wake-UID` are never removed.
 - Behaviour at exactly `now == ack_by` is unspecified (a request is handed on
   only when `now` is strictly later).
 - Many-process behaviour was checked with a handful of simultaneous `send`s and

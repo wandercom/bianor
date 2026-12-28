@@ -11,9 +11,12 @@ for the session's answer. Exit 0 only if both succeeded, 1 on refusal or
 failure (reason on stderr), 2 on bad options.
 """
 import argparse
+import fcntl
+import hashlib
 import os
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import time
@@ -21,6 +24,7 @@ import unicodedata
 
 BUDGET = 25.0       # all tmux calls together; tick kills an adapter at 30 s
 PER_CALL = 5.0
+TURN_RESERVE = 6.0  # budget kept back, once we hold the turn, for the tmux calls and the pause
 ENTER_GAP = 0.3     # lets a TUI finish the paste before it sees Enter
 
 
@@ -68,15 +72,16 @@ def resolve(tmux, target):
     if not by_id and not named:
         raise Refused("target %r is not a pane id or SESSION:WINDOW.PANE" % target)
     listing = tmux.run("list-panes", "-a", "-F",
-                       "#{pane_id} #{window_index} #{pane_index} #{pane_in_mode} #{pane_dead} #{session_name}")
-    found = []
+                       "#{pane_id} #{window_index} #{pane_index} #{pane_in_mode} #{pane_dead} "
+                       "#{pane_input_off} #{pane_synchronized} #{session_name}")
+    found = {}  # a pane of grouped sessions is listed once per session: one pane
     for line in listing.splitlines():
-        pane, window, index, in_mode, dead, session = line.split(" ", 5)
+        pane, window, index, in_mode, dead, input_off, sync, session = line.split(" ", 7)
         if by_id and pane == target or named and (session, window, index) == named.groups():
-            found.append((pane, in_mode, dead))
+            found.setdefault(pane, (in_mode, dead, input_off, sync))
     if len(found) != 1:
         raise Refused("target %r is not exactly one pane (%d found)" % (target, len(found)))
-    pane, in_mode, dead = found[0]
+    pane, (in_mode, dead, input_off, sync) = next(iter(found.items()))
     # A pane in a tmux mode (copy mode, say) would swallow the Enter and the
     # program never get the line, yet we would report a hand-over; refuse and
     # let tick retry. The operator's mode is left alone.
@@ -84,7 +89,59 @@ def resolve(tmux, target):
         raise Refused("pane %s is dead; nothing typed" % pane)
     if in_mode == "1":
         raise Refused("pane %s is in a tmux mode (copy mode?); nothing typed" % pane)
+    if input_off == "1":
+        raise Refused("pane %s has its input disabled; nothing typed" % pane)
+    # With synchronize-panes the paste reaches the named pane only, but the
+    # Enter would reach every pane of the window.
+    if sync == "1":
+        raise Refused("pane %s is in a window with synchronize-panes on; nothing typed" % pane)
     return pane
+
+
+def lock_path(tmux, pane):
+    """The lock file of this pane on this server, in a private per-user folder.
+
+    Keyed on the socket path tmux itself reports, so ``--socket NAME`` and
+    ``--socket PATH`` for one server meet, plus the resolved pane id.
+    """
+    sock = tmux.run("display-message", "-p", "#{socket_path}").strip()
+    if not sock:
+        raise Refused("tmux did not report its socket path")
+    folder = "/tmp/bianor-wake-%d" % os.getuid()
+    try:
+        os.mkdir(folder, 0o700)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        raise Refused("cannot create %s: %s" % (folder, exc))
+    info = os.lstat(folder)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise Refused("%s is not a folder of ours" % folder)
+    name = hashlib.sha256(("%s\0%s" % (sock, pane)).encode("utf-8")).hexdigest()[:32]
+    return os.path.join(folder, name + ".lock")
+
+
+def take_turn(tmux, pane):
+    """Hold an flock for this pane until the process ends; ``Refused`` if not got in time.
+
+    The operating system drops it when the process ends for any reason, so a
+    run killed by tick's 30 s limit cannot leave the pane locked.
+    """
+    path = lock_path(tmux, pane)
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        raise Refused("cannot open lock %s: %s" % (path, exc))
+    give_up = tmux.deadline - TURN_RESERVE
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if time.monotonic() >= give_up:
+                os.close(fd)
+                raise Refused("pane %s is busy with another request; nothing typed" % pane)
+            time.sleep(0.05)
 
 
 def clean(raw):
@@ -110,6 +167,8 @@ def main():
     buffer = "bianor-%d-%s" % (os.getpid(), secrets.token_hex(4))
     try:
         pane = resolve(tmux, opts.target)
+        take_turn(tmux, pane)  # held until this process ends
+        pane = resolve(tmux, pane)  # the pane may have changed while we waited
         try:
             tmux.run("load-buffer", "-b", buffer, "-", data=text.encode("utf-8"))
             tmux.run("paste-buffer", "-p", "-d", "-b", buffer, "-t", pane)

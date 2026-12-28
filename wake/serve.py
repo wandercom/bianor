@@ -38,7 +38,8 @@ def serve(store, every, out, program):
     signal.signal(signal.SIGINT, on_signal)
     while not code:
         try:
-            result, events = delivery.tick_with_events(store, program)
+            result, events = delivery.tick_with_events(
+                store, program, lambda: bool(code))
             if events:
                 _line(out, {"ok": True, "attempts": result["attempts"], "events": events})
         except BrokenPipeError:

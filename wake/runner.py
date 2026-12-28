@@ -44,15 +44,21 @@ def run(argv, stdin_text, request_id, program, root):
     """
     env = dict(os.environ, BIANOR_WAKE_REQUEST=request_id,
                BIANOR_WAKE_BIN=program, BIANOR_WAKE_ROOT=root)
-    with tempfile.TemporaryFile() as err:
+    # The block is stdin from a temporary file, not a pipe: a command that reads
+    # none of it, or a background child that keeps stdin open, cannot make us
+    # wait on a stream. Only the command's own exit (or the limit) decides.
+    with tempfile.TemporaryFile() as err, tempfile.TemporaryFile() as inp:
+        inp.write(stdin_text.encode("utf-8"))
+        inp.flush()
+        inp.seek(0)
         try:
             proc = subprocess.Popen(
-                argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                argv, stdin=inp, stdout=subprocess.DEVNULL,
                 stderr=err, env=env, start_new_session=True)
         except (OSError, ValueError) as exc:
             return False, "could not start: %s" % exc
         try:
-            proc.communicate(stdin_text.encode("utf-8"), timeout=WAKE_TIMEOUT_SECONDS)
+            proc.wait(timeout=WAKE_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)

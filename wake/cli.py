@@ -154,7 +154,7 @@ def _run(argv, out, program):
                 timeout = float(opts["--timeout"])
             except ValueError:
                 timeout = -1.0
-            if math.isnan(timeout) or timeout < 0:
+            if not math.isfinite(timeout) or timeout < 0:
                 raise UsageError("--timeout must be a non-negative number")
         return delivery.wait(Store(root), bot, timeout, out.buffer, program)
     if command in ("ack", "decline", "done"):
