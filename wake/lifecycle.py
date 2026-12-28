@@ -1,0 +1,193 @@
+"""The life of a request, as functions over a request dict and a time.
+
+No file or process code lives here. Every function mutates the request it is
+given and returns the events to append to the log. Refusals are returned as
+values (``{"ok": False, "reason": ...}``), never raised.
+
+A request is addressed to ``to[idx]``. Each time it becomes addressed to a bot
+a *turn* starts: a new entry in ``holders``, a fresh limit (``ack_by``) and a
+zero count of failed wake attempts.
+"""
+from datetime import timedelta
+
+from . import clock
+
+SENT, DELIVERED, ACKNOWLEDGED, DONE, UNCLAIMED = (
+    "sent", "delivered", "acknowledged", "done", "unclaimed")
+OPEN_STATES = (SENT, DELIVERED, ACKNOWLEDGED)
+MAX_WAKE_ATTEMPTS = 3
+# A claim is real elapsed time: the wake command gets 30 s, so a claim older
+# than that plus a margin belongs to a tick that died. See docs/WAKE.md.
+CLAIM_STALE_SECONDS = 45
+
+
+def _event(now, rid, kind, bot, detail=None):
+    return {"at": clock.format(now), "request": rid, "kind": kind, "bot": bot, "detail": detail}
+
+
+def holder(req):
+    """The bot of the latest turn (the finisher once the request is done)."""
+    return req["holders"][-1]["bot"]
+
+
+def new_request(rid, key, sender, to, subject, body, ack_within, escalate, now):
+    """Create a request addressed to ``to[0]``; returns ``(request, events)``."""
+    req = {
+        "id": rid, "key": key, "from": sender, "to": list(to), "subject": subject,
+        "body": body, "ack_within": ack_within, "escalate": escalate,
+        "created": clock.format(now), "state": SENT, "idx": 0, "ack_by": None,
+        "holders": [], "result": None, "attempts": 0, "claim": None,
+    }
+    _begin_turn(req, 0, now)
+    return req, [_event(now, rid, "sent", to[0])]
+
+
+def _begin_turn(req, idx, now):
+    req.update(idx=idx, state=SENT, attempts=0, claim=None,
+               ack_by=clock.format(now + timedelta(seconds=req["ack_within"])))
+    req["holders"].append({"bot": req["to"][idx], "from": clock.format(now),
+                           "until": None, "outcome": None})
+
+
+def _pass_on(req, now, outcome, detail):
+    """End the current turn with ``outcome`` and address the next bot, if any."""
+    rid, who = req["id"], holder(req)
+    turn = req["holders"][-1]
+    turn["until"], turn["outcome"] = clock.format(now), outcome
+    events = [_event(now, rid, outcome, who, detail)]
+    nxt = req["idx"] + 1
+    if nxt < len(req["to"]):
+        _begin_turn(req, nxt, now)
+        events.append(_event(now, rid, "handed-on", req["to"][nxt], "after %s by %s" % (outcome, who)))
+    else:
+        req.update(state=UNCLAIMED, ack_by=None, claim=None)
+        events.append(_event(now, rid, "unclaimed", None, "escalate: %s" % req["escalate"]))
+    return events
+
+
+def apply_due(req, now):
+    """Hand the request on if its limit has passed unacknowledged.
+
+    Acknowledged, done and unclaimed requests are never handed on by time.
+    """
+    if req["state"] in (SENT, DELIVERED) and now > clock.parse(req["ack_by"]):
+        return _pass_on(req, now, "timed-out", "no ack by %s" % req["ack_by"])
+    return []
+
+
+def _refuse(req, bot):
+    """The refusal for a bot that may not act on ``req`` now, else ``None``."""
+    if req["state"] == UNCLAIMED:
+        return {"ok": False, "reason": "not-addressee", "to": None}
+    current = holder(req)
+    if bot != current:
+        return {"ok": False, "reason": "not-addressee", "to": current}
+    if req["state"] == DONE:
+        return {"ok": False, "reason": "closed"}
+    return None
+
+
+def ack(req, bot, now):
+    """``bot`` takes the request. Idempotent for the holder."""
+    events = apply_due(req, now)
+    refusal = _refuse(req, bot)
+    if refusal:
+        return refusal, events
+    if req["state"] != ACKNOWLEDGED:
+        req.update(state=ACKNOWLEDGED, ack_by=None, claim=None)
+        req["holders"][-1]["outcome"] = "acknowledged"
+        events.append(_event(now, req["id"], "acknowledged", bot))
+    return {"ok": True, "request": req["id"], "state": ACKNOWLEDGED, "to": bot}, events
+
+
+def decline(req, bot, reason, now):
+    """``bot`` refuses the request (even after ack); it goes to the next bot."""
+    events = apply_due(req, now)
+    refusal = _refuse(req, bot)
+    if refusal:
+        return refusal, events
+    events += _pass_on(req, now, "declined", reason)
+    to = None if req["state"] == UNCLAIMED else holder(req)
+    return {"ok": True, "request": req["id"], "state": req["state"], "to": to}, events
+
+
+def done(req, bot, result, now):
+    """``bot`` finishes an acknowledged request."""
+    events = apply_due(req, now)
+    refusal = _refuse(req, bot)
+    if refusal:
+        return refusal, events
+    if req["state"] != ACKNOWLEDGED:
+        return {"ok": False, "reason": "not-acknowledged"}, events
+    turn = req["holders"][-1]
+    turn["until"], turn["outcome"] = clock.format(now), "done"
+    req.update(state=DONE, result=result, ack_by=None, claim=None)
+    events.append(_event(now, req["id"], "done", bot, result))
+    return {"ok": True, "request": req["id"], "state": DONE, "to": bot}, events
+
+
+def mark_delivered(req, now):
+    """A ``wait`` is about to print this request."""
+    req["state"] = DELIVERED
+    return [_event(now, req["id"], "delivered", holder(req), "printed by wait")]
+
+
+def wake_due(req, registry):
+    """The wake command to run for ``req`` now, or ``None``."""
+    if req["state"] != SENT:
+        return None
+    entry = registry.get(holder(req))
+    return entry["argv"] if entry and entry["wake"] == "command" else None
+
+
+def expire_stale_claim(req, now, real_now):
+    """Count a claim whose tick died as one failed attempt, so it cannot wedge."""
+    claim = req["claim"]
+    if not claim or real_now - claim["real"] < CLAIM_STALE_SECONDS:
+        return []
+    req["claim"] = None
+    return _fail(req, now, "wake attempt abandoned (its tick died)")
+
+
+def claim_attempt(req, token, real_now):
+    """Reserve the one wake attempt so a concurrent tick skips this request."""
+    req["claim"] = {"token": token, "turn": len(req["holders"]), "real": real_now}
+
+
+def settle_attempt(req, token, ok, detail, now):
+    """Apply a finished wake attempt if it still makes sense.
+
+    It does when the claim is still ours and the request is still ``sent`` in
+    the same turn; otherwise whatever happened meanwhile stands.
+    """
+    claim = req["claim"]
+    if not claim or claim["token"] != token:
+        return []
+    req["claim"] = None
+    if req["state"] != SENT or claim["turn"] != len(req["holders"]):
+        return []
+    if ok:
+        req["state"] = DELIVERED
+        return [_event(now, req["id"], "delivered", holder(req), "wake command exited 0")]
+    return _fail(req, now, detail)
+
+
+def _fail(req, now, detail):
+    req["attempts"] += 1
+    events = [_event(now, req["id"], "wake-attempt-failed", holder(req), detail)]
+    if req["attempts"] >= MAX_WAKE_ATTEMPTS:
+        events += _pass_on(req, now, "wake-failed", detail)
+    return events
+
+
+def view(req):
+    """The ``request`` object that ``status`` prints."""
+    lost = req["state"] == UNCLAIMED
+    return {
+        "id": req["id"], "from": req["from"], "subject": req["subject"],
+        "state": req["state"], "to": None if lost else holder(req),
+        "then": [] if lost else req["to"][req["idx"] + 1:],
+        "ack_by": req["ack_by"], "holders": [dict(h) for h in req["holders"]],
+        "result": req["result"], "escalate": req["escalate"],
+        "body": req["body"], "ack_within": req["ack_within"], "created": req["created"],
+    }

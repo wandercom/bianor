@@ -1,0 +1,220 @@
+"""Argument parsing, JSON output and exit codes.
+
+Parsing is hand-written because values such as ``--body -x`` must be taken as
+values, which argparse refuses.
+"""
+import json
+import math
+import os
+import re
+import sys
+
+from . import clock, commands, delivery, serve, text
+from .errors import StoreError, UsageError
+from .store import Store
+
+MAX_ACK_WITHIN = 10 ** 9
+
+# command -> (positional names, {option: required})
+SPEC = {
+    "register": (["BOT"], {"--wake": True, "--argv": False}),
+    "where": ([], {}),
+    "bots": ([], {}),
+    "send": ([], {"--from": True, "--to": True, "--subject": True, "--body": True,
+                  "--ack-within": False, "--escalate": False}),
+    "wait": (["BOT"], {"--timeout": False}),
+    "ack": (["REQUEST"], {"--bot": True}),
+    "decline": (["REQUEST"], {"--bot": True, "--reason": True}),
+    "done": (["REQUEST"], {"--bot": True, "--result": True}),
+    "tick": ([], {}),
+    "serve": ([], {"--every": False}),
+    "status": (["REQUEST?"], {}),
+    "log": (["REQUEST?"], {}),
+}
+
+
+def _parse(command, tokens):
+    names, options = SPEC[command]
+    opts, pos, i = {}, [], 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            pos.extend(tokens[i + 1:])
+            break
+        if tok.startswith("--"):
+            name, eq, value = tok.partition("=")
+            if name not in options:
+                raise UsageError("unknown option %s for %s" % (name, command))
+            if not eq:
+                if i + 1 >= len(tokens):
+                    raise UsageError("%s needs a value" % name)
+                i += 1
+                value = tokens[i]
+            if name in opts:
+                raise UsageError("%s given twice" % name)
+            opts[name] = value
+        elif tok.startswith("-") and len(tok) > 1:
+            raise UsageError("unknown option %s for %s" % (tok, command))
+        else:
+            pos.append(tok)
+        i += 1
+    for name, required in options.items():
+        if required and name not in opts:
+            raise UsageError("%s requires %s" % (command, name))
+    most = len(names)
+    least = len([n for n in names if not n.endswith("?")])
+    if not least <= len(pos) <= most:
+        raise UsageError("%s takes %s" % (command, " ".join(names) or "no arguments"))
+    return pos, opts
+
+
+def _nonempty(value, what, keep_newline=False):
+    cleaned = text.clean(value, keep_newline)
+    if not cleaned:
+        raise UsageError("%s must not be empty" % what)
+    return cleaned
+
+
+def _body(value):
+    if value.startswith("@"):
+        try:
+            with open(value[1:], encoding="utf-8", newline="") as handle:
+                value = handle.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise UsageError("cannot read body file: %s" % exc)
+    return _nonempty(value, "body", keep_newline=True)
+
+
+def _run(argv, out, program):
+    rest = list(argv)
+    root = None
+    if rest and (rest[0] == "--root" or rest[0].startswith("--root=")):
+        if rest[0] == "--root":
+            if len(rest) < 2:
+                raise UsageError("--root needs a value")
+            root, rest = rest[1], rest[2:]
+        else:
+            root, rest = rest[0][len("--root="):], rest[1:]
+    if not rest:
+        raise UsageError("no command given")
+    command, tokens = rest[0], rest[1:]
+    if command not in SPEC:
+        raise UsageError("unknown command %r" % command)
+    root = root if root is not None else os.environ.get("BIANOR_WAKE_ROOT")
+    if not root:
+        raise UsageError("no root: give --root DIR or set BIANOR_WAKE_ROOT")
+    # Preserve .. after symlinks and avoid probing the root for where.
+    if not os.path.isabs(root):
+        root = os.path.join(os.getcwd(), root)
+    if command == "where" and tokens:
+        raise UsageError("where takes no arguments")
+    pos, opts = _parse(command, tokens)
+    clock.now()  # a bad BIANOR_WAKE_NOW is a usage error for every command
+
+    if command == "where":
+        return _emit(out, {"ok": True, "bin": program, "root": root})
+    if command == "register":
+        bot = text.check_bot(pos[0])
+        wake, raw = opts["--wake"], opts.get("--argv")
+        if wake not in ("listener", "command"):
+            raise UsageError("--wake must be listener or command")
+        parsed = None
+        if wake == "listener" and raw is not None:
+            raise UsageError("--argv is only for --wake command")
+        if wake == "command":
+            if raw is None:
+                raise UsageError("--wake command needs --argv")
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = None
+            if (not isinstance(parsed, list) or not parsed
+                    or not all(isinstance(a, str) for a in parsed)):
+                raise UsageError("--argv must be a JSON array of one or more strings")
+        return _emit(out, commands.register(Store(root), bot, wake, parsed))
+    if command == "send":
+        to = opts["--to"].split(",")
+        for name in to:
+            text.check_bot(name, "--to entry")
+        within = opts.get("--ack-within", "300")
+        if not re.fullmatch(r"[0-9]+", within) or not 0 < int(within) <= MAX_ACK_WITHIN:
+            raise UsageError("--ack-within must be a positive integer")
+        escalate = opts.get("--escalate")
+        if escalate is not None:
+            escalate = _nonempty(escalate, "--escalate")
+        args = (_nonempty(opts["--from"], "--from"), to,
+                _nonempty(opts["--subject"], "--subject"), _body(opts["--body"]),
+                int(within), escalate)
+        return _emit(out, commands.send(Store(root), *args))
+    if command == "wait":
+        bot = text.check_bot(pos[0])
+        timeout = None
+        if "--timeout" in opts:
+            try:
+                timeout = float(opts["--timeout"])
+            except ValueError:
+                timeout = -1.0
+            if not math.isfinite(timeout) or timeout < 0:
+                raise UsageError("--timeout must be a non-negative number")
+        return delivery.wait(Store(root), bot, timeout, out.buffer, program)
+    if command in ("ack", "decline", "done"):
+        bot = text.check_bot(opts["--bot"], "--bot")
+        store = Store(root)
+        if command == "ack":
+            reply = commands.ack(store, pos[0], bot)
+        elif command == "decline":
+            reply = commands.decline(store, pos[0], bot, _nonempty(opts["--reason"], "--reason"))
+        else:
+            reply = commands.done(store, pos[0], bot, _nonempty(opts["--result"], "--result"))
+        return _emit(out, reply)
+    if command == "serve":
+        every = serve.DEFAULT_EVERY
+        if "--every" in opts:
+            try:
+                every = float(opts["--every"])
+            except ValueError:
+                every = -1.0
+            if not 0 < every <= serve.MAX_EVERY:  # false for NaN as well
+                raise UsageError("--every must be a number of seconds above 0 and at most %d"
+                                 % serve.MAX_EVERY)
+        return serve.serve(Store(root), every, out, program)
+    store = Store(root)
+    if command == "bots":
+        return _emit(out, commands.bots(store))
+    if command == "tick":
+        return _emit(out, delivery.tick(store, program))
+    rid = pos[0] if pos else None
+    return _emit(out, commands.status(store, rid) if command == "status"
+                 else commands.log(store, rid))
+
+
+def _emit(out, obj):
+    out.write(json.dumps(obj) + "\n")
+    out.flush()
+    return 0
+
+
+def _fail(kind, exc):
+    sys.stderr.write(json.dumps({"error": kind, "message": str(exc)}) + "\n")
+
+
+def main(argv=None, *, program=None):
+    """Return the exit code. Without an absolute program path, use this package's sibling launcher."""
+    try:
+        if program is None:
+            base = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+            program = os.path.join(base, "bin", "bianor-wake")
+        return _run(sys.argv[1:] if argv is None else argv, sys.stdout, program)
+    except UsageError as exc:
+        _fail("usage", exc)
+        return 2
+    except BrokenPipeError:
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    except StoreError as exc:
+        _fail("internal", exc)
+        return 1
+    except Exception as exc:  # never a traceback
+        _fail("internal", "%s: %s" % (type(exc).__name__, exc))
+        return 1

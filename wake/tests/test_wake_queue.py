@@ -1,0 +1,99 @@
+"""wake-real §2, common adapter and codex-queue decisions. No real agent."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+from test_wake_serve import REPO, WakeCase
+
+QUEUE = str(REPO / "wake/adapters/codex-queue")
+THREAD = "Review team 'β'"
+TEXT = "café\x00\t\x1b[201~\r\n'quoted' $HOME \x7f\x85\u2028end"
+CLEAN = "café[201~\n'quoted' $HOME \u2028end"
+
+STAND_IN = r"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+home = Path(__file__).parent
+args = sys.argv[1:]
+with (home / 'calls').open('a') as out:
+    print(json.dumps(args), file=out)
+mode = (home / 'mode').read_text()
+if args == ['--version']:
+    print('codex-cli 0.179.0')
+elif args[:1] != ['queue'] or mode == 'unsupported':
+    print("error: unrecognized subcommand 'queue'", file=sys.stderr)
+    sys.exit(2)
+elif '--help' in args:
+    print('Usage: codex queue --thread <THREAD> --message <TEXT>')
+elif mode == 'reject':
+    print('unknown thread', file=sys.stderr)
+    sys.exit(9)
+"""
+
+
+class Queue(WakeCase):
+    def setUp(self):
+        super().setUp()
+        self.program = self.home / "codex"
+        self.program.write_text(STAND_IN)
+        self.program.chmod(0o700)
+        e = self.options["env"]
+        e["PATH"] = str(self.home) + os.pathsep + e["PATH"]
+
+    def invoke(self, code, mode="accept", args=("--thread", THREAD), text=TEXT):
+        path = self.options["env"]["PATH"]
+        expected = None if mode == "absent" else str(self.program)
+        self.assertEqual(shutil.which("codex", path=path), expected,
+                         "unsafe PATH: refusing to start adapter")
+        (self.home / "mode").write_text(mode)
+        calls = self.home / "calls"
+        calls.write_text("")
+        p = subprocess.run([QUEUE, *args], input=text.encode(), capture_output=True,
+                           timeout=10, **self.options)
+        self.assertEqual(p.returncode, code, p.stderr)
+        if code:
+            self.assertTrue(p.stderr.strip())
+        return [json.loads(line) for line in calls.read_text().splitlines()]
+
+    def test_queue(self):
+        """Splitting, altering, duplicating or losing the submission or hiding rejection fails."""
+        for mode, code in [("accept", 0), ("reject", 1)]:
+            with self.subTest(mode=mode):
+                calls = self.invoke(code, mode)
+                messages = [a for a in calls if "--message" in a]
+                self.assertEqual(len(messages), 1, calls)
+                argv = messages[0]
+                self.assertEqual(argv[0], "queue")
+                self.assertNotIn("--help", argv)
+                for flag, value in [("--thread", THREAD), ("--message", CLEAN)]:
+                    self.assertEqual(argv.count(flag), 1)
+                    self.assertEqual(argv[argv.index(flag) + 1], value)
+
+    def test_unsupported(self):
+        """Reporting success with no queue or sending a message in a probe fails."""
+        calls = self.invoke(1, "unsupported")
+        self.assertTrue(calls)
+        self.assertFalse(any("--message" in a for a in calls), calls)
+
+    def test_missing(self):
+        """No executable must be a hand-over failure, not success or usage error."""
+        tools = self.home / "tools"
+        tools.mkdir()
+        (tools / "python3").symlink_to(sys.executable)
+        self.options["env"]["PATH"] = str(tools)
+        self.invoke(1, "absent")
+
+    def test_invalid(self):
+        """Missing or empty thread, invalid options and blank input must never submit."""
+        valid = ["--thread", THREAD]
+        cases = [(2, args, TEXT) for args in
+                 ([], ["--thread"], ["--thread", ""], valid + ["--bogus"])]
+        for code, args, text in cases + [(1, valid, ""), (1, valid, " \t\n")]:
+            with self.subTest(args=args, text=text):
+                calls = self.invoke(code, args=args, text=text)
+                self.assertFalse(any("--message" in a for a in calls), calls)
