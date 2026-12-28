@@ -16,7 +16,7 @@ def _line(out, obj):
     out.flush()  # a reader on a pipe must see the line while serve keeps running
 
 
-def serve(store, every, out):
+def serve(store, every, out, program):
     """Tick now and then ``every`` seconds after each tick ends; return the exit code.
 
     A line is printed for a tick only when it added events, so a hand-over by
@@ -38,7 +38,7 @@ def serve(store, every, out):
     signal.signal(signal.SIGINT, on_signal)
     while not code:
         try:
-            result, events = delivery.tick_with_events(store)
+            result, events = delivery.tick_with_events(store, program)
             if events:
                 _line(out, {"ok": True, "attempts": result["attempts"], "events": events})
         except BrokenPipeError:

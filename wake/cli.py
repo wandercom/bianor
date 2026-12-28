@@ -18,6 +18,7 @@ MAX_ACK_WITHIN = 10 ** 9
 # command -> (positional names, {option: required})
 SPEC = {
     "register": (["BOT"], {"--wake": True, "--argv": False}),
+    "where": ([], {}),
     "bots": ([], {}),
     "send": ([], {"--from": True, "--to": True, "--subject": True, "--body": True,
                   "--ack-within": False, "--escalate": False}),
@@ -84,7 +85,7 @@ def _body(value):
     return _nonempty(value, "body", keep_newline=True)
 
 
-def _run(argv, out):
+def _run(argv, out, program):
     rest = list(argv)
     root = None
     if rest and (rest[0] == "--root" or rest[0].startswith("--root=")):
@@ -102,9 +103,16 @@ def _run(argv, out):
     root = root if root is not None else os.environ.get("BIANOR_WAKE_ROOT")
     if not root:
         raise UsageError("no root: give --root DIR or set BIANOR_WAKE_ROOT")
+    # Preserve .. after symlinks and avoid probing the root for where.
+    if not os.path.isabs(root):
+        root = os.path.join(os.getcwd(), root)
+    if command == "where" and tokens:
+        raise UsageError("where takes no arguments")
     pos, opts = _parse(command, tokens)
     clock.now()  # a bad BIANOR_WAKE_NOW is a usage error for every command
 
+    if command == "where":
+        return _emit(out, {"ok": True, "bin": program, "root": root})
     if command == "register":
         bot = text.check_bot(pos[0])
         wake, raw = opts["--wake"], opts.get("--argv")
@@ -148,7 +156,7 @@ def _run(argv, out):
                 timeout = -1.0
             if math.isnan(timeout) or timeout < 0:
                 raise UsageError("--timeout must be a non-negative number")
-        return delivery.wait(Store(root), bot, timeout, out.buffer)
+        return delivery.wait(Store(root), bot, timeout, out.buffer, program)
     if command in ("ack", "decline", "done"):
         bot = text.check_bot(opts["--bot"], "--bot")
         store = Store(root)
@@ -169,12 +177,12 @@ def _run(argv, out):
             if not 0 < every <= serve.MAX_EVERY:  # false for NaN as well
                 raise UsageError("--every must be a number of seconds above 0 and at most %d"
                                  % serve.MAX_EVERY)
-        return serve.serve(Store(root), every, out)
+        return serve.serve(Store(root), every, out, program)
     store = Store(root)
     if command == "bots":
         return _emit(out, commands.bots(store))
     if command == "tick":
-        return _emit(out, delivery.tick(store))
+        return _emit(out, delivery.tick(store, program))
     rid = pos[0] if pos else None
     return _emit(out, commands.status(store, rid) if command == "status"
                  else commands.log(store, rid))
@@ -190,10 +198,13 @@ def _fail(kind, exc):
     sys.stderr.write(json.dumps({"error": kind, "message": str(exc)}) + "\n")
 
 
-def main(argv=None):
-    """Run the command line; returns the exit code."""
+def main(argv=None, *, program=None):
+    """Return the exit code. Without an absolute program path, use this package's sibling launcher."""
     try:
-        return _run(sys.argv[1:] if argv is None else argv, sys.stdout)
+        if program is None:
+            base = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+            program = os.path.join(base, "bin", "bianor-wake")
+        return _run(sys.argv[1:] if argv is None else argv, sys.stdout, program)
     except UsageError as exc:
         _fail("usage", exc)
         return 2

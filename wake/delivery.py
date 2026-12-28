@@ -10,7 +10,7 @@ from .errors import UsageError
 POLL_SECONDS = 0.2
 
 
-def wait(store, bot, timeout, out):
+def wait(store, bot, timeout, out, program):
     """Block until a request is addressed to ``bot``; print it; return 0 (3 on timeout).
 
     Delivery is at-least-once in the sense that a request is *marked* delivered
@@ -31,7 +31,7 @@ def wait(store, bot, timeout, out):
                 data["events"].extend(lifecycle.apply_due(req, now))
             for req in data["requests"]:
                 if req["state"] == lifecycle.SENT and lifecycle.holder(req) == bot:
-                    blocks.append(text.render(req, bot, now))
+                    blocks.append(text.render(req, bot, now, program, store.root))
                     data["events"].extend(lifecycle.mark_delivered(req, now))
         if blocks:
             out.write("\n".join(blocks).encode("utf-8"))
@@ -55,12 +55,12 @@ def _recorded(store, sink):
         sink.extend(data["events"][start:])
 
 
-def tick(store):
+def tick(store, program):
     """Hand on what is due, then make at most one wake attempt per request."""
-    return tick_with_events(store)[0]
+    return tick_with_events(store, program)[0]
 
 
-def tick_with_events(store):
+def tick_with_events(store, program):
     """Like ``tick``; also returns the events this tick added, oldest first.
 
     ``serve`` decides "changed" from the events: a hand-over by time has no
@@ -74,7 +74,7 @@ def tick_with_events(store):
                       if lifecycle.wake_due(r, data["bots"])]
     attempts = []
     for rid in candidates:
-        outcome = _attempt(store, rid, added)
+        outcome = _attempt(store, rid, added, program)
         if outcome:
             attempts.append(outcome)
     with _recorded(store, added) as data:
@@ -82,7 +82,7 @@ def tick_with_events(store):
     return {"ok": True, "attempts": attempts}, added
 
 
-def _attempt(store, rid, added):
+def _attempt(store, rid, added, program):
     """Claim, run and settle one wake attempt; the lock is not held while it runs."""
     token = secrets.token_hex(8)
     with _recorded(store, added) as data:
@@ -100,9 +100,9 @@ def _attempt(store, rid, added):
         if argv is None or req["claim"]:
             return None  # moved on meanwhile, or another tick is running it
         bot = lifecycle.holder(req)
-        block = text.render(req, bot, now)
+        block = text.render(req, bot, now, program, store.root)
         lifecycle.claim_attempt(req, token, time.time())
-    ok, detail = runner.run(argv, block, rid, store.root)
+    ok, detail = runner.run(argv, block, rid, program, store.root)
     with _recorded(store, added) as data:
         now = clock.now()
         commands._due_all(data, now)

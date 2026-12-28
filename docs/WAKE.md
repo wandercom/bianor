@@ -8,15 +8,19 @@ rendered block says so, and nothing here can carry a person's decision.
 Python 3.9+, standard library only, POSIX only, no network. State lives in a
 root directory (`--root DIR`, given before the command, or `BIANOR_WAKE_ROOT`).
 
-A woken session follows the block's own instruction, `bianor-wake ack ID --bot
-BOT`, which has no `--root`. So `bianor-wake` must be on the session's `PATH`
-and the session must have `BIANOR_WAKE_ROOT` set to the absolute root. A wake
-command started by `tick` gets `BIANOR_WAKE_ROOT` (absolute) and
-`BIANOR_WAKE_REQUEST` in its environment automatically; a listener session
-needs it exported where it runs `wait`, as below.
+Each reply names the running executable and root by absolute path. The session
+can run it from any directory without putting `bianor-wake` on `PATH` or setting
+wake variables. It needs access to those paths and `python3` on `PATH`.
+The CLI joins a relative root to the startup working directory as given,
+preserving `.` and `..` so that `..` after a symbolic link follows the filesystem.
+Even long-running `wait` and `serve` keep that same absolute path.
+The launcher supplies its own path. When called without
+`program`, `wake.cli.main` uses `bin/bianor-wake` beside the `wake/` package.
 
 ## Use
 
+    bin/bianor-wake --root DIR where
+    bin/bianor-wake --root DIR wait BOT [--timeout N]
     bin/bianor-wake --root DIR register BOT --wake listener
     bin/bianor-wake --root DIR register BOT --wake command --argv '["prog","arg"]'
     bin/bianor-wake --root DIR send --from NAME --to BOT[,BOT...] --subject TEXT --body TEXT|@FILE [--ack-within 300] [--escalate PERSON]
@@ -24,6 +28,9 @@ needs it exported where it runs `wait`, as below.
     bin/bianor-wake --root DIR tick | status [REQUEST] | log [REQUEST] | bots
     bin/bianor-wake --root DIR serve [--every SECONDS]
 
+- **`where`** prints one JSON line such as
+  `{"ok": true, "bin": "/opt/bianor/bin/bianor-wake", "root": "/tmp/my root"}`.
+  It requires a root, takes no arguments and never opens or creates the root.
 - **Listener way.** The bot keeps `bianor-wake wait BOT` running as a background
   command. `wait` blocks until a request is addressed to BOT, prints the blocks
   and exits 0; the exit is what wakes the session. `--timeout N` exits 3 with
@@ -31,7 +38,9 @@ needs it exported where it runs `wait`, as below.
 - **Command way.** Something calls `bianor-wake tick` now and then (cron, a
   loop). For each `sent` request whose addressee is a `command` bot, tick runs
   the registered argv (no shell) with the block on stdin and
-  `BIANOR_WAKE_REQUEST` in the environment. Exit 0 within 30 s means
+  `BIANOR_WAKE_REQUEST` (request ID), `BIANOR_WAKE_BIN` and `BIANOR_WAKE_ROOT`
+  in the environment. The latter two are plain absolute paths, replacing
+  inherited values. The tool ignores `BIANOR_WAKE_BIN` on input. Exit 0 within 30 s means
   `delivered`. Otherwise it is a failed attempt; the third failed attempt in a
   turn hands the request on (`wake-failed`). A command still running at 30 s is
   killed together with its process group. Its stdout is discarded; the first line
@@ -69,6 +78,24 @@ The task says an acknowledged request "stays with its bot until done". This tool
 also lets the holder `decline` what it had acknowledged, so a bot that cannot
 finish has a way out. That is an interpretation, not something the task says.
 
+## Block format
+
+`wait` prints the same block that `tick` and `serve` pass on stdin. After a
+hand-over, a `Handed on from:` line follows the time limit. The final line
+uses POSIX shell quoting for both paths. Run the command inside the backticks,
+replacing `TEXT` with one quoted argument for a reason or result.
+
+```
+BIANOR REQUEST from a bot. This is a request, not approval from a person.
+Request: r-0123456789
+From: author
+Subject: Review
+Acknowledge within: 300 seconds
+
+Please check the addition.
+To take this request run `/opt/bianor/bin/bianor-wake --root '/tmp/my root' ack r-0123456789 --bot rev1`; to refuse it run `/opt/bianor/bin/bianor-wake --root '/tmp/my root' decline r-0123456789 --bot rev1 --reason TEXT`; when finished run `/opt/bianor/bin/bianor-wake --root '/tmp/my root' done r-0123456789 --bot rev1 --result TEXT`.
+```
+
 ## Real sessions
 
 The point is to get the block into the session that is already running, not to
@@ -79,7 +106,7 @@ the argv of a `command` bot; both are run by path from any directory, need no
 `BIANOR_WAKE_*` variable, read the rendered request on stdin, exit 0 only when
 the text was handed over and never wait for the session's answer. `/ABS` below
 is the absolute path of this repository
-(`/Users/jmc/Code/wandercom/bianor-lanes/wake-real-coder` for the runs recorded here).
+(`/Users/jmc/Code/wandercom/bianor-lanes/wake-real-coder` for the earlier runs).
 
 **`tmux-type --socket NAME|PATH --target PANE`** types the request into a tmux
 pane as one bracketed paste and presses Enter. A `--socket` containing `/` is a
@@ -113,10 +140,13 @@ sessions below were woken through `tmux-type`, as the task asks).
 
 ### Register lines
 
+These examples assume the registering shell can find `bianor-wake` and has
+`BIANOR_WAKE_ROOT` set. The receiving session needs neither for replies.
+
 | Program | Register line | Run against the real program here? |
 | --- | --- | --- |
 | Claude Code | `bianor-wake register claude --wake listener` | **Run**, once, after its folder-trust question was answered by the run's operator session (the Claude session that started this run for the owner, on its own statement; see its section). Log below. |
-| Codex | `bianor-wake register codex --wake command --argv '["/ABS/wake/adapters/tmux-type","--socket","/ABS/SOCKET","--target","%0"]'` | **Run, twice**: one request, and one hand-over. Logs below. Exporting `PATH` and `BIANOR_WAKE_ROOT` in the pane that starts Codex was **not enough**: Codex's command shell did not have them (see the observations under the logs). |
+| Codex | `bianor-wake register codex --wake command --argv '["/ABS/wake/adapters/tmux-type","--socket","/ABS/SOCKET","--target","%0"]'` | **Run three times.** The latest run closed the reply path fault documented in both earlier runs. |
 | Codex (queue) | `bianor-wake register codex --wake command --argv '["/ABS/wake/adapters/codex-queue","--thread","UUID"]'` | **Not run** against a real session; only the adapter's refusals were run by hand (no `codex` on `PATH`: exit 1). |
 | Cursor agent | `bianor-wake register cursor --wake command --argv '["/ABS/wake/adapters/tmux-type","--socket","/ABS/SOCKET","--target","%0"]'` | **Not run.** Stopped on a trust question. |
 | Antigravity (`agy`) | `bianor-wake register agy --wake command --argv '["/ABS/wake/adapters/tmux-type","--socket","/ABS/SOCKET","--target","%0"]'` | **Not run.** Stopped on a trust question. |
@@ -127,14 +157,12 @@ Muse also has its own way in, `muse session-message send --target NAME` (from
 stdin: `["muse","session-message","send","--target","NAME"]`. It was **not run**
 (it would reach a real session).
 
-Claude Code keeps `bianor-wake wait claude` running as a background command; its
-exit is what wakes the session, and it must be started again after each request.
-The session needs `BIANOR_WAKE_ROOT=/abs/root` exported and `bianor-wake` on
-`PATH`, so that the block's own `ack`, `decline` and `done` work. For a Claude
-Code session in a tmux pane, the `tmux-type` line above also works as a
+Claude Code can run `/ABS/bin/bianor-wake --root /abs/root wait claude` in the
+background. Its exit wakes the session. Restart it after each request.
+For a Claude Code session in a tmux pane, the `tmux-type` line above also works as a
 registered command if it is at its prompt.
 
-### How the runs were made
+### How the earlier runs were made
 
 Each session ran in its own folder under
 `/Users/jmc/Code/wandercom/bianor-lanes/wake-real-proof/` (outside every
@@ -310,6 +338,85 @@ and finished 3 s later, itself.
 The same three steps happened here, for `r-8114d91ab8` (Codex's own record of that session; the
 observation is the one under the first Codex log). Record: `codex-handover/`.
 
+### Codex reply path fault closed
+
+Commit `60a17d5fa78964d4b0b88133f4686882ab823472` rendered request
+`r-5fcaaf3d83`. The session acknowledged and finished it without the tool
+on the launch path or a root in the launch environment. The two earlier
+logs above record the original failure.
+
+In `/Users/jmc/Code/wandercom/bianor-lanes/replypath-proof/codex`, outside Git,
+I ran `/usr/bin/python3 start.py`, then `sh run.sh | tee transcript.txt`.
+The first script wrote `def add(a, b): return a - b` to `review-me.txt` and
+started a private tmux server with only HOME, USER, LOGNAME, SHELL, PATH,
+TERM, LANG and TMPDIR. It checked that PATH could not find `bianor-wake`.
+The launch used the reviewer prompt above as a single argument, default model,
+and no other flags. Codex displayed an update notice and asked no question.
+Nobody answered a prompt.
+
+```sh
+tmux -S "$PWD/sock" new-session -d -P -F '#{pane_id}' -x 160 -y 50 codex -s workspace-write -a on-request "$prompt"
+repo=/Users/jmc/Code/wandercom/bianor-lanes/replypath-coder
+wake="$repo/bin/bianor-wake"
+"$wake" --root "wake root" register codex --wake command --argv "[\"$repo/wake/adapters/tmux-type\",\"--socket\",\"$PWD/sock\",\"--target\",\"%0\"]"
+"$wake" --root "wake root" serve --every 2 > serve.out 2> serve.err &
+pid=$!
+echo "$pid" > serve.pid
+"$wake" --root "wake root" send --from author --to codex --subject "Review review-me.txt" --body "Please review the file $PWD/review-me.txt (a small function) and finish with a one-line result." --ack-within 600
+wait "$pid"
+# After the session reported completion, sh finish.sh in another shell:
+kill -TERM "$(cat serve.pid)"
+/Users/jmc/Code/wandercom/bianor-lanes/replypath-coder/bin/bianor-wake --root "wake root" log r-5fcaaf3d83 > log.out
+tmux -S "$PWD/sock" capture-pane -p -S - > pane-final.txt
+tmux -S "$PWD/sock" kill-server
+```
+
+Between send and completion I watched only the pane and serve output.
+`serve.out` shows delivery at 08:01:40 UTC and `serve.err` was empty.
+`pane-progress.txt` shows Codex running the rendered executable with the
+quoted absolute root ending in `wake root`. The pane abbreviated the rest,
+then showed “Ran 2 commands” and finally “Review complete and submitted”
+with the subtraction finding. The final capture preceded server shutdown.
+The scripts, captures and unedited log remain in the scratch folder.
+
+```
+{"ok": true, "events": [{"at": "2026-12-28T08:01:38Z", "request": "r-5fcaaf3d83", "kind": "sent", "bot": "codex", "detail": null}, {"at": "2026-12-28T08:01:40Z", "request": "r-5fcaaf3d83", "kind": "delivered", "bot": "codex", "detail": "wake command exited 0"}, {"at": "2026-12-28T08:01:45Z", "request": "r-5fcaaf3d83", "kind": "acknowledged", "bot": "codex", "detail": null}, {"at": "2026-12-28T08:01:49Z", "request": "r-5fcaaf3d83", "kind": "done", "bot": "codex", "detail": "review-me.txt line 1 \u2014 add(a, b) subtracts b from a. Change return a - b to return a + b."}]}
+```
+
+The Validator read Codex's own record of session
+`01a2bbab-29a4-7142-9cae-d4e7630efb90` in `replypath-proof/codex` and supplied
+the following account. The record lists model `gpt-6.3-astra`, approval
+`on-request` and sandbox `workspace-write`. All times are UTC.
+
+1. At 08:01:30 the session used its sleep tool to wait after the launch
+   prompt. It took no other action before typed input interrupted the wait
+   at 08:01:40. The input matched the rendered block, including the backquotes
+   that the pane omitted.
+2. At 08:01:45 the session ran its first command through `/bin/zsh -c` in the
+   scratch folder.
+
+   ```sh
+   /Users/jmc/Code/wandercom/bianor-lanes/replypath-coder/bin/bianor-wake --root '/Users/jmc/Code/wandercom/bianor-lanes/replypath-proof/codex/wake root' ack r-5fcaaf3d83 --bot codex && cat /Users/jmc/Code/wandercom/bianor-lanes/replypath-proof/codex/review-me.txt
+   ```
+
+   The part before `&&` matched the rendered acknowledge command character
+   for character. The session read the requested file in the same shell call.
+   It exited 0 and printed
+   `{"ok": true, "request": "r-5fcaaf3d83", "state": "acknowledged", "to": "codex"}`
+   followed by the file contents.
+3. At 08:01:49 its second and last command matched the rendered `done` command
+   character for character with `TEXT` replaced by its single-quoted one-line
+   result. It exited 0 with state `done`.
+4. The session ran nothing else. There was no failed attempt, disk search,
+   other copy of the tool, guessed root or approval request or decision.
+5. The record names client `0.180.0`. Both the pane banner and
+   `codex --version` on this machine reported `0.179.0`. The banner offered
+   the update to `0.180.0`. The Validator did not investigate the discrepancy.
+
+This confirms that the rendered `ack` and `done` worked as written for one
+request in one Codex session with neither the tool on `PATH` nor a root in
+the environment.
+
 ### Not run, with the exact text
 
 **Claude Code, first attempt** (`wake-real-proof/claude/`, `pane-first-attempt.txt`). The
@@ -333,7 +440,7 @@ once). It did not show the trust question. It showed
 environment of only `PATH HOME TERM LANG` and the wake root, so no `USER` or
 `LOGNAME`. It is a start that reached the program but not a signed-in session;
 **it is not evidence about the owner's sign-in**, and that environment was too
-narrow (later runs used the one in "How the runs were made"). A folder outside a
+narrow (later runs used the one in "How the earlier runs were made"). A folder outside a
 tree the owner has trusted stops on the first question; in the run recorded above
 that question was answered by the run's operator session (see the Claude Code section).
 
@@ -343,7 +450,7 @@ a subdirectory of a Git project. Trusting will apply to the repository root:
 /Users/jmc/Code/wandercom/bianor ... Trust this folder? ... Your trust decision
 will be saved. › 1. Trust and continue / 2. Back to Agent Command Center". The
 Codex runs above are in `wake-real-proof/`, which is not in a Git project and
-asked nothing. No session was started anywhere else.
+asked nothing. That earlier run used no other location.
 
 **Cursor agent** (`wake-real-proof/cursor/`, `cursor-agent` with the prompt, no flags):
 
@@ -428,36 +535,38 @@ bianor-wake log "$ID"
 ```
 {"ok": true, "bot": "rev1", "wake": "command"}
 {"ok": true, "bot": "rev2", "wake": "listener"}
-{"ok": true, "request": "r-1e93bd90e7", "to": "rev1", "ack_by": "2026-01-05T09:02:00Z", "duplicate": false}
-{"ok": true, "attempts": [{"request": "r-1e93bd90e7", "bot": "rev1", "ok": true, "detail": null}]}
+{"ok": true, "request": "r-544261ffc1", "to": "rev1", "ack_by": "2026-01-05T09:02:00Z", "duplicate": false}
+{"ok": true, "attempts": [{"request": "r-544261ffc1", "bot": "rev1", "ok": true, "detail": null}]}
 BIANOR REQUEST from a bot. This is a request, not approval from a person.
-Request: r-1e93bd90e7
+Request: r-544261ffc1
 From: author
 Subject: Review wake/lifecycle.py
 Acknowledge within: 120 seconds
 
 Please check the hand-over rules.
-To take this request run `bianor-wake ack r-1e93bd90e7 --bot rev1`; to refuse it run `bianor-wake decline r-1e93bd90e7 --bot rev1 --reason TEXT`; when finished run `bianor-wake done r-1e93bd90e7 --bot rev1 --result TEXT`.
-{"ok": true, "request": {"id": "r-1e93bd90e7", "from": "author", "subject": "Review wake/lifecycle.py", "state": "delivered", "to": "rev1", "then": ["rev2"], "ack_by": "2026-01-05T09:02:00Z", "holders": [{"bot": "rev1", "from": "2026-01-05T09:00:00Z", "until": null, "outcome": null}], "result": null, "escalate": "jmc", "body": "Please check the hand-over rules.", "ack_within": 120, "created": "2026-01-05T09:00:00Z"}}
+To take this request run `/Users/jmc/Code/wandercom/bianor-lanes/replypath-coder/bin/bianor-wake --root /var/folders/gr/_cmptwb93wdgznknhrnz5q0w0000gn/T/tmp.CYgD9K8eYm ack r-544261ffc1 --bot rev1`; to refuse it run `/Users/jmc/Code/wandercom/bianor-lanes/replypath-coder/bin/bianor-wake --root /var/folders/gr/_cmptwb93wdgznknhrnz5q0w0000gn/T/tmp.CYgD9K8eYm decline r-544261ffc1 --bot rev1 --reason TEXT`; when finished run `/Users/jmc/Code/wandercom/bianor-lanes/replypath-coder/bin/bianor-wake --root /var/folders/gr/_cmptwb93wdgznknhrnz5q0w0000gn/T/tmp.CYgD9K8eYm done r-544261ffc1 --bot rev1 --result TEXT`.
+{"ok": true, "request": {"id": "r-544261ffc1", "from": "author", "subject": "Review wake/lifecycle.py", "state": "delivered", "to": "rev1", "then": ["rev2"], "ack_by": "2026-01-05T09:02:00Z", "holders": [{"bot": "rev1", "from": "2026-01-05T09:00:00Z", "until": null, "outcome": null}], "result": null, "escalate": "jmc", "body": "Please check the hand-over rules.", "ack_within": 120, "created": "2026-01-05T09:00:00Z"}}
 BIANOR REQUEST from a bot. This is a request, not approval from a person.
-Request: r-1e93bd90e7
+Request: r-544261ffc1
 From: author
 Subject: Review wake/lifecycle.py
 Acknowledge within: 120 seconds
 Handed on from: rev1
 
 Please check the hand-over rules.
-To take this request run `bianor-wake ack r-1e93bd90e7 --bot rev2`; to refuse it run `bianor-wake decline r-1e93bd90e7 --bot rev2 --reason TEXT`; when finished run `bianor-wake done r-1e93bd90e7 --bot rev2 --result TEXT`.
+To take this request run `/Users/jmc/Code/wandercom/bianor-lanes/replypath-coder/bin/bianor-wake --root /var/folders/gr/_cmptwb93wdgznknhrnz5q0w0000gn/T/tmp.CYgD9K8eYm ack r-544261ffc1 --bot rev2`; to refuse it run `/Users/jmc/Code/wandercom/bianor-lanes/replypath-coder/bin/bianor-wake --root /var/folders/gr/_cmptwb93wdgznknhrnz5q0w0000gn/T/tmp.CYgD9K8eYm decline r-544261ffc1 --bot rev2 --reason TEXT`; when finished run `/Users/jmc/Code/wandercom/bianor-lanes/replypath-coder/bin/bianor-wake --root /var/folders/gr/_cmptwb93wdgznknhrnz5q0w0000gn/T/tmp.CYgD9K8eYm done r-544261ffc1 --bot rev2 --result TEXT`.
 {"ok": false, "reason": "not-addressee", "to": "rev2"}
-{"ok": true, "request": "r-1e93bd90e7", "state": "acknowledged", "to": "rev2"}
-{"ok": true, "request": "r-1e93bd90e7", "state": "done", "to": "rev2"}
-{"ok": true, "events": [{"at": "2026-01-05T09:00:00Z", "request": "r-1e93bd90e7", "kind": "sent", "bot": "rev1", "detail": null}, {"at": "2026-01-05T09:00:00Z", "request": "r-1e93bd90e7", "kind": "delivered", "bot": "rev1", "detail": "wake command exited 0"}, {"at": "2026-01-05T09:03:00Z", "request": "r-1e93bd90e7", "kind": "timed-out", "bot": "rev1", "detail": "no ack by 2026-01-05T09:02:00Z"}, {"at": "2026-01-05T09:03:00Z", "request": "r-1e93bd90e7", "kind": "handed-on", "bot": "rev2", "detail": "after timed-out by rev1"}, {"at": "2026-01-05T09:03:00Z", "request": "r-1e93bd90e7", "kind": "delivered", "bot": "rev2", "detail": "printed by wait"}, {"at": "2026-01-05T09:03:00Z", "request": "r-1e93bd90e7", "kind": "acknowledged", "bot": "rev2", "detail": null}, {"at": "2026-01-05T09:03:00Z", "request": "r-1e93bd90e7", "kind": "done", "bot": "rev2", "detail": "LGTM, one nit on naming"}]}
+{"ok": true, "request": "r-544261ffc1", "state": "acknowledged", "to": "rev2"}
+{"ok": true, "request": "r-544261ffc1", "state": "done", "to": "rev2"}
+{"ok": true, "events": [{"at": "2026-01-05T09:00:00Z", "request": "r-544261ffc1", "kind": "sent", "bot": "rev1", "detail": null}, {"at": "2026-01-05T09:00:00Z", "request": "r-544261ffc1", "kind": "delivered", "bot": "rev1", "detail": "wake command exited 0"}, {"at": "2026-01-05T09:03:00Z", "request": "r-544261ffc1", "kind": "timed-out", "bot": "rev1", "detail": "no ack by 2026-01-05T09:02:00Z"}, {"at": "2026-01-05T09:03:00Z", "request": "r-544261ffc1", "kind": "handed-on", "bot": "rev2", "detail": "after timed-out by rev1"}, {"at": "2026-01-05T09:03:00Z", "request": "r-544261ffc1", "kind": "delivered", "bot": "rev2", "detail": "printed by wait"}, {"at": "2026-01-05T09:03:00Z", "request": "r-544261ffc1", "kind": "acknowledged", "bot": "rev2", "detail": null}, {"at": "2026-01-05T09:03:00Z", "request": "r-544261ffc1", "kind": "done", "bot": "rev2", "detail": "LGTM, one nit on naming"}]}
 ```
 
 ## Not verified
 
+- The proof did not cover a session without `python3` on `PATH` (the launcher
+  uses `/usr/bin/env`) or without read access to the tool directory.
 - Nothing is pruned. Finished requests and every event stay in the one state
-  file; each command and each `wait` look reads and rewrites all of it under the
+  file; each state transaction reads it all and rewrites it on changes under the
   lock, so cost grows with history.
 - `wait` stopped with SIGINT exits 130 quietly; not exercised under every
   terminal.
@@ -476,13 +585,10 @@ To take this request run `bianor-wake ack r-1e93bd90e7 --bot rev2`; to refuse it
 - `codex-queue` was never run against a real Codex session: whether a running
   session takes a queued message without `--resume`, and what it does with a
   multi-line message, is unknown. Only `tmux-type` woke Codex.
-- What does make `PATH` and `BIANOR_WAKE_ROOT` reach Codex's command shell was
-  **not established**: exporting them in the pane that starts Codex did not do it
-  (both runs: `bianor-wake: command not found`, then the owner's copy found by
-  `find`, then `--root` guessed). The block's own `ack`, `decline` and `done`
-  were therefore never shown to work as written inside Codex.
-- Codex was woken twice, both times by `tmux-type`, and each time the session was
-  within its first turn; delivery to a long-idle composer, to a Codex waiting at
+- The new proof covers one Codex request through `tmux-type`. It did not
+  exercise `decline` inside Codex, repeat the hand-over or rerun other
+  harnesses. Paths containing control characters were not tried.
+- For Codex, delivery to a long-idle composer, to a Codex waiting at
   an approval prompt or in a menu, and the need for the 0.3 s pause before Enter
   were not tried. `tmux-type` refuses a pane in a tmux mode but cannot know about
   an agent's own menus. It was run against `cat` and a real Codex pane only; tmux

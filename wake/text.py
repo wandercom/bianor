@@ -1,5 +1,6 @@
 """Names, text cleaning and the block a model reads."""
 import re
+import shlex
 import unicodedata
 
 from . import clock
@@ -34,8 +35,11 @@ def clean(text, keep_newline=False):
     )
 
 
-def render(req, bot, now):
-    """The text a woken bot receives for ``req``, addressed to ``bot``."""
+def render(req, bot, now, program, root):
+    """The text a woken bot receives for ``req``, addressed to ``bot``.
+
+    Both ``program`` and ``root`` must be absolute paths and are quoted for sh.
+    """
     left = 0
     if req["ack_by"]:
         left = max(0, int((clock.parse(req["ack_by"]) - now).total_seconds()))
@@ -53,9 +57,10 @@ def render(req, bot, now):
     if not body.endswith("\n"):
         body += "\n"
     rid = req["id"]
+    prefix = f"{shlex.quote(program)} --root {shlex.quote(root)}"
     last = (
-        "To take this request run `bianor-wake ack %s --bot %s`; to refuse it run "
-        "`bianor-wake decline %s --bot %s --reason TEXT`; when finished run "
-        "`bianor-wake done %s --bot %s --result TEXT`."
-    ) % (rid, bot, rid, bot, rid, bot)
+        f"To take this request run `{prefix} ack {rid} --bot {bot}`; to refuse it run "
+        f"`{prefix} decline {rid} --bot {bot} --reason TEXT`; when finished run "
+        f"`{prefix} done {rid} --bot {bot} --result TEXT`."
+    )
     return "\n".join(lines) + "\n\n" + body + last + "\n"

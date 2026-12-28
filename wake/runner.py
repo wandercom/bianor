@@ -32,19 +32,18 @@ def _with_reason(summary, err):
     return "%s: %s" % (summary, reason) if reason else summary
 
 
-def run(argv, stdin_text, request_id, root):
+def run(argv, stdin_text, request_id, program, root):
     """Run ``argv`` (no shell) with the block on stdin; return ``(ok, detail)``.
 
+    Supply ``program`` and ``root`` as absolute paths for the child environment.
     The child gets its own process group so that on timeout everything it
     started is killed. Its stdout is discarded and never reaches tick's own
     stdout. The first line of its stderr is kept in the failure detail: with
     nobody watching ``serve`` the log is the only record of why a wake failed.
     Real time, not ``BIANOR_WAKE_NOW``, bounds it.
     """
-    # The block tells the session to run `bianor-wake ack ...` without --root,
-    # so the session must find the root in its environment.
     env = dict(os.environ, BIANOR_WAKE_REQUEST=request_id,
-               BIANOR_WAKE_ROOT=os.path.abspath(root))
+               BIANOR_WAKE_BIN=program, BIANOR_WAKE_ROOT=root)
     with tempfile.TemporaryFile() as err:
         try:
             proc = subprocess.Popen(
