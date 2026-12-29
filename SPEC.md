@@ -582,13 +582,13 @@ handlers:
 
     hooks:
       pre:
-        command: kindex
-        args: ["ingest", "--tags", "herald,stripe", "--stdin"]
-        stdin: body     # ingest raw payload into kindex before processing
+        command: kin
+        args: ["compact-hook"]
+        stdin: body
       post:
-        command: kindex
-        args: ["add", "--tags", "herald,stripe"]
-        stdin: summary  # handler's stdout captured and sent to kindex
+        command: kin
+        args: ["compact-hook"]
+        stdin: summary
 ```
 
 ### Template Variables
@@ -632,10 +632,10 @@ The `prompt_template` in handler config injects kindex instructions into the age
 
 ### Write Path (Passive Knowledge Accumulation)
 
-Pre-hooks or post-hooks call kindex CLI to ingest webhook payloads or handler output. This allows kindex to passively learn from the event stream:
+The example hooks run `kin compact-hook`, which reads text from stdin and can stage knowledge candidates for review. Use it only with trusted input because Kindex can interpret hook metadata as a reference to a local transcript.
 
-- **Pre-hook ingest:** Every inbound webhook is indexed before the agent processes it.
-- **Post-hook capture:** The agent's stdout (summary, decision, result) is captured and indexed.
+- **Pre-hook:** Herald pipes the webhook body to Kindex before running the handler.
+- **Post-hook:** Herald pipes the handler's stdout to Kindex.
 
 ### The Product Narrative
 
