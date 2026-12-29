@@ -144,17 +144,11 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, endpoint_name: St
                 };
 
                 for msg in messages {
-                    let decrypted_body = match crypto::decrypt(
-                        &state.config.service_encryption_key, &msg.body,
-                    ) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            tracing::error!(error = %e, "decrypt error");
-                            continue;
-                        }
+                    let Some(body_b64) = encode_body(
+                        &state.config.service_encryption_key, &msg.encryption, &msg.body,
+                    ) else {
+                        continue;
                     };
-
-                    let body_b64 = base64::engine::general_purpose::STANDARD.encode(&decrypted_body);
 
                     let headers = if account.tier.limits().headers_included {
                         msg.headers.as_ref()
@@ -309,9 +303,47 @@ async fn handle_client_message(
     }
 }
 
+fn encode_body(key: &[u8; 32], encryption: &str, body: &[u8]) -> Option<String> {
+    if encryption == "none" {
+        return Some(base64::engine::general_purpose::STANDARD.encode(body));
+    }
+
+    match crypto::decrypt(key, body) {
+        Ok(bytes) => Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+        Err(e) => {
+            tracing::error!(error = %e, "decrypt error");
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unencrypted_body_preserves_exact_bytes() {
+        let body = b"\x00\xffhello\r\n";
+        assert_eq!(
+            encode_body(&[7; 32], "none", body).unwrap(),
+            base64::engine::general_purpose::STANDARD.encode(body)
+        );
+    }
+
+    #[test]
+    fn service_body_is_decrypted_before_encoding() {
+        let key = [7; 32];
+        let body = crypto::encrypt(&key, b"hello").unwrap();
+        assert_eq!(encode_body(&key, "service", &body).unwrap(), "aGVsbG8=");
+    }
+
+    #[test]
+    fn damaged_service_body_is_skipped() {
+        let key = [7; 32];
+        let mut body = crypto::encrypt(&key, b"hello").unwrap();
+        *body.last_mut().unwrap() ^= 1;
+        assert!(encode_body(&key, "service", &body).is_none());
+    }
 
     #[test]
     fn test_nack_disposition_default_when_omitted() {
