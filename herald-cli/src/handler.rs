@@ -1,15 +1,13 @@
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use base64::Engine as _;
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
 use crate::client::QueueMessage;
-use crate::config::{
-    parse_duration, FailureAction, Handler, HookConfig, HookStdinMode, StdinMode,
-};
+use crate::config::{parse_duration, FailureAction, Handler, HookConfig, HookStdinMode, StdinMode};
 use crate::error::CliError;
 
 /// Result of running a handler on a message.
@@ -17,6 +15,52 @@ pub struct HandlerResult {
     pub success: bool,
     pub stdout: String,
     pub permanent_failure: bool,
+}
+
+// Keep ownership across the timeout so we can signal and reap the direct child.
+// Drain both pipes concurrently to avoid blocking a child with large output.
+async fn wait_for_output(mut child: Child, limit: Duration) -> std::io::Result<Option<Output>> {
+    let mut out = child.stdout.take().expect("stdout is piped");
+    let mut err = child.stderr.take().expect("stderr is piped");
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let result = timeout(limit, async {
+        tokio::try_join!(
+            child.wait(),
+            out.read_to_end(&mut stdout),
+            err.read_to_end(&mut stderr)
+        )
+    })
+    .await;
+
+    if let Ok(result) = result {
+        let (status, _, _) = result?;
+        return Ok(Some(Output {
+            status,
+            stdout,
+            stderr,
+        }));
+    }
+
+    // The child may already have exited while a pipe remained open.
+    if child.try_wait()?.is_none() {
+        #[cfg(unix)]
+        if let Some(pid) = child.id() {
+            let term = Command::new("/bin/kill")
+                .arg("-TERM")
+                .arg(pid.to_string())
+                .status()
+                .await;
+            if matches!(term, Ok(status) if status.success()) {
+                if let Ok(status) = timeout(Duration::from_secs(1), child.wait()).await {
+                    status?;
+                    return Ok(None);
+                }
+            }
+        }
+        child.kill().await?;
+    }
+    Ok(None)
 }
 
 /// Execute a handler for a received message.
@@ -67,7 +111,7 @@ pub async fn run_handler(handler: &Handler, msg: &QueueMessage) -> Result<Handle
         cmd.stdin(Stdio::null());
     }
     cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
+    cmd.stderr(Stdio::piped()).kill_on_drop(true);
 
     tracing::info!(
         command = %handler.command,
@@ -75,9 +119,9 @@ pub async fn run_handler(handler: &Handler, msg: &QueueMessage) -> Result<Handle
         "spawning handler"
     );
 
-    let mut child = cmd.spawn().map_err(|e| {
-        CliError::Handler(format!("failed to spawn '{}': {e}", handler.command))
-    })?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| CliError::Handler(format!("failed to spawn '{}': {e}", handler.command)))?;
 
     // Write stdin
     if handler.stdin != StdinMode::None {
@@ -91,10 +135,10 @@ pub async fn run_handler(handler: &Handler, msg: &QueueMessage) -> Result<Handle
     }
 
     // Wait for exit with timeout
-    let result = timeout(timeout_dur, child.wait_with_output()).await;
+    let result = wait_for_output(child, timeout_dur).await;
 
     match result {
-        Ok(Ok(output)) => {
+        Ok(Some(output)) => {
             let stdout = String::from_utf8_lossy(&output.stdout).to_string();
             let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -107,8 +151,7 @@ pub async fn run_handler(handler: &Handler, msg: &QueueMessage) -> Result<Handle
             }
 
             let success = output.status.success();
-            let permanent_failure =
-                !success && handler.on_failure == FailureAction::NackPermanent;
+            let permanent_failure = !success && handler.on_failure == FailureAction::NackPermanent;
 
             tracing::info!(
                 message_id = %msg.message_id,
@@ -131,15 +174,13 @@ pub async fn run_handler(handler: &Handler, msg: &QueueMessage) -> Result<Handle
                 permanent_failure,
             })
         }
-        Ok(Err(e)) => Err(CliError::Handler(format!("process error: {e}"))),
-        Err(_) => {
-            // Timeout — kill the process
+        Err(e) => Err(CliError::Handler(format!("process error: {e}"))),
+        Ok(None) => {
             tracing::warn!(
                 message_id = %msg.message_id,
                 timeout = ?timeout_dur,
-                "handler timed out, killing"
+                "handler timed out"
             );
-            // child is dropped here which sends SIGKILL
             Ok(HandlerResult {
                 success: false,
                 stdout: String::new(),
@@ -156,6 +197,15 @@ async fn run_hook(
     body: &str,
     handler_stdout: &str,
 ) -> Result<(), CliError> {
+    run_hook_with_timeout(hook, body, handler_stdout, Duration::from_secs(30)).await
+}
+
+async fn run_hook_with_timeout(
+    hook: &HookConfig,
+    body: &str,
+    handler_stdout: &str,
+    hook_timeout: Duration,
+) -> Result<(), CliError> {
     let stdin_content = match hook.stdin {
         HookStdinMode::Body | HookStdinMode::Payload => body.to_string(),
         HookStdinMode::Summary => handler_stdout.to_string(),
@@ -171,11 +221,11 @@ async fn run_hook(
         cmd.stdin(Stdio::null());
     }
     cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
+    cmd.stderr(Stdio::piped()).kill_on_drop(true);
 
-    let mut child = cmd.spawn().map_err(|e| {
-        CliError::Hook(format!("failed to spawn '{}': {e}", hook.command))
-    })?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| CliError::Hook(format!("failed to spawn '{}': {e}", hook.command)))?;
 
     if hook.stdin != HookStdinMode::None {
         if let Some(mut stdin) = child.stdin.take() {
@@ -187,18 +237,17 @@ async fn run_hook(
         }
     }
 
-    let hook_timeout = Duration::from_secs(30);
-    let result = timeout(hook_timeout, child.wait_with_output()).await;
+    let result = wait_for_output(child, hook_timeout).await;
 
     match result {
-        Ok(Ok(output)) if output.status.success() => Ok(()),
-        Ok(Ok(output)) => Err(CliError::Hook(format!(
+        Ok(Some(output)) if output.status.success() => Ok(()),
+        Ok(Some(output)) => Err(CliError::Hook(format!(
             "hook '{}' exited with code {}",
             hook.command,
             output.status.code().unwrap_or(-1)
         ))),
-        Ok(Err(e)) => Err(CliError::Hook(format!("hook process error: {e}"))),
-        Err(_) => Err(CliError::Hook(format!(
+        Err(e) => Err(CliError::Hook(format!("hook process error: {e}"))),
+        Ok(None) => Err(CliError::Hook(format!(
             "hook '{}' timed out after {hook_timeout:?}",
             hook.command
         ))),
@@ -243,6 +292,57 @@ mod tests {
             encryption: "service".into(),
             key_version: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_stops_handler_before_retry() {
+        let marker = std::env::temp_dir().join(format!("handler-{}", std::process::id()));
+        assert!(!marker.exists());
+        let handler: Handler = serde_json::from_value(serde_json::json!({
+            "command": "/bin/sh",
+            "args": ["-c", "trap '' TERM; sleep 3; echo late > \"$1\"", "handler", marker],
+            "timeout": "1s"
+        }))
+        .unwrap();
+        let result = run_handler(&handler, &test_msg()).await.unwrap();
+        assert!(!result.success);
+        assert!(!result.permanent_failure);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!marker.exists(), "timed-out handler continued running");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_stops_hook() {
+        let marker = std::env::temp_dir().join(format!("hook-{}", std::process::id()));
+        assert!(!marker.exists());
+        let hook = HookConfig {
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "sleep 2; echo late > \"$1\"".into(),
+                "hook".into(),
+                marker.to_string_lossy().into_owned(),
+            ],
+            stdin: HookStdinMode::None,
+        };
+        let result = run_hook_with_timeout(&hook, "", "", Duration::from_secs(1)).await;
+        assert!(matches!(result, Err(CliError::Hook(msg)) if msg.contains("timed out")));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!marker.exists(), "timed-out hook continued running");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quick_handler_returns_output() {
+        let handler: Handler = serde_json::from_value(serde_json::json!({
+            "command": "/bin/cat"
+        }))
+        .unwrap();
+        let result = run_handler(&handler, &test_msg()).await.unwrap();
+        assert!(result.success);
+        assert_eq!(result.stdout, "hello world");
     }
 
     #[test]
