@@ -45,22 +45,14 @@ const REGISTER_DAILY_LIMIT: u64 = 50;
 /// Existing accounts require their current bearer key for updates (200), otherwise 409.
 /// Brand-new accounts return HTTP 201.
 ///
-/// If HERALD_REGISTER_SECRET is set, requires Authorization: Bearer {secret}.
+/// If HERALD_REGISTER_SECRET is set, send it in X-Register-Secret alongside
+/// the owner's bearer key. Creation also accepts the secret as a bearer token.
 pub async fn register(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, HeraldError> {
-    // Guard: if register_secret is configured, require matching Bearer token
-    if let Some(ref expected) = state.config.register_secret {
-        let provided = auth::extract_bearer_from_headers(&headers)
-            .map_err(|_| HeraldError::Unauthorized("register requires authorization".into()))?;
-        if !bool::from(provided.as_bytes().ct_eq(expected.as_bytes())) {
-            return Err(HeraldError::Unauthorized(
-                "invalid register secret".into(),
-            ));
-        }
-    }
+    check_register_secret(&headers, state.config.register_secret.as_deref())?;
 
     let mut conn = state.redis.clone();
 
@@ -140,6 +132,28 @@ pub async fn register(
             "created": created_at,
         })),
     ))
+}
+
+fn check_register_secret(headers: &HeaderMap, secret: Option<&str>) -> Result<(), HeraldError> {
+    let Some(expected) = secret else {
+        return Ok(());
+    };
+
+    // An explicit secret takes precedence, even when invalid.
+    let token;
+    let provided = match headers.get("x-register-secret") {
+        Some(value) => value.as_bytes(),
+        None => {
+            token = auth::extract_bearer_from_headers(headers)
+                .map_err(|_| HeraldError::Unauthorized("register requires authorization".into()))?;
+            token.as_bytes()
+        }
+    };
+
+    if !bool::from(provided.ct_eq(expected.as_bytes())) {
+        return Err(HeraldError::Unauthorized("invalid register secret".into()));
+    }
+    Ok(())
 }
 
 fn is_owner(headers: &HeaderMap, current: &str) -> bool {
@@ -224,6 +238,27 @@ async fn enforce_register_rate_limit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_secret_and_owner_key_are_independent() {
+        let mut headers = HeaderMap::new();
+        let secret = Some("sample-secret");
+        headers.insert("authorization", "Bearer sample-key".parse().unwrap());
+        assert!(check_register_secret(&headers, secret).is_err());
+        headers.insert("x-register-secret", "wrong".parse().unwrap());
+        assert!(check_register_secret(&headers, secret).is_err());
+        headers.insert("x-register-secret", "sample-secret".parse().unwrap());
+        assert!(check_register_secret(&headers, secret).is_ok());
+        assert!(is_owner(&headers, "sample-key"));
+        assert!(!is_owner(&headers, "different-key"));
+
+        headers.insert("authorization", "Bearer sample-secret".parse().unwrap());
+        headers.insert("x-register-secret", "wrong".parse().unwrap());
+        assert!(check_register_secret(&headers, secret).is_err());
+        headers.remove("x-register-secret");
+        assert!(check_register_secret(&headers, secret).is_ok());
+        assert!(!is_owner(&headers, "sample-key"));
+    }
 
     #[test]
     fn only_current_bearer_can_update() {
