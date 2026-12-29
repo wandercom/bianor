@@ -92,14 +92,14 @@ pub async fn lookup_account(
     }
 }
 
-/// Register an account in Redis. Returns the created_at timestamp written.
+/// Claim the name and publish its account together. False means the name was taken.
 pub async fn register_account(
     conn: &mut redis::aio::MultiplexedConnection,
     api_key: &str,
     customer_id: &str,
     tier: Tier,
     created_at: i64,
-) -> Result<(), HeraldError> {
+) -> Result<bool, HeraldError> {
     let tier_str = match tier {
         Tier::Free => "free",
         Tier::Standard => "standard",
@@ -113,13 +113,23 @@ pub async fn register_account(
         "created_at": created_at,
     });
 
-    let _: () = redis::cmd("SET")
-        .arg(format!("apikey:{api_key}"))
-        .arg(json.to_string())
-        .query_async(conn)
-        .await?;
+    let claimed = redis::Script::new(
+        r#"
+        if not redis.call('SET', KEYS[1], ARGV[1], 'NX') then
+            return 0
+        end
+        redis.call('SET', KEYS[2], ARGV[2])
+        return 1
+        "#,
+    )
+    .key(format!("customer_apikey:{customer_id}"))
+    .key(format!("apikey:{api_key}"))
+    .arg(api_key)
+    .arg(json.to_string())
+    .invoke_async(conn)
+    .await?;
 
-    Ok(())
+    Ok(claimed)
 }
 
 // =============================================================================

@@ -42,7 +42,7 @@ const REGISTER_DAILY_LIMIT: u64 = 50;
 
 /// POST /register
 /// Creates a new account with a generated API key. Returns the key.
-/// Idempotent: if the customer_id already has a key, returns it (HTTP 200).
+/// Existing accounts require their current bearer key for updates (200), otherwise 409.
 /// Brand-new accounts return HTTP 201.
 ///
 /// If HERALD_REGISTER_SECRET is set, requires Authorization: Bearer {secret}.
@@ -76,7 +76,29 @@ pub async fn register(
 
     validate_customer_id(&body.customer_id)?;
 
-    // Store/update ingest auth if provided (do this for both new and existing accounts)
+    // Generate API key: hrl_sk_{random_hex}
+    let mut key_bytes = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut key_bytes);
+    let api_key = format!("hrl_sk_{}", hex::encode(key_bytes));
+
+    let created_at = queue::now_seconds();
+
+    let claimed =
+        auth::register_account(&mut conn, &api_key, &body.customer_id, Tier::Free, created_at)
+            .await?;
+    let existing = if claimed {
+        None
+    } else {
+        let current: String = conn.get(format!("customer_apikey:{}", body.customer_id)).await?;
+        if !is_owner(&headers, &current) {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(json!({"error": {"code": "customer_id_taken", "message": "customer_id is taken"}})),
+            ));
+        }
+        Some(auth::lookup_account(&mut conn, &current).await?)
+    };
+
     if let Some(ref ingest_auth) = body.ingest_auth {
         auth::store_ingest_auth(
             &mut conn,
@@ -92,43 +114,16 @@ pub async fn register(
         auth::store_customer_config(&mut conn, &body.customer_id, config).await?;
     }
 
-    // Check if customer already has a key
-    let existing_key: Option<String> = redis::cmd("GET")
-        .arg(format!("customer_apikey:{}", body.customer_id))
-        .query_async(&mut conn)
-        .await?;
-
-    if let Some(key) = existing_key {
-        // Look up the account to surface its real created_at.
-        let account = auth::lookup_account(&mut conn, &key).await?;
+    if let Some(account) = existing {
         return Ok((
             StatusCode::OK,
             Json(json!({
                 "object": "account",
                 "customer_id": body.customer_id,
-                "api_key": key,
                 "created": account.created_at,
             })),
         ));
     }
-
-    // Generate API key: hrl_sk_{random_hex}
-    let mut key_bytes = [0u8; 24];
-    rand::thread_rng().fill_bytes(&mut key_bytes);
-    let api_key = format!("hrl_sk_{}", hex::encode(key_bytes));
-
-    let created_at = queue::now_seconds();
-
-    // Register the account
-    auth::register_account(&mut conn, &api_key, &body.customer_id, Tier::Free, created_at)
-        .await?;
-
-    // Store reverse mapping for idempotency
-    let _: () = redis::cmd("SET")
-        .arg(format!("customer_apikey:{}", body.customer_id))
-        .arg(&api_key)
-        .query_async(&mut conn)
-        .await?;
 
     tracing::info!(
         customer_id = %body.customer_id,
@@ -145,6 +140,11 @@ pub async fn register(
             "created": created_at,
         })),
     ))
+}
+
+fn is_owner(headers: &HeaderMap, current: &str) -> bool {
+    auth::extract_bearer_from_headers(headers)
+        .is_ok_and(|token| bool::from(token.as_bytes().ct_eq(current.as_bytes())))
 }
 
 fn validate_customer_id(id: &str) -> Result<(), HeraldError> {
@@ -224,6 +224,16 @@ async fn enforce_register_rate_limit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_current_bearer_can_update() {
+        let mut headers = HeaderMap::new();
+        assert!(!is_owner(&headers, "sample-key"));
+        for token in ["Bearer other-key", "Basic sample-key", "Bearer sample-key"] {
+            headers.insert("authorization", token.parse().unwrap());
+            assert_eq!(is_owner(&headers, "sample-key"), token == "Bearer sample-key");
+        }
+    }
 
     #[test]
     fn test_validate_customer_id_accepts_simple() {
