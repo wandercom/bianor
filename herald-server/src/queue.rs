@@ -5,6 +5,7 @@ use base64::Engine as _;
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 
+use crate::config::TierLimits;
 use crate::error::HeraldError;
 
 /// A message stored in the queue.
@@ -26,7 +27,7 @@ pub struct Message {
 ///   inflight:{customer_id}:{endpoint}   - popped but not ACKed
 ///   dead:{customer_id}:{endpoint}       - DLQ
 ///   meta:{message_id}                   - message metadata hash
-///   dedup:{customer_id}:{endpoint}      - fingerprint set
+///   dedup:{customer_id}:{endpoint}:{kind}:{digest} - expiring marker
 ///   rate:{customer_id}                  - rate limit counter
 fn queue_key(customer_id: &str, endpoint: &str) -> String {
     format!("queue:{customer_id}:{endpoint}")
@@ -44,8 +45,11 @@ fn meta_key(message_id: &str) -> String {
     format!("meta:{message_id}")
 }
 
-fn dedup_key(customer_id: &str, endpoint: &str) -> String {
-    format!("dedup:{customer_id}:{endpoint}")
+fn dedup_key(customer_id: &str, endpoint: &str, fp: &str, delivery: Option<&str>) -> String {
+    match delivery {
+        Some(hash) => format!("dedup:{customer_id}:{endpoint}:id:{hash}"),
+        None => format!("dedup:{customer_id}:{endpoint}:body:{fp}"),
+    }
 }
 
 fn visibility_key(message_id: &str) -> String {
@@ -67,7 +71,7 @@ pub async fn check_dedup(
     endpoint: &str,
     fp: &str,
 ) -> Result<bool, HeraldError> {
-    let exists: bool = conn.sismember(dedup_key(customer_id, endpoint), fp).await?;
+    let exists: bool = conn.exists(dedup_key(customer_id, endpoint, fp, None)).await?;
     Ok(exists)
 }
 
@@ -108,29 +112,38 @@ pub async fn depth(
     Ok(depth)
 }
 
+// Redis runs the entire admission decision without interleaving other requests.
+// A retry neither refreshes the marker nor consumes another daily slot.
+const ENQUEUE: &str = r#"
+local marker, rate, queue, meta = unpack(KEYS)
+local ttl, daily, capacity, channel, id = unpack(ARGV, 1, 5)
+if redis.call('EXISTS', marker) == 1 then return 'duplicate' end
+if tonumber(redis.call('GET', rate) or '0') >= tonumber(daily) then return 'limited' end
+if redis.call('LLEN', queue) >= tonumber(capacity) then return 'full' end
+
+redis.call('HSET', meta, unpack(ARGV, 6))
+redis.call('EXPIRE', meta, ttl)
+redis.call('LPUSH', queue, id)
+redis.call('SET', marker, '1')
+redis.call('EXPIRE', marker, ttl)
+if redis.call('INCR', rate) == 1 then redis.call('EXPIRE', rate, 86400) end
+redis.call('PUBLISH', channel, id)
+return 'queued'
+"#;
+
 /// Enqueue a message. Returns true if enqueued, false if deduplicated.
 pub async fn enqueue(
     conn: &mut redis::aio::MultiplexedConnection,
     customer_id: &str,
     msg: &Message,
+    delivery: Option<&str>,
     retention_secs: u64,
+    limits: &TierLimits,
 ) -> Result<bool, HeraldError> {
-    let dk = dedup_key(customer_id, &msg.endpoint);
+    let dk = dedup_key(customer_id, &msg.endpoint, &msg.fingerprint, delivery);
     let qk = queue_key(customer_id, &msg.endpoint);
     let mk = meta_key(&msg.message_id);
 
-    // Check dedup
-    let already_exists: bool = conn.sismember(&dk, &msg.fingerprint).await?;
-    if already_exists {
-        tracing::info!(
-            message_id = %msg.message_id,
-            fingerprint = %msg.fingerprint,
-            "deduplicated"
-        );
-        return Ok(false);
-    }
-
-    // Store message metadata and enqueue atomically via pipeline
     let body_b64 = base64::engine::general_purpose::STANDARD.encode(&msg.body);
     let headers_val = msg.headers.as_deref().unwrap_or("");
     let key_version_val = msg.key_version.as_deref().unwrap_or("");
@@ -148,16 +161,29 @@ pub async fn enqueue(
         ("deliver_count", msg.deliver_count.to_string()),
     ];
 
-    // Pipeline: SADD (dedup) + HSET (meta) + EXPIRE (TTL) + LPUSH (queue) + PUBLISH (notify)
-    let _: () = redis::pipe()
-        .atomic()
-        .cmd("SADD").arg(&dk).arg(&msg.fingerprint).ignore()
-        .cmd("HSET").arg(&mk).arg(&fields).ignore()
-        .cmd("EXPIRE").arg(&mk).arg(retention_secs as i64).ignore()
-        .cmd("LPUSH").arg(&qk).arg(&msg.message_id).ignore()
-        .cmd("PUBLISH").arg(&nc).arg(&msg.message_id).ignore()
+    let result: String = redis::cmd("EVAL")
+        .arg(ENQUEUE)
+        .arg(4)
+        .arg(dk)
+        .arg(rate_key(customer_id))
+        .arg(qk)
+        .arg(mk)
+        .arg(retention_secs)
+        .arg(limits.max_messages_per_day)
+        .arg(limits.max_queue_depth)
+        .arg(nc)
+        .arg(&msg.message_id)
+        .arg(&fields)
         .query_async(conn)
         .await?;
+
+    match result.as_str() {
+        "duplicate" => return Ok(false),
+        "limited" => return Err(HeraldError::RateLimited),
+        "full" => return Err(HeraldError::QueueFull),
+        "queued" => {}
+        _ => return Err(HeraldError::Internal("unexpected enqueue result".into())),
+    }
 
     tracing::info!(
         message_id = %msg.message_id,
@@ -431,4 +457,20 @@ pub fn now_seconds() -> i64 {
 /// Convert the internal nanosecond timestamp to Unix integer seconds.
 pub fn nanos_to_seconds(nanos: u128) -> i64 {
     (nanos / 1_000_000_000) as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markers_separate_accounts_endpoints_and_identity_sources() {
+        let marker = dedup_key("a", "in", "yes", Some("one"));
+        assert_eq!(marker, dedup_key("a", "in", "no", Some("one")));
+        assert_ne!(marker, dedup_key("a", "in", "yes", Some("two")));
+        assert_ne!(marker, dedup_key("b", "in", "yes", Some("one")));
+        assert_ne!(marker, dedup_key("a", "out", "yes", Some("one")));
+        assert_ne!(marker, dedup_key("a", "in", "one", None));
+        assert_ne!(dedup_key("a", "in", "yes", None), dedup_key("a", "in", "no", None));
+    }
 }

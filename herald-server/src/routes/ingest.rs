@@ -54,38 +54,9 @@ pub async fn ingest_webhook(
         });
     }
 
-    // C003: Check rate limit
-    if !queue::check_rate_limit(&mut conn, &customer_id, limits.max_messages_per_day).await? {
-        return Err(HeraldError::RateLimited);
-    }
-
-    // C004: Check queue depth
-    if !queue::check_queue_depth(&mut conn, &customer_id, &endpoint_name, limits.max_queue_depth)
-        .await?
-    {
-        return Err(HeraldError::QueueFull);
-    }
-
-    // C005: Compute fingerprint for deduplication
+    // Keep the public payload fingerprint independent of delivery identity.
     let fp = crypto::fingerprint(&body);
-
-    // Check dedup
-    if queue::check_dedup(&mut conn, &customer_id, &endpoint_name, &fp).await? {
-        tracing::info!(
-            fingerprint = %fp,
-            endpoint = %endpoint,
-            "deduplicated at ingestion"
-        );
-        return Ok((
-            StatusCode::OK,
-            Json(json!({
-                "object": "ingest_result",
-                "fingerprint": crypto::wire_fingerprint(&fp),
-                "deduplicated": true,
-            })),
-        ));
-    }
-
+    let delivery = delivery_digest(&headers);
     let received_at = queue::now_nanos();
 
     // Compute unique message ID
@@ -124,7 +95,30 @@ pub async fn ingest_webhook(
 
     let retention_secs =
         customer_config.effective_retention_secs(limits.retention.as_secs());
-    queue::enqueue(&mut conn, &customer_id, &msg, retention_secs).await?;
+    if !queue::enqueue(
+        &mut conn,
+        &customer_id,
+        &msg,
+        delivery.as_deref(),
+        retention_secs,
+        &limits,
+    )
+    .await?
+    {
+        tracing::info!(
+            fingerprint = %fp,
+            endpoint = %endpoint,
+            "deduplicated at ingestion"
+        );
+        return Ok((
+            StatusCode::OK,
+            Json(json!({
+                "object": "ingest_result",
+                "fingerprint": crypto::wire_fingerprint(&fp),
+                "deduplicated": true,
+            })),
+        ));
+    }
 
     Ok((
         StatusCode::OK,
@@ -136,6 +130,24 @@ pub async fn ingest_webhook(
             "received_at_ns": received_at.to_string(),
         })),
     ))
+}
+
+/// An invalid first nonempty value selects body-based deduplication.
+fn delivery_digest(headers: &HeaderMap) -> Option<String> {
+    for name in ["x-github-delivery", "webhook-id", "svix-id", "idempotency-key"] {
+        for value in headers.get_all(name).iter() {
+            let bytes = value.as_bytes();
+            if bytes.is_empty() {
+                continue;
+            }
+            if bytes.len() > 200 || !bytes.iter().all(|b| matches!(*b, b' '..=b'~')) {
+                return None;
+            }
+            let id = value.to_str().ok()?;
+            return Some(crypto::fingerprint(format!("{name}:{id}").as_bytes()));
+        }
+    }
+    None
 }
 
 /// Serialize relevant request headers to JSON.
@@ -162,5 +174,41 @@ async fn lookup_tier(conn: &mut redis::aio::MultiplexedConnection, customer_id: 
         Some("pro") => Tier::Pro,
         Some("enterprise") => Tier::Enterprise,
         _ => Tier::Free,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delivery_identity_uses_the_first_nonempty_header() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(delivery_digest(&headers), None);
+        headers.insert("idempotency-key", "one".parse().unwrap());
+        let first = delivery_digest(&headers).unwrap();
+        headers.insert("idempotency-key", "two".parse().unwrap());
+        assert_ne!(delivery_digest(&headers).unwrap(), first);
+        headers.insert("svix-id", "one".parse().unwrap());
+        let second = delivery_digest(&headers).unwrap();
+        assert_ne!(first, second);
+        headers.insert("webhook-id", "".parse().unwrap());
+        assert_eq!(delivery_digest(&headers).unwrap(), second);
+        headers.insert("webhook-id", "one".parse().unwrap());
+        assert_ne!(delivery_digest(&headers).unwrap(), second);
+        headers.insert("X-GitHub-Delivery", "one".parse().unwrap());
+        assert_eq!(delivery_digest(&headers).unwrap(), crypto::fingerprint(b"x-github-delivery:one"));
+    }
+
+    #[test]
+    fn invalid_first_id_falls_back_to_body() {
+        let mut headers = HeaderMap::new();
+        headers.insert("svix-id", "later".parse().unwrap());
+        headers.insert("webhook-id", "a".repeat(200).parse().unwrap());
+        assert!(delivery_digest(&headers).is_some());
+        headers.insert("webhook-id", "a".repeat(201).parse().unwrap());
+        assert_eq!(delivery_digest(&headers), None);
+        headers.insert("webhook-id", axum::http::HeaderValue::from_bytes(b"\xff").unwrap());
+        assert_eq!(delivery_digest(&headers), None);
     }
 }

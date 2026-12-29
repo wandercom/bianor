@@ -26,6 +26,7 @@ use std::path::PathBuf;
 const SOURCE_REL: &str = "herald-server/src/routes/ingest.rs";
 const SYMBOLS: &[&str] = &[
     "ingest_webhook",
+    "delivery_digest",
     "serialize_headers",
     "lookup_tier",
 ];
