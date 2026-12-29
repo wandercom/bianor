@@ -40,6 +40,7 @@ Files are only ever added, so two machines adding at once never conflict.
 | `at` | when it was written (RFC 3339) |
 | `sender`, `subject`, `body`, `ack_by` | `request` only: the `--from` text, subject, body, and the sender's limit for this turn |
 | `text` | `decline` and `done` only: the reason or the result |
+| `signature` | optional armored OpenSSH signature over all other fields |
 
 One envelope is at most 262144 bytes (256 KiB) of UTF-8.
 
@@ -199,6 +200,10 @@ the pass. The first reason that holds, in this order, is the one named:
 | `id-mismatch` | `id` is not built from the envelope's own fields, or the file is not named `<id>.json` |
 | `not-for-this-node` | `to_node` is not this node |
 | `not-a-peer` | `from_node` is not in this root's peer list |
+| `revoked-key` | this agent's key on this node was revoked |
+| `bad-signature` | a trusted agent's signature is missing or cannot be verified |
+| `unknown-key` | a signed message arrived before the receiver trusted the key |
+| `unsigned-answer` | a keyless answer arrived after the receiver's cutoff |
 | `unknown-bot` | a `request` for a bot not registered here |
 | `unknown-request` | an answer that matches no request this root sent to `bot@from_node` in that turn |
 
@@ -310,15 +315,48 @@ kind.
 
 ## Trust
 
-**Messages are not signed. Who can write to the mail folder decides who can
-send.** Anyone who can add a file to `MAIL/<node>/` can send a request under any
-peer's node name to any bot there, can forge an `ack`, `decline` or `done` for a
-request, and can put a file at a name before its real writer does, which then
-counts as written and is never replaced. The peer list limits which node names
-are accepted, not who wrote the file. Protect the folder (share permissions,
-who may push to the Git remote) accordingly. A request is still only a request:
-the block says so on its first line and nothing here can carry a person's
-approval.
+A peer name alone proves nothing about the writer. Pin a public key for each
+agent on each node. Requests use the exact `--from` name and answers use the
+answering bot's name. Keep the root private and separate from the mail folder.
+Anyone who controls the root can act for its agents.
+
+For example, create a key for `reviewer` at `lab` and copy only the returned
+`public` value to `desk` over a trusted channel outside mail. Use the launcher
+as `$WAKE` and the corresponding local root on each machine.
+
+```sh
+# On lab
+"$WAKE" --root "$LAB" key create reviewer
+# On desk, PUBLIC holds the complete ssh-ed25519 value
+"$WAKE" --root "$DESK" key trust reviewer --node lab --public "$PUBLIC"
+"$WAKE" --root "$DESK" unsigned-until 2027-01-31
+```
+
+Repeat in the other direction for the requesting agent. OpenSSH
+`ssh-keygen -Y sign` and `-Y verify` let receivers verify without sharing
+signing secrets or installing Python packages. The private Ed25519 key stays
+in a mode 0700 directory under the local root, in a mode 0600 file. The
+state records its absolute path. Keep the root at that path. Signatures use
+namespace `wake-envelope-v1` and cover the JSON object minus `signature`,
+including any extra fields, with sorted keys, ASCII escapes and compact
+separators (Python `json.dumps`). Duplicate field names are refused.
+
+Trust takes effect immediately. To stop accepting that key, run
+`key revoke reviewer --node lab` on each receiver. To stop signing, run
+`key revoke reviewer` at lab. Revocation keeps the name reserved and leaves
+the old file on disk. Create a fresh key and trust its public value to rotate.
+A missing or revoked local signing key blocks signed delivery instead of
+silently sending unsigned mail.
+
+For names with no trusted key, unsigned requests still arrive. Unsigned
+answers are accepted by default and through the configured date inclusive,
+using the receiver's UTC day at intake. After that day, unsigned `ack`,
+`decline` and `done` are refused. In `status`, the `authentication` map shows
+`signed` or `unsigned` by envelope ID for received requests and applied answers.
+
+Protect the share and Git remote. Writers can still impersonate unkeyed
+names during migration, delete mail or occupy a filename before its writer
+does. A signature identifies the agent and conveys no human approval.
 
 **Clocks.** The receiver's copy takes the sender's `ack_by`, and each machine
 judges by its own clock. The machines' clocks must agree to well within the

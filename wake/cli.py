@@ -3,6 +3,7 @@
 Parsing is hand-written because values such as ``--body -x`` must be taken as
 values, which argparse refuses.
 """
+from datetime import date
 import json
 import math
 import os
@@ -20,6 +21,8 @@ FLAGS = ("--git",)
 SPEC = {
     "node": (["NAME"], {}),
     "peer": (["add|remove", "NAME"], {}),
+    "key": (["create|trust|revoke", "AGENT"], {"--node": False, "--public": False}),
+    "unsigned-until": (["DATE"], {}),
     "peers": ([], {}),
     "register": (["BOT"], {"--wake": True, "--argv": False}),
     "where": ([], {}),
@@ -137,6 +140,24 @@ def _run(argv, out, program):
         return _emit(out, {"ok": True, "bin": program, "root": root, "node": peek_node(root)})
     if command == "node":
         return _emit(out, commands.node(Store(root), text.check_node(pos[0])))
+    if command == "unsigned-until":
+        try:
+            day = date.fromisoformat(pos[0]).isoformat()
+        except ValueError:
+            raise UsageError("expected YYYY-MM-DD")
+        return _emit(out, commands.unsigned_until(Store(root), day))
+    if command == "key":
+        action, agent = pos
+        agent = _nonempty(agent, "agent")
+        node = text.check_node(opts["--node"]) if "--node" in opts else None
+        public = opts.get("--public")
+        if action == "trust":
+            if not node or not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/]{68}", public or ""):
+                raise UsageError("trust requires --node NAME and --public 'ssh-ed25519 ...'")
+        elif (action not in ("create", "revoke") or public is not None
+              or (action == "create" and node)):
+            raise UsageError("expected key create AGENT or key revoke AGENT [--node NAME]")
+        return _emit(out, commands.key(Store(root), action, agent, node, public))
     if command == "peer":
         if pos[0] not in ("add", "remove"):
             raise UsageError("peer takes add NAME or remove NAME")

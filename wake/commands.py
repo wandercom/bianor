@@ -1,5 +1,7 @@
 """Commands that only touch state. Each returns the JSON object to print."""
 import hashlib
+import tempfile
+from pathlib import Path
 import json
 
 from . import clock, envelope, exchange, lifecycle, text
@@ -145,6 +147,13 @@ def done(store, rid, bot, result):
     return _act(store, rid, envelope.DONE, bot, result)
 
 
+def _view(req):
+    shown = lifecycle.view(req)
+    if "authentication" in req:
+        shown["authentication"] = req["authentication"]
+    return shown
+
+
 def status(store, rid):
     with store.transaction() as data:
         now = clock.now()
@@ -153,13 +162,13 @@ def status(store, rid):
             req = find(data, rid)
             if req is None:
                 return {"ok": False, "reason": "unknown-request"}
-            return {"ok": True, "request": lifecycle.view(req)}
+            return {"ok": True, "request": _view(req)}
         return {
             "ok": True,
-            "open": [lifecycle.view(r) for r in data["requests"]
+            "open": [_view(r) for r in data["requests"]
                      if r["state"] in lifecycle.OPEN_STATES],
             # only requests sent from this root: a copy's sender stays in charge of it
-            "needs_person": [lifecycle.view(r) for r in data["requests"]
+            "needs_person": [_view(r) for r in data["requests"]
                              if r["state"] == lifecycle.UNCLAIMED and "origin" not in r],
         }
 
@@ -172,3 +181,32 @@ def log(store, rid):
             return {"ok": False, "reason": "unknown-request"}
         return {"ok": True, "events": [e for e in data["events"]
                                        if rid is None or e["request"] == rid]}
+
+
+def key(store, action, agent, node=None, public=None):
+    with store.transaction() as data:
+        if not data.get("node"):
+            return {"ok": False, "reason": "unnamed-node"}
+        if node is None:
+            keys = data.setdefault("signing_keys", {})
+        else:
+            keys = data.setdefault("trusted_keys", {}).setdefault(node, {})
+        if action == "revoke":
+            keys[agent] = None  # Keep the identity out of unsigned compatibility mode.
+        elif action == "trust":
+            keys[agent] = public
+        else:
+            if keys.get(agent):
+                return {"ok": False, "reason": "key-exists"}
+            folder = tempfile.mkdtemp(dir=store.root, prefix=".signing-")
+            path = Path(folder, "key").absolute()
+            envelope.ssh("-q", "-t", "ed25519", "-N", "", "-C", "", "-f", str(path))
+            keys[agent] = str(path)
+            return {"ok": True, "public": Path(str(path) + ".pub").read_text().strip()}
+        return {"ok": True}
+
+
+def unsigned_until(store, day):
+    with store.transaction() as data:
+        data["unsigned_until"] = day
+    return {"ok": True, "unsigned_until": day}
