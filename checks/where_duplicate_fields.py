@@ -33,6 +33,13 @@ class WhereDuplicateFields(unittest.TestCase):
     def test_single_node(self):
         self.check_where(b'"node":"east"', "east")
 
+    def test_single_node_with_deep_extra(self):
+        extra = b'{"a":' * 990 + b'0' + b'}' * 990
+        self.check_where(b'"node":"east","extra":' + extra, "east")
+
+    def test_nested_duplicate(self):
+        self.check_where(b'"node":"east","extra":{"x":1,"x":2}', None)
+
 
 if __name__ == "__main__":
     unittest.main()
