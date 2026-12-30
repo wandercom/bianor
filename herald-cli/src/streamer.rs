@@ -215,7 +215,8 @@ fn build_ws_url(server: &str, endpoint: &str) -> String {
     };
     let host = server
         .trim_start_matches("https://")
-        .trim_start_matches("http://");
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
     format!("{ws_scheme}://{host}/endpoints/{endpoint}/stream")
 }
 
@@ -229,6 +230,10 @@ mod tests {
             build_ws_url("https://proxy.herald.tools", "github"),
             "wss://proxy.herald.tools/endpoints/github/stream"
         );
+        assert_eq!(
+            build_ws_url("https://proxy.herald.tools/", "github"),
+            "wss://proxy.herald.tools/endpoints/github/stream"
+        );
     }
 
     #[test]
@@ -236,6 +241,18 @@ mod tests {
         assert_eq!(
             build_ws_url("http://localhost:8080", "test"),
             "ws://localhost:8080/endpoints/test/stream"
+        );
+        assert_eq!(
+            build_ws_url("http://localhost:8080/", "inbox"),
+            "ws://localhost:8080/endpoints/inbox/stream"
+        );
+    }
+
+    #[test]
+    fn test_build_ws_url_preserves_base_path() {
+        assert_eq!(
+            build_ws_url("https://example.test/api/v1//", "inbox-2"),
+            "wss://example.test/api/v1/endpoints/inbox-2/stream"
         );
     }
 }

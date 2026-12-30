@@ -17,6 +17,7 @@ import secrets
 from datetime import timedelta
 
 from . import clock
+from .errors import UsageError
 
 SENT, DELIVERED, ACKNOWLEDGED, DONE, UNCLAIMED = (
     "sent", "delivered", "acknowledged", "done", "unclaimed")
@@ -77,8 +78,12 @@ def received(rid, sender, bot, subject, body, ack_by, origin, now):
 
 
 def _begin_turn(req, idx, now):
+    try:
+        deadline = now + timedelta(seconds=req["ack_within"])
+    except OverflowError:
+        raise UsageError("acknowledgement deadline exceeds the supported date range") from None
     req.update(idx=idx, state=SENT, attempts=0, claim=None,
-               ack_by=clock.format(now + timedelta(seconds=req["ack_within"])))
+               ack_by=clock.format(deadline))
     req["holders"].append({"bot": req["to"][idx], "from": clock.format(now),
                            "until": None, "outcome": None})
 
@@ -87,7 +92,6 @@ def _pass_on(req, now, outcome, detail):
     """End the current turn with ``outcome`` and address the next bot, if any."""
     rid, who = req["id"], holder(req)
     turn = req["holders"][-1]
-    turn["until"], turn["outcome"] = clock.format(now), outcome
     events = [_event(now, rid, outcome, who, detail)]
     nxt = req["idx"] + 1
     if nxt < len(req["to"]):
@@ -96,6 +100,7 @@ def _pass_on(req, now, outcome, detail):
     else:
         req.update(state=UNCLAIMED, ack_by=None, claim=None)
         events.append(_event(now, rid, "unclaimed", None, "escalate: %s" % req["escalate"]))
+    turn["until"], turn["outcome"] = clock.format(now), outcome
     return events
 
 
