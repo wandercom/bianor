@@ -2,6 +2,7 @@
 import os
 import sys
 import unittest
+from unittest.mock import patch
 
 from wake import runner
 
@@ -25,6 +26,14 @@ class RunnerStderrLines(unittest.TestCase):
 
     def test_whitespace_only(self):
         self.assertEqual(self.failure(" \t\n" * 4000), (False, "exit status 7"))
+
+    def test_scan_deadline(self):
+        for prefix, expected in (("", "exit status 7"), ("busy", "exit status 7: busy")):
+            with self.subTest(prefix=prefix):
+                message = prefix.ljust(4096) + "later\n"
+                # Start the scan, allow one read, then reach the deadline.
+                with patch.object(runner, "monotonic", side_effect=[10, 10, 11]):
+                    self.assertEqual(self.failure(message), (False, expected))
 
     def test_long_reason(self):
         self.assertEqual(self.failure("x" * 9000),
