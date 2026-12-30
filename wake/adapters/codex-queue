@@ -108,24 +108,30 @@ def reap_workers(children, limit):
         time.sleep(.01)
 
 
-def track_forks(root, marker):
-    """Remember Darwin birth identities while intermediate parents still exist."""
+def birth_identity(pid):
     import ctypes
-    import select
-    import threading
-
     libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
-    known = set()
-    events = select.kqueue()
-    stopped = threading.Event()
+    # PROC_PIDUNIQIDENTIFIERINFO: UUID, unique ID, original parent's
+    # unique ID. The latter survives reparenting to launchd and exec.
+    info = (ctypes.c_uint64 * 7)()
+    if libproc.proc_pidinfo(pid, 17, 0, info, 56) == 56:
+        return info[2], info[3]
+    return None, None
 
-    def identity(pid):
-        # PROC_PIDUNIQIDENTIFIERINFO: UUID, unique ID, original parent's
-        # unique ID. The latter survives reparenting to launchd and exec.
-        info = (ctypes.c_uint64 * 7)()
-        if libproc.proc_pidinfo(pid, 17, 0, info, 56) == 56:
-            return info[2], info[3]
-        return None, None
+
+def observe(root):
+    # Run outside the adapter so suspending it cannot suspend fork collection.
+    import select
+    # A group cancellation must leave the observer alive until pipe EOF.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    events = select.kqueue()
+    known = set()
+    uid, _ = birth_identity(root)
+    if not uid:
+        return
+    known.add(uid)
+    events.control([select.kevent(0, filter=select.KQ_FILTER_READ,
+                                  flags=select.KQ_EV_ADD)], 0)
 
     def watch(pid):
         try:
@@ -138,31 +144,53 @@ def track_forks(root, marker):
         for pid in process_ids(parent):
             if pid <= 0:
                 continue
-            uid, origin = identity(pid)
+            uid, origin = birth_identity(pid)
             if uid and origin in known and uid not in known:
                 known.add(uid)
                 watch(pid)
                 record(pid)
 
-    def monitor():
-        while not stopped.is_set():
-            for event in events.control(None, 32, .05):
-                if event.fflags & select.KQ_NOTE_FORK:
-                    record(event.ident)
+    events.control([select.kevent(root, filter=select.KQ_FILTER_PROC,
+                                  flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_FORK)], 0)
+    print(uid, flush=True)  # The adapter holds the exec gate until this point.
+    while True:
+        for event in events.control(None, 32):
+            if event.filter == select.KQ_FILTER_READ:
+                print(*known)
+                return
+            if event.fflags & select.KQ_NOTE_FORK:
+                record(event.ident)
 
-    watch(root)
-    uid, _ = identity(root)
-    root_id = uid
-    if uid:
-        known.add(uid)
-        record(root)
-    thread = threading.Thread(target=monitor, daemon=True)
-    thread.start()
+
+def track_forks(root, marker, deadline):
+    import ctypes
+    import select
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    script = "import runpy, sys; runpy.run_path(sys.argv[1])['observe'](int(sys.argv[2]))"
+    observer = subprocess.Popen(
+        [sys.executable, "-I", "-S", "-c", script, __file__, str(root)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        remaining = max(0, deadline - time.monotonic())
+        if not select.select([observer.stdout], [], [], remaining)[0]:
+            raise subprocess.TimeoutExpired(observer.args, TIMEOUT)
+        ready = observer.stdout.readline()
+        if not ready:
+            raise OSError("cannot observe queue forks")
+        root_id = int(ready)
+    except BaseException:
+        observer.kill()
+        observer.communicate()
+        raise
 
     def finish():
-        stopped.set()
-        thread.join(timeout=.2)
-        events.close()
+        try:
+            data, _ = observer.communicate(timeout=.5)
+        except subprocess.TimeoutExpired:
+            observer.kill()
+            observer.communicate()
+            data = b""
+        known = {root_id, *map(int, data.split())}
 
         # A double fork can complete between two observations. Only check
         # new orphans whose original parent was born after this invocation.
@@ -184,13 +212,13 @@ def track_forks(root, marker):
                     and token in data.raw[:size.value])
 
         def belongs(pid):
-            uid, origin = identity(pid)
+            uid, origin = birth_identity(pid)
             if not uid:
                 return False
             if uid in known or origin in known:
                 return True
             if root_id and origin > root_id and tagged_orphan(pid):
-                return identity(pid)[0] == uid
+                return birth_identity(pid)[0] == uid
             return False
         return belongs
     return finish
@@ -279,7 +307,7 @@ def run(argv, deadline):
                     pass_fds=(gate, reader) if matches else (gate,))
                 check_start()
                 if matches:
-                    finish = track_forks(proc.pid, marker)
+                    finish = track_forks(proc.pid, marker, deadline)
                 waiting = True
                 check_start()
                 os.write(release, b"1")

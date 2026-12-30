@@ -19,13 +19,13 @@ if '--help' in sys.argv:
     sys.exit(0)
 mode = sys.argv[-1]
 home = Path(__file__).parent
-if mode in ('paused', 'paused-closed', 'paused-timeout'):
+if mode.startswith('paused'):
     adapter = os.getppid()
     os.kill(adapter, signal.SIGSTOP)
     time.sleep(.1)
     if os.fork():
         os.wait()
-        time.sleep(29 if mode == 'paused-timeout' else 5)
+        time.sleep(29 if mode.endswith('timeout') else 5)
         sys.exit(0)
     if os.fork():
         os._exit(0)
@@ -35,9 +35,12 @@ if mode in ('paused', 'paused-closed', 'paused-timeout'):
             os.dup2(sink.fileno(), fd)
     if mode != 'paused':
         os.closerange(3, os.sysconf('SC_OPEN_MAX'))
-    if mode == 'paused-timeout':
+    if mode.endswith('timeout'):
         time.sleep(.2)
         os.kill(adapter, signal.SIGCONT)
+    if mode.startswith('paused-clean'):
+        worker = 'timeout-worker' if mode.endswith('timeout') else 'worker'
+        os.execve(sys.executable, [sys.executable, __file__, worker], {})
 elif mode == 'slow':
     if os.fork():
         time.sleep(29)
@@ -95,7 +98,7 @@ class Cancellation(WakeCase):
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(.01)
             finally:
-                if mode in ("paused", "paused-closed"):
+                if mode in ("paused", "paused-closed", "paused-clean"):
                     proc.send_signal(signal.SIGCONT)
             proc.terminate()
             status = proc.wait(timeout=5)
@@ -113,6 +116,12 @@ class Cancellation(WakeCase):
 
     def test_paused_monitor_without_inherited_descriptors(self):
         self.cancel("paused-closed")
+
+    def test_paused_clean_exec(self):
+        self.cancel("paused-clean")
+
+    def test_paused_clean_exec_timeout(self):
+        self.detached_timeout("paused-clean-timeout")
 
     def test_intermediate_orphan(self):
         self.cancel("intermediate")
