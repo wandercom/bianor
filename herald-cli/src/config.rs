@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(try_from = "RawConfig")]
@@ -37,6 +38,13 @@ impl TryFrom<RawConfig> for Config {
 
     fn try_from(raw: RawConfig) -> Result<Self, Self::Error> {
         if raw.connection == ConnectionMode::Poll {
+            if !(1..=Semaphore::MAX_PERMITS).contains(&raw.max_concurrent) {
+                return Err(format!(
+                    "invalid max_concurrent: {} (expected 1 to {})",
+                    raw.max_concurrent,
+                    Semaphore::MAX_PERMITS
+                ));
+            }
             validate_duration(&raw.poll_interval, "poll_interval")?;
         }
         Ok(Self {
@@ -216,6 +224,38 @@ mod tests {
 
     const SAMPLE_CONFIG: &str =
         "server: http://local.invalid\napi_key: fake\nhandlers:\n  sample:\n    command: echo\n";
+
+    #[test]
+    fn rejects_invalid_concurrency_limits() {
+        for value in [0, Semaphore::MAX_PERMITS + 1] {
+            let yaml = format!("{SAMPLE_CONFIG}max_concurrent: {value}");
+            let error = serde_yaml::from_str::<Config>(&yaml)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("max_concurrent"), "{error}");
+        }
+    }
+
+    #[test]
+    fn websocket_ignores_invalid_concurrency_limits() {
+        for value in [0, Semaphore::MAX_PERMITS + 1] {
+            let yaml = format!("{SAMPLE_CONFIG}connection: websocket\nmax_concurrent: {value}");
+            let config: Config = serde_yaml::from_str(&yaml).unwrap();
+            assert_eq!(config.connection, ConnectionMode::Websocket);
+            assert_eq!(config.max_concurrent, value);
+        }
+    }
+
+    #[test]
+    fn accepts_concurrency_bounds_and_defaults_to_three() {
+        for value in [1, Semaphore::MAX_PERMITS] {
+            let yaml = format!("{SAMPLE_CONFIG}max_concurrent: {value}");
+            let config: Config = serde_yaml::from_str(&yaml).unwrap();
+            assert_eq!(config.max_concurrent, value);
+        }
+        let config: Config = serde_yaml::from_str(SAMPLE_CONFIG).unwrap();
+        assert_eq!(config.max_concurrent, 3);
+    }
 
     #[test]
     fn rejects_invalid_poll_intervals() {
