@@ -11,7 +11,6 @@ pub struct HeraldClient {
 
 #[derive(Debug, Deserialize)]
 pub struct PollResponse {
-    #[serde(default)]
     pub data: Vec<QueueMessage>,
     #[serde(default)]
     pub has_more: bool,
@@ -156,5 +155,74 @@ impl HeraldClient {
 
     pub fn api_key(&self) -> &str {
         &self.api_key
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    async fn poll_with_response(body: Value) -> Result<Vec<QueueMessage>, CliError> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = HeraldClient::new(&url, "test-key");
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+
+            let body = body.to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (_, result) = tokio::join!(server, client.poll("demo", 1, 30));
+            result
+        })
+        .await
+        .expect("local poll timed out")
+    }
+
+    #[tokio::test]
+    async fn poll_rejects_missing_data() {
+        let body = json!({"object": "list", "queue_depth": 2, "has_more": true});
+        assert!(poll_with_response(body).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn poll_rejects_missing_data_at_zero_depth() {
+        let body = json!({"object": "list", "queue_depth": 0, "has_more": false});
+        assert!(poll_with_response(body).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn poll_accepts_explicit_empty_data() {
+        let body = json!({"object": "list", "data": [], "queue_depth": 0, "has_more": false});
+        assert!(poll_with_response(body).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn poll_preserves_messages() {
+        let message = json!({
+            "message_id": "msg_1234",
+            "fingerprint": "fp_abcd",
+            "body": "demo",
+            "headers": {"x-test": "sample"},
+            "received_at": 1700000000,
+            "deliver_count": 1,
+            "encryption": "none",
+            "key_version": null
+        });
+        let body = json!({
+            "object": "list", "data": [message], "queue_depth": 0, "has_more": false
+        });
+        let messages = poll_with_response(body.clone()).await.unwrap();
+        assert_eq!(serde_json::to_value(messages).unwrap(), body["data"]);
     }
 }
