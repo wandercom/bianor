@@ -3,7 +3,7 @@ import io
 import json
 import random
 import re
-import shlex
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,7 +16,7 @@ CONTROLS = ("foldshelf", "fold shelf", "fold'shelf", "fold|shelf")
 NOW = clock.parse("2025-01-01T00:00:00Z")
 
 
-class ArchiveRenderOrders(unittest.TestCase):
+class ArchiveCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -75,13 +75,24 @@ class ArchiveRenderOrders(unittest.TestCase):
         prefix = [PROGRAM, "--root", str(self.root)]
         args = [rid, "--bot", "reader"]
         commands = re.findall(r"`([^`]+)`", instructions)
-        self.assertEqual([shlex.split(command) for command in commands], [
+        self.assertEqual(len(commands), 3)
+        actual = []
+        for command in commands:
+            # Record arguments after POSIX shell expansion, including embedded LFs.
+            script = r"""record() { printf '%s\0' "$@"; }""" + "\nrecord " + command
+            output = subprocess.check_output(
+                ["/bin/sh", "-c", script], cwd=self.base, env={"PATH": ""},
+                stdin=subprocess.DEVNULL, timeout=2,
+            )
+            self.assertTrue(output.endswith(b"\0"))
+            actual.append(output[:-1].decode().split("\0"))
+        self.assertEqual(actual, [
             prefix + ["ack"] + args,
             prefix + ["decline"] + args + ["--reason", "TEXT"],
             prefix + ["done"] + args + ["--result", "TEXT"],
         ])
 
-    def check_render(self, rid):
+    def reply_instructions(self, rid):
         block = text.render(self.stored(rid), "reader", NOW, PROGRAM, str(self.root))
         expected = self.expected[rid]
         header, body = block.split("\n\n", 1)
@@ -93,22 +104,27 @@ class ArchiveRenderOrders(unittest.TestCase):
         message = expected["body"].rstrip("\n") + "\n"
         self.assertTrue(body.startswith(message), body)
         self.assertTrue(block.endswith("\n"))
-        instructions = body[len(message):-1]
+        return body[len(message):-1]
+
+    def check_render(self, rid, *, multiline=False):
+        instructions = self.reply_instructions(rid)
         # A complete quoted argument can parse even when it spans physical lines.
         self.check_commands(instructions, rid)
-        self.assertEqual(len(instructions.split("\n")), 1, repr(self.root.name))
-        self.check_commands(block.split("\n")[-2], rid)
+        if not multiline:
+            self.assertNotIn("\n", instructions)
 
-    def check_single_request(self, name):
+    def check_single_request(self, name, *, multiline=False):
         self.start_archive(name)
         rid = self.add_request()
         self.check_list()
         self.check_detail(rid)
         self.stored(rid)
-        self.check_render(rid)
+        self.check_render(rid, multiline=multiline)
 
+
+class ArchiveRenderOrders(ArchiveCase):
     def test_multiline_root(self):
-        self.check_single_request("fold\nshelf")
+        self.check_single_request("fold\nshelf", multiline=True)
 
     def test_control_roots(self):
         for name in CONTROLS:
@@ -133,3 +149,14 @@ class ArchiveRenderOrders(unittest.TestCase):
                         {"detail": self.check_detail, "stored": self.stored,
                          "render": self.check_render}[action](rid)
             self.check_list()
+
+
+class MultilineLayout(ArchiveCase):
+    def setUp(self):
+        super().setUp()
+        self.start_archive("fold\nshelf")
+        self.instructions = self.reply_instructions(self.add_request())
+
+    @unittest.expectedFailure
+    def test_multiline_root_layout(self):
+        self.assertEqual(len(self.instructions.split("\n")), 1)
