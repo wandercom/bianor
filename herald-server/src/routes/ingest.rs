@@ -194,7 +194,12 @@ fn serialize_headers(headers: &HeaderMap) -> String {
         {
             continue;
         }
-        if let Ok(v) = value.to_str() {
+        if DELIVERY_HEADERS.contains(&name.as_str()) {
+            // A non-ASCII value must stay nonempty and invalid on readback.
+            // Dropping it would promote a later ID during migration.
+            let stored = String::from_utf8_lossy(value.as_bytes()).into_owned();
+            map.insert(name.to_string(), serde_json::Value::String(stored));
+        } else if let Ok(v) = value.to_str() {
             map.insert(name.to_string(), serde_json::Value::String(v.to_string()));
         }
     }
@@ -265,6 +270,22 @@ mod tests {
         assert_eq!(
             stored_delivery_digest(legacy),
             Some(crypto::fingerprint(b"webhook-id:last"))
+        );
+    }
+
+    #[test]
+    fn invalid_first_value_cannot_promote_a_later_id_in_storage() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            "webhook-id",
+            axum::http::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        headers.append("webhook-id", "later".parse().unwrap());
+        headers.insert("svix-id", "fallback".parse().unwrap());
+        assert_eq!(delivery_digest(&headers), None);
+        assert_eq!(
+            stored_delivery_digest(serialize_headers(&headers).as_bytes()),
+            None
         );
     }
 

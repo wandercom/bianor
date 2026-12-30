@@ -133,8 +133,17 @@ fn contains_declaration(text: &str, sym: &str) -> bool {
 #[test]
 fn admission_uses_only_the_selected_header_value() {
     let source = source_text();
-    let ingest = source.split_once("let delivery = delivery_digest(&headers);").unwrap().1;
-    let admission = ingest.split_once("queue::enqueue(").unwrap().1.split_once(".await").unwrap().0;
+    let ingest = source
+        .split_once("let delivery = delivery_digest(&headers);")
+        .unwrap()
+        .1;
+    let admission = ingest
+        .split_once("queue::enqueue(")
+        .unwrap()
+        .1
+        .split_once(".await")
+        .unwrap()
+        .0;
     assert!(admission.contains("delivery.as_deref()"));
     assert!(!admission.contains("legacy_alias"));
 }
