@@ -117,11 +117,11 @@ pub async fn depth(
 const ENQUEUE: &str = r#"
 local marker, rate, queue, meta, legacy = unpack(KEYS)
 local ttl, daily, capacity, channel, id = unpack(ARGV, 1, 5)
--- Use the same minimum window as immediate delivery for concurrent copies.
-ttl = math.max(1, tonumber(ttl))
--- Migrate once, before any new messages enter these lists. The old set has
--- no dates, so only surviving receipts can establish a remaining lifetime.
-if redis.call('EXISTS', legacy) == 1 then
+ttl = tonumber(ttl)
+-- Migrate once. Remove dated receipts from the set even when already stale.
+if ttl == 0 then
+    redis.call('UNLINK', legacy)
+elseif redis.call('EXISTS', legacy) == 1 then
     local scope = string.sub(legacy, #'dedup:' + 1)
     local time = redis.call('TIME')
     local now = time[1] * 1000 + math.floor(time[2] / 1000)
@@ -130,7 +130,7 @@ if redis.call('EXISTS', legacy) == 1 then
             for _, old_id in ipairs(redis.call('LRANGE', list, offset, offset + 255)) do
                 local key = 'meta:' .. old_id
                 local fp, received = unpack(redis.call('HMGET', key, 'fingerprint', 'received_at'))
-                if fp and redis.call('SISMEMBER', legacy, fp) == 1 then
+                if fp and redis.call('SREM', legacy, fp) == 1 then
                     local remaining = math.min(redis.call('PTTL', key), ttl * 1000)
                     if received then
                         local deadline = math.floor(tonumber(received) / 1000000) + ttl * 1000
@@ -143,17 +143,36 @@ if redis.call('EXISTS', legacy) == 1 then
             end
         end
     end
-    redis.call('UNLINK', legacy)
+    -- ACK deleted the original timestamps. Bound these undated fingerprints
+    -- to one retention window from migration, without refreshing on retries.
+    while redis.call('SCARD', legacy) > 0 do
+        for _, fp in ipairs(redis.call('SPOP', legacy, 256)) do
+            redis.call('SET', legacy .. ':body:' .. fp, '1', 'EX', ttl, 'NX')
+        end
+    end
 end
-if redis.call('EXISTS', marker) == 1 then return 'duplicate' end
+local first_field = 6
+if ttl == 0 then
+    -- Only reject requests that observed an earlier generation before a
+    -- competing admission. A subsequent request observes the new generation.
+    first_field = 7
+    local current = redis.call('GET', marker .. ':generation')
+    if current and current ~= ARGV[6] then return 'duplicate' end
+elseif redis.call('EXISTS', marker) == 1 then
+    return 'duplicate'
+end
 if tonumber(redis.call('GET', rate) or '0') >= tonumber(daily) then return 'limited' end
 if redis.call('LLEN', queue) >= tonumber(capacity) then return 'full' end
 
-redis.call('HSET', meta, unpack(ARGV, 6))
+redis.call('HSET', meta, unpack(ARGV, first_field))
 -- Keep zero-retention messages readable for immediate delivery only.
-redis.call('EXPIRE', meta, ttl)
+redis.call('EXPIRE', meta, math.max(1, ttl))
 redis.call('LPUSH', queue, id)
-redis.call('SET', marker, '1', 'EX', ttl)
+if ttl == 0 then
+    redis.call('SET', marker .. ':generation', id, 'EX', 1)
+else
+    redis.call('SET', marker, '1', 'EX', ttl)
+end
 if redis.call('INCR', rate) == 1 then redis.call('EXPIRE', rate, 86400) end
 redis.call('PUBLISH', channel, id)
 return 'queued'
@@ -189,6 +208,12 @@ pub async fn enqueue(
         ("deliver_count", msg.deliver_count.to_string()),
     ];
 
+    let generation = if retention_secs == 0 {
+        let current: Option<String> = conn.get(format!("{dk}:generation")).await?;
+        Some(current.unwrap_or_default())
+    } else {
+        None
+    };
     let result: String = redis::cmd("EVAL")
         .arg(ENQUEUE)
         .arg(5)
@@ -202,6 +227,7 @@ pub async fn enqueue(
         .arg(limits.max_queue_depth)
         .arg(nc)
         .arg(&msg.message_id)
+        .arg(generation)
         .arg(&fields)
         .query_async(conn)
         .await?;
@@ -524,11 +550,21 @@ mod tests {
             assert!(output.status.success());
             String::from_utf8(output.stdout).unwrap().trim().to_owned()
         };
-        let admit = |id: &str, kind: &str, ttl: &str| run(&[
-            "EVAL", ENQUEUE, "5", &format!("dedup:a:in:{kind}"), "rate:a", "queue:a:in",
-            &format!("meta:{id}"), "dedup:a:in", ttl, "100", "100", "notify", id,
-            "fingerprint", "fp", "body", "yes",
-        ]);
+        let submit = |id: &str, kind: &str, ttl: &str, generation: &str| {
+            let marker = format!("dedup:a:in:{kind}");
+            let meta = format!("meta:{id}");
+            let mut args = vec![
+                "EVAL", ENQUEUE, "5", &marker, "rate:a", "queue:a:in",
+                &meta, "dedup:a:in", ttl, "100", "100", "notify", id,
+            ];
+            if ttl == "0" {
+                args.push(generation);
+            }
+            args.extend(["fingerprint", "fp", "body", "yes"]);
+            run(&args)
+        };
+        let snapshot = |kind: &str| run(&["GET", &format!("dedup:a:in:{kind}:generation")]);
+        let admit = |id: &str, kind: &str, ttl: &str| submit(id, kind, ttl, &snapshot(kind));
         let send = |id: &str| admit(id, "id:one", "1");
         std::thread::scope(|scope| {
             let first = scope.spawn(|| send("m1"));
@@ -543,11 +579,20 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1100));
         assert_eq!(send("m3"), "queued");
 
+        for kind in ["id:immediate", "body:immediate"] {
+            assert_eq!(admit("first", kind, "0"), "queued");
+            assert_eq!(run(&["EXISTS", &format!("dedup:a:in:{kind}")]), "0");
+            assert_eq!(admit("next", kind, "0"), "queued");
+        }
+
         for kind in ["id:zero", "body:fp"] {
             run(&["DEL", "queue:a:in", "rate:a"]);
+            // Both requests start before either commits.
+            let left = snapshot(kind);
+            let right = snapshot(kind);
             std::thread::scope(|scope| {
-                let first = scope.spawn(|| admit("left", kind, "0"));
-                let mut results = [admit("right", kind, "0"), first.join().unwrap()];
+                let first = scope.spawn(|| submit("left", kind, "0", &left));
+                let mut results = [submit("right", kind, "0", &right), first.join().unwrap()];
                 results.sort();
                 assert_eq!(results, ["duplicate", "queued"]);
             });
@@ -591,6 +636,16 @@ mod tests {
         assert!((1..=10).contains(&run(&["TTL", migrated]).parse::<i64>().unwrap()));
         run(&["EXPIRE", migrated, "0"]);
         assert_eq!(admit("again", "body:fp", "86400"), "queued");
+        // After a legacy ACK only the set member and rate charge survive.
+        run(&["DEL", "queue:a:in", migrated]);
+        run(&["SADD", "dedup:a:in", "fp"]);
+        run(&["SET", "rate:a", "1", "EX", "86400"]);
+        assert_eq!(admit("ack-retry", "body:fp", "604800"), "duplicate");
+        assert_eq!(run(&["LLEN", "queue:a:in"]), "0");
+        assert_eq!(run(&["GET", "rate:a"]), "1");
+        assert!((1..=604800).contains(&run(&["TTL", migrated]).parse::<i64>().unwrap()));
+        run(&["EXPIRE", migrated, "0"]);
+        assert_eq!(admit("ack-again", "body:fp", "604800"), "queued");
         drop(_server);
         std::fs::remove_file(socket).unwrap();
         std::fs::remove_dir(dir).unwrap();
