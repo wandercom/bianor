@@ -37,6 +37,10 @@ class RunnerStderrLines(unittest.TestCase):
         self.assertEqual(self.failure(padded + "again"),
                          (False, "exit status 7: " + padded[:200]))
 
+    def test_split_unicode_separator(self):
+        self.assertEqual(self.failure(" " * 4095 + "\u2028busy\nlater"),
+                         (False, "exit status 7: busy"))
+
     def test_split_utf8_reason(self):
         self.assertEqual(self.failure(" " * 4094 + "déjà vu\n"),
                          (False, "exit status 7: déjà vu"))
