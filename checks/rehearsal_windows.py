@@ -89,6 +89,22 @@ class RehearsalWindows(unittest.TestCase):
             self.check_windows(record, "2030-01-01T12:00:00.000001Z", 10)
             self.check_windows(record, "2030-01-01T12:00:00.0000001Z", 1)
 
+    def test_since_matches_feed(self):
+        with tempfile.TemporaryDirectory() as home:
+            self.reset_roots(home)
+            self.announce("east", 0, "opening", concurrent=True)
+            self.announce("east", 1, "opening", retry=self.history[0][1])
+            record = self.check_record()
+            for fraction, expected in (("0000000", 1), ("0000001", 0),
+                                       ("0000001" + "0" * 5000, 0), ("000001", 0)):
+                with self.subTest(digits=len(fraction), prefix=fraction[:7]):
+                    since = audit._moment("2030-01-01t13:00:00." + fraction + "+01:00")
+                    feed = record.between(since, NOON + timedelta(seconds=1))
+                    rows = record.rows(NOON, since)
+                    bots = record.bots(NOON, since)
+                    self.assertEqual((len(feed), len(rows), sum(b["sent"] for b in bots),
+                                      sum(b["asked"] for b in bots)), (expected,) * 4)
+
     def test_feed_shorter_than_a_microsecond(self):
         with tempfile.TemporaryDirectory() as home:
             self.reset_roots(home)

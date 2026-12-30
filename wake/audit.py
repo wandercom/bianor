@@ -275,7 +275,7 @@ class Record:
             given = {full_name(h["bot"], self.messages[m]["place"])
                      for m in self.members[message["thread"]] for h in self.messages[m]["req"]["holders"]}
             if ((bot is None or bot == row["from"] or bot in given)
-                    and (since is None or clock.parse(row["sent_at"]) >= since)):
+                    and _since(row["sent_at"], since)):
                 found.append(row)
         return sorted(found, key=lambda r: (clock.parse(r["sent_at"]), r["message"]), reverse=True)
 
@@ -302,13 +302,17 @@ class Record:
                 of(row["holder"])["open"] += 1
         for e in self.events:
             if (e["bot"] and e["kind"] in _TALLY and not e["repeat"]
-                    and (since is None or clock.parse(e["at"]) >= since)):
+                    and _since(e["at"], since)):
                 of(e["bot"])[_TALLY[e["kind"]]] += 1
         return [dict(bot=name, **counts) for name, counts in sorted(tally.items())]
 
     def between(self, start, end):
         low, high = clock.order_key(start), clock.order_key(end)
         return [e for e in self.events if low <= clock.order_key(clock.parse(e["at"])) < high]
+
+
+def _since(timestamp, since):
+    return since is None or clock.order_key(clock.parse(timestamp)) >= clock.order_key(since)
 
 
 def full_name(bot, place):
