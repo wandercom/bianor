@@ -24,6 +24,9 @@ class MockValidatePr:
 def initialize(db: sqlite3.Connection) -> None:
     """Create only fixture tables in a caller-provided disposable database."""
     with db:
+        # sqlite3 does not implicitly start a transaction for CREATE TABLE.
+        if not db.in_transaction:
+            db.execute("BEGIN")
         db.execute(
             "CREATE TABLE fixture_requests (request_id TEXT PRIMARY KEY, digest TEXT NOT NULL, phase TEXT NOT NULL)"
         )
