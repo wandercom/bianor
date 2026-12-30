@@ -200,28 +200,33 @@ def _once(fd, final, data):
     except FileNotFoundError:
         pass
     tmp = ".%s.%s" % (final, secrets.token_hex(4))
-    _create(fd, tmp, data)
+    handle = _create(fd, tmp)
     try:
-        os.link(tmp, final, src_dir_fd=fd, dst_dir_fd=fd)
-    except FileExistsError:
-        pass
-    except OSError as exc:
-        if exc.errno not in _NO_HARD_LINKS:
-            raise
+        _write_file(handle, data)
         try:
-            _create(fd, final, data)
+            os.link(tmp, final, src_dir_fd=fd, dst_dir_fd=fd)
         except FileExistsError:
             pass
+        except OSError as exc:
+            if exc.errno not in _NO_HARD_LINKS:
+                raise
+            try:
+                _write_file(_create(fd, final), data)
+            except FileExistsError:
+                pass
     finally:
-        os.unlink(tmp, dir_fd=fd)  # the writer's own second name, not an envelope
+        os.unlink(tmp, dir_fd=fd)  # only the temporary name we created
     try:
         os.fsync(fd)
     except OSError:
         pass  # not every share can sync a directory; the file itself is synced
 
 
-def _create(fd, name, data):
-    handle = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=fd)
+def _create(fd, name):
+    return os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=fd)
+
+
+def _write_file(handle, data):
     with os.fdopen(handle, "wb") as out:
         out.write(data)
         out.flush()
