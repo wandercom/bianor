@@ -224,14 +224,19 @@ def track_forks(root, marker, deadline):
     return finish
 
 
-def stop_session(proc, children, matches, finish):
+def stop_session(proc, children, matches, finish, shared_session):
     limit = time.monotonic() + 1
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        if shared_session:
+            # The runner owns this group, which includes the adapter itself.
+            proc.kill()
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
     try:
         if not children:
+            session = os.getpid() if shared_session else proc.pid
             belongs = finish() if finish else lambda pid: False
             while time.monotonic() < limit:
                 found = False
@@ -239,7 +244,7 @@ def stop_session(proc, children, matches, finish):
                     if pid <= 0 or pid in (proc.pid, os.getpid()):
                         continue
                     try:
-                        if matches(pid) or belongs(pid) or os.getsid(pid) == proc.pid:
+                        if matches(pid) or belongs(pid) or os.getsid(pid) == session:
                             os.kill(pid, signal.SIGKILL)
                             found = True
                     except (ProcessLookupError, PermissionError):
@@ -253,7 +258,7 @@ def stop_session(proc, children, matches, finish):
         reap_workers(children, limit)
 
 
-# Popen must return a group ID before the queue can perform any work.
+# Popen must return a child PID before the queue can perform any work.
 # A closed gate means cancellation, including during Popen itself.
 START = """
 import os, sys
@@ -300,10 +305,14 @@ def run(argv, deadline):
             gate, release = os.pipe()
             try:
                 check_start()
+                # The runner starts us as a session leader. Keep its killpg
+                # effective even if SIGSTOP prevents our own timeout cleanup.
+                # Standalone callers may share a group with unrelated jobs.
+                shared_session = os.getsid(0) == os.getpid()
                 proc = subprocess.Popen(
                     [sys.executable, "-I", "-S", "-c", START, str(gate), *argv],
                     stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    start_new_session=True, env=env,
+                    start_new_session=not shared_session, env=env,
                     pass_fds=(gate, reader) if matches else (gate,))
                 check_start()
                 if matches:
@@ -318,7 +327,7 @@ def run(argv, deadline):
                 os.close(release)
                 os.close(gate)
                 if proc is not None and proc.returncode is None:
-                    stop_session(proc, children, matches, finish)
+                    stop_session(proc, children, matches, finish, shared_session)
                 elif finish:
                     finish()
     finally:
@@ -345,7 +354,7 @@ def main():
     if not shutil.which("codex"):
         diagnose("codex is not on PATH")
         return 1
-    # Both groups must finish before the runner's outer timeout.
+    # Both commands must finish before the runner's outer timeout.
     deadline = time.monotonic() + TIMEOUT
     try:
         if run(["codex", "queue", "--help"], deadline).returncode != 0:

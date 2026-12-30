@@ -19,6 +19,13 @@ if '--help' in sys.argv:
     sys.exit(0)
 mode = sys.argv[-1]
 home = Path(__file__).parent
+if mode == 'suspended':
+    with (home / 'lock').open('w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        os.kill(os.getppid(), signal.SIGSTOP)
+        time.sleep(32)
+        (home / 'sent').touch()
+    sys.exit(0)
 if mode.startswith('paused'):
     adapter = os.getppid()
     os.kill(adapter, signal.SIGSTOP)
@@ -139,6 +146,15 @@ class Cancellation(WakeCase):
         with patch.dict(os.environ, self.options["env"], clear=True):
             result = runner.run(ARGV, "slow", "demo", ARGV[0], str(self.home))
         self.assertEqual(result, (False, "exit status 1: codex-queue: codex timed out"))
+        time.sleep(3)
+        self.assertFalse((self.home / "sent").exists())
+
+    def test_runner_timeout_with_suspended_adapter(self):
+        with patch.dict(os.environ, self.options["env"], clear=True):
+            result = runner.run(ARGV, "suspended", "demo", ARGV[0], str(self.home))
+        self.assertEqual(result, (False, "timed out after 30 seconds"))
+        with (self.home / "lock").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         time.sleep(3)
         self.assertFalse((self.home / "sent").exists())
 
