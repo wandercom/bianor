@@ -17,6 +17,7 @@ Nothing is ever dropped because a node is not a peer at the moment: a request
 envelope or an answer is held back and written once the node is a peer again.
 """
 from . import clock, envelope, lifecycle, text
+from .errors import StoreError
 
 _ANSWER_EVENT = {envelope.ACK: "acknowledged", envelope.DECLINE: "declined",
                  envelope.DONE: "done"}
@@ -124,8 +125,19 @@ def due(data, now):
     # A revoked author keeps pending mail until rotation. An absent key
     # still permits unsigned delivery for authors who have never enrolled.
     keys = data.get("signing_keys", {})
-    return [envelope.sign(data, env) for env in out
-            if keys.get(envelope.author(env), True) is not None]
+    ready = []
+    failed = set()
+    for env in out:
+        agent = envelope.author(env)
+        if keys.get(agent, True) is None or agent in failed:
+            continue
+        try:
+            ready.append(envelope.sign(data, env))
+        except StoreError:
+            # Retry on the next pass without logging key paths or tool output.
+            failed.add(agent)
+            data["events"].append(lifecycle.event(now, None, "signing-failed", agent))
+    return ready
 
 
 def mark_written(data, envelopes, now):

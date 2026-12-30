@@ -353,8 +353,11 @@ Trust takes effect immediately. To stop accepting that key, run
 the old file on disk. Create a fresh key and trust its public value to rotate.
 If a local signing key is revoked, pending requests and answers from that
 agent stay queued until a new key is created. Other agents can still send,
-and incoming mail is processed as usual. A missing private key file still
-causes a signing error. Neither case sends the agent's mail unsigned.
+and incoming mail is processed as usual. If signing fails (for example,
+because the private key is missing or corrupt), carry logs one
+`signing-failed` event naming that agent per affected pass. It holds the
+affected mail for retry on the next pass and continues with other agents
+and incoming mail. Neither case sends the agent's mail unsigned.
 
 For names with no trusted key, unsigned requests still arrive. Unsigned
 answers are accepted by default and through the configured date inclusive,

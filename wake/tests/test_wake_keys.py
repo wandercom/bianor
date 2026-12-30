@@ -93,6 +93,40 @@ class Keys(Across):
         self.carry("a", written=[path.stem])
         self.assertIn("signature", json.loads(path.read_text()))
 
+    def test_missing_key_holds_only_that_agents_mail(self):
+        self.listen("a")
+        self.enroll("a", "b", "sender")
+        key, = self.root("a").glob(".signing-*/key")
+        backup = key.rename(key.with_name("backup"))
+        self.ok("a", "key", "create", "other")
+        held = self.issue()
+        other = self.ok("a", *send("X@b", sender="other"))["request"]
+        incoming = self.issue("X@a", node="b")
+        name = f"b.{incoming}.1.request"
+        self.carry("b", written=[name])
+        self.carry("a", written=[f"a.{other}.1.request"], taken=[name])
+        path = self.mail / "b" / f"a.{held}.1.request.json"
+        self.assertFalse(path.exists())
+        failure, = [e for e in self.events("a") if e["kind"] == "signing-failed"]
+        self.assertEqual(failure["bot"], "sender")
+        self.assertIsNone(failure["detail"])
+        backup.rename(key)
+        self.carry("a", written=[path.stem])
+        self.assertIn("signature", json.loads(path.read_text()))
+
+    def test_wrong_signing_key(self):
+        self.listen("b")
+        self.enroll("a", "b", "sender")
+        self.ok("a", "key", "revoke", "sender")
+        self.ok("a", "key", "create", "sender")
+        rid = self.issue()
+        name = f"a.{rid}.1.request"
+        self.carry("a", written=[name])
+        path = self.mail / "b" / (name + ".json")
+        self.assertIn("signature", json.loads(path.read_text()))
+        self.carry("b", refused=[dict(file=path.name, reason="bad-signature")])
+        self.assertEqual(self.ok("b", "status")["open"], [])
+
     def test_forged(self):
         self.listen("a")
         self.enroll("b", "a", "X")
