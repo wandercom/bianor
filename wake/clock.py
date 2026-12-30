@@ -28,7 +28,13 @@ class _PreciseTime(datetime):
 
     def replace(self, *args, **kwargs):
         result = super().replace(*args, **kwargs)
-        if not args and not kwargs:
+        # tzinfo is the eighth positional argument to datetime.replace.
+        if (not args and not kwargs) or (
+            ("tzinfo" in kwargs or len(args) == 8)
+            and result.tzinfo is self.tzinfo
+            and result.fold == self.fold
+            and result == self
+        ):
             result.tail = getattr(self, "tail", "")
         return result
 
