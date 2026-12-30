@@ -136,7 +136,6 @@ if ttl == 0 then
     redis.call('UNLINK', legacy)
 elseif redis.call('EXISTS', legacy) == 1 then
     local pending = {}
-    local missing = 0
     local scope = string.sub(legacy, #'dedup:' + 1)
     local time = redis.call('TIME')
     local now = time[1] * 1000 + math.floor(time[2] / 1000)
@@ -145,9 +144,7 @@ elseif redis.call('EXISTS', legacy) == 1 then
             for _, old_id in ipairs(redis.call('LRANGE', list, offset, offset + 255)) do
                 local key = 'meta:' .. old_id
                 local fp, received, headers = unpack(redis.call('HMGET', key, 'fingerprint', 'received_at', 'headers'))
-                if not fp then
-                    missing = missing + 1
-                elseif redis.call('SISMEMBER', legacy, fp) == 1 then
+                if fp and redis.call('SISMEMBER', legacy, fp) == 1 then
                     local remaining = math.min(redis.call('PTTL', key), ttl * 1000)
                     if received then
                         local deadline = math.floor(tonumber(received) / 1000000) + ttl * 1000
@@ -172,14 +169,8 @@ elseif redis.call('EXISTS', legacy) == 1 then
         end
     end
     if next(pending) then return 'migration:' .. cjson.encode(pending) end
-    -- ACK removed the timestamp and headers. Preserve ambiguous receipts for
-    -- one retention window from migration. With no surviving charge and enough
-    -- dangling entries to explain every remainder, assume metadata expired.
-    if redis.call('EXISTS', rate) == 1 or redis.call('SCARD', legacy) > missing then
-        for _, fp in ipairs(redis.call('SMEMBERS', legacy)) do
-            redis.call('SET', legacy .. ':ack:' .. fp, '1', 'EX', ttl, 'NX')
-        end
-    end
+    -- ACK erased the receipt time and headers. Neither the fingerprint
+    -- nor the account-wide rate counter proves a remaining lifetime.
     redis.call('UNLINK', legacy)
 end
 if ttl == 0 then
@@ -189,16 +180,6 @@ if ttl == 0 then
     if redis.call('GET', marker .. ':generation') ~= ARGV[6] then return 'duplicate' end
 else
     if redis.call('EXISTS', marker) == 1 then return 'duplicate' end
-    -- An acknowledged legacy message can only be matched by body, even
-    -- when the retry carries a delivery ID.
-    for i = first_field, #ARGV, 2 do
-        if ARGV[i] == 'fingerprint' then
-            if redis.call('EXISTS', legacy .. ':ack:' .. ARGV[i + 1]) == 1 then
-                return 'duplicate'
-            end
-            break
-        end
-    end
 end
 if tonumber(redis.call('GET', rate) or '0') >= tonumber(daily) then return 'limited' end
 if redis.call('LLEN', queue) >= tonumber(capacity) then return 'full' end
@@ -768,30 +749,53 @@ mod tests {
         assert!((1..=3600).contains(&run(&["TTL", &old_marker]).parse::<i64>().unwrap()));
         assert_eq!(admit("other-id", "id:other", "86400"), "queued");
 
-        // After a legacy ACK only the set member and rate charge survive.
+        // An undated fingerprint cannot identify either of two new deliveries.
         run(&["DEL", "queue:a:in", migrated]);
         run(&["SADD", "dedup:a:in", "fp"]);
         run(&["SET", "rate:a", "1", "EX", "86400"]);
-        // A legacy ACK erased the headers too. Even an ID-bearing retry
-        // must respect the only remaining evidence of that delivery.
+        for kind in ["id:first-new", "id:second-new"] {
+            assert_eq!(admit(kind, kind, "604800"), "queued");
+            assert_eq!(admit(&format!("{kind}-retry"), kind, "604800"), "duplicate");
+        }
+        assert_eq!(run(&["GET", "rate:a"]), "3");
+        assert_eq!(run(&["LLEN", "queue:a:in"]), "2");
+        assert_eq!(run(&["EXISTS", "dedup:a:in", "dedup:a:in:ack:fp"]), "0");
+
+        // No timestamp or metadata survives an old ACK. Migration must not
+        // start another retention window even when the set has no list entries.
+        run(&["DEL", "queue:a:in", "rate:a"]);
+        run(&["SADD", "dedup:a:in", "fp"]);
+        assert_eq!(admit("undated", "body:fp", "604800"), "queued");
+        assert_eq!(admit("undated-copy", "body:fp", "604800"), "duplicate");
+        assert_eq!(run(&["GET", "rate:a"]), "1");
+        assert_eq!(run(&["EXISTS", "dedup:a:in", "dedup:a:in:ack:fp"]), "0");
+
+        // ACK both new receipts. Their separate markers still reject retries.
+        assert_eq!(run(&["RPOP", "queue:a:in"]), "undated");
+        run(&["DEL", "meta:undated"]);
+        assert_eq!(admit("with-id", "id:lost", "604800"), "queued");
+        assert_eq!(run(&["RPOP", "queue:a:in"]), "with-id");
+        run(&["DEL", "meta:with-id"]);
         assert_eq!(admit("ack-copy-id", "id:lost", "604800"), "duplicate");
         assert_eq!(admit("ack-copy-body", "body:fp", "604800"), "duplicate");
-        assert_eq!(run(&["GET", "rate:a"]), "1");
+        assert_eq!(run(&["GET", "rate:a"]), "2");
         assert_eq!(run(&["LLEN", "queue:a:in"]), "0");
         assert_eq!(run(&["EXISTS", "meta:ack-copy-id", "meta:ack-copy-body"]), "0");
-        let receipt = "dedup:a:in:ack:fp";
+        let receipt = "dedup:a:in:id:lost";
         assert!((1..=604800).contains(&run(&["TTL", receipt]).parse::<i64>().unwrap()));
         run(&["EXPIRE", receipt, "10"]);
         assert_eq!(admit("ack-copy-again", "id:lost", "604800"), "duplicate");
         assert!((1..=10).contains(&run(&["TTL", receipt]).parse::<i64>().unwrap()));
         run(&["EXPIRE", receipt, "0"]);
+        assert_eq!(admit("still-live", "body:fp", "604800"), "duplicate");
+        run(&["EXPIRE", migrated, "0"]);
         // After expiry, admit once and ACK, then check both retries
         // against the replacement's independently expiring marker.
         assert_eq!(admit("replacement-ack", "body:fp", "604800"), "queued");
         assert_eq!(run(&["RPOP", "queue:a:in"]), "replacement-ack");
         run(&["DEL", "meta:replacement-ack"]);
         assert_eq!(admit("legacy-retry", "body:fp", "604800"), "duplicate");
-        assert_eq!(run(&["GET", "rate:a"]), "2");
+        assert_eq!(run(&["GET", "rate:a"]), "3");
         assert_eq!(run(&["LLEN", "queue:a:in"]), "0");
         assert_eq!(run(&["EXISTS", "meta:legacy-retry"]), "0");
         assert_eq!(run(&["EXISTS", "dedup:a:in"]), "0");
@@ -801,13 +805,13 @@ mod tests {
         assert!((1..=10).contains(&run(&["TTL", migrated]).parse::<i64>().unwrap()));
         run(&["EXPIRE", migrated, "0"]);
         assert_eq!(admit("after-legacy-ack", "body:fp", "604800"), "queued");
-        assert_eq!(run(&["GET", "rate:a"]), "3");
+        assert_eq!(run(&["GET", "rate:a"]), "4");
         assert_eq!(run(&["EXISTS", "dedup:a:in"]), "0");
         assert_eq!(run(&["RPOP", "queue:a:in"]), "after-legacy-ack");
         run(&["DEL", "meta:after-legacy-ack"]);
         assert_eq!(admit("ack-retry", "body:fp", "604800"), "duplicate");
         assert_eq!(run(&["LLEN", "queue:a:in"]), "0");
-        assert_eq!(run(&["GET", "rate:a"]), "3");
+        assert_eq!(run(&["GET", "rate:a"]), "4");
         assert!((1..=604800).contains(&run(&["TTL", migrated]).parse::<i64>().unwrap()));
         run(&["EXPIRE", migrated, "0"]);
         assert_eq!(admit("ack-again", "body:fp", "604800"), "queued");
