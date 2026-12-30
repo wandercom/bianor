@@ -188,7 +188,7 @@ def _write_node(top, node, envelopes):
 def _once(fd, final, data):
     """Create ``final`` with ``data`` so that a reader never sees half of it.
 
-    The bytes go to a name starting with ``.`` (which readers skip), are
+    The bytes go into a hidden directory (which readers skip), are
     synced, and get their final name by a hard link, which fails rather than
     replaces if the name exists. Where hard links are not supported the file
     is created exclusively under its final name instead; a reader that meets
@@ -200,16 +200,32 @@ def _once(fd, final, data):
     except FileNotFoundError:
         pass
     tmp = ".%s.%s" % (final, secrets.token_hex(4))
-    handle = _create(fd, tmp)
+    # Keep the disposable name out of the shared directory. A check followed
+    # by unlink there could delete a different writer's replacement file.
+    os.mkdir(tmp, 0o700, dir_fd=fd)
     try:
-        created = os.fstat(handle)
+        stage = os.open(tmp, _DIR | os.O_NOFOLLOW, dir_fd=fd)
+        try:
+            _publish(stage, fd, final, data)
+        finally:
+            os.close(stage)
+    finally:
+        try:
+            os.rmdir(tmp, dir_fd=fd)
+        except (FileNotFoundError, NotADirectoryError):
+            pass  # the directory was moved or replaced by a file
+    try:
+        os.fsync(fd)
     except OSError:
-        os.close(handle)
-        raise
+        pass  # not every share can sync a directory; the file itself is synced
+
+
+def _publish(stage, fd, final, data):
+    handle = _create(stage, "payload")
     try:
         _write_file(handle, data)
         try:
-            os.link(tmp, final, src_dir_fd=fd, dst_dir_fd=fd)
+            os.link("payload", final, src_dir_fd=stage, dst_dir_fd=fd)
         except FileExistsError:
             pass
         except OSError as exc:
@@ -220,16 +236,10 @@ def _once(fd, final, data):
             except FileExistsError:
                 pass
     finally:
-        # Another writer may have replaced the temporary name during the write.
         try:
-            if os.path.samestat(created, os.lstat(tmp, dir_fd=fd)):
-                os.unlink(tmp, dir_fd=fd)
+            os.unlink("payload", dir_fd=stage)
         except FileNotFoundError:
             pass
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass  # not every share can sync a directory; the file itself is synced
 
 
 def _create(fd, name):
