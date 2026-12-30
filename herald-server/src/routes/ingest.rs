@@ -21,6 +21,8 @@ pub async fn ingest_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, HeraldError> {
+    // Include time spent awaiting authentication and configuration in overlap checks.
+    let received_at = queue::now_nanos();
     // Validate path components — colons break Redis key structure
     if customer_id.contains(':') || endpoint_name.contains(':') {
         return Err(HeraldError::BadRequest(
@@ -57,7 +59,6 @@ pub async fn ingest_webhook(
     // Keep the public payload fingerprint independent of delivery identity.
     let fp = crypto::fingerprint(&body);
     let delivery = delivery_digest(&headers);
-    let received_at = queue::now_nanos();
 
     // Compute unique message ID
     let message_id = crypto::message_id(&endpoint, received_at, &body);

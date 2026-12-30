@@ -115,6 +115,10 @@ pub async fn depth(
 // Overlapping zero-retention requests share a unique token until one commits.
 // Expiration only cleans up abandoned attempts. No token survives admission.
 const BEGIN_ADMISSION: &str = r#"
+-- A handler may have been awaiting authentication when the previous
+-- generation committed. Never give that handler a fresh token.
+local committed = redis.call('GET', KEYS[1] .. ':committed')
+if committed and tonumber(ARGV[2]) <= tonumber(committed) then return '' end
 redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', 86400)
 return redis.call('GET', KEYS[1])
 "#;
@@ -189,6 +193,10 @@ redis.call('HSET', meta, unpack(ARGV, first_field))
 redis.call('EXPIRE', meta, math.max(1, ttl))
 redis.call('LPUSH', queue, id)
 if ttl == 0 then
+    -- This watermark only rejects requests already in flight. New requests
+    -- need not wait for cleanup. Times are Unix microseconds, exact in Lua.
+    local time = redis.call('TIME')
+    redis.call('SET', marker .. ':generation:committed', time[1] .. string.format('%06d', time[2]), 'EX', 86400)
     redis.call('DEL', marker .. ':generation')
 else
     redis.call('SET', marker, '1', 'EX', ttl)
@@ -250,8 +258,12 @@ pub async fn enqueue(
             .arg(1)
             .arg(format!("{dk}:generation"))
             .arg(uuid::Uuid::new_v4().to_string())
+            .arg((msg.received_at / 1000).to_string())
             .query_async(conn)
             .await?;
+        if token.is_empty() {
+            return Ok(false);
+        }
         Some(token)
     } else {
         None
@@ -619,12 +631,13 @@ mod tests {
             }
             result
         };
-        let snapshot = |kind: &str| {
+        let snapshot_at = |kind: &str, started: u128| {
             run(&[
                 "EVAL", BEGIN_ADMISSION, "1", &format!("dedup:a:in:{kind}:generation"),
-                &uuid::Uuid::new_v4().to_string(),
+                &uuid::Uuid::new_v4().to_string(), &(started / 1000).to_string(),
             ])
         };
+        let snapshot = |kind: &str| snapshot_at(kind, now_nanos());
         let admit = |id: &str, kind: &str, ttl: &str| {
             let token = if ttl == "0" { snapshot(kind) } else { String::new() };
             submit(id, kind, ttl, &token)
@@ -647,6 +660,21 @@ mod tests {
             assert_eq!(admit("first", kind, "0"), "queued");
             assert_eq!(run(&["EXISTS", &format!("dedup:a:in:{kind}")]), "0");
             assert_eq!(admit("next", kind, "0"), "queued");
+        }
+
+        // The second handler starts before the first commits, but reaches
+        // Redis only after the first handler has consumed its token.
+        for kind in ["id:late", "body:late"] {
+            run(&["DEL", "queue:a:in", "rate:a"]);
+            let first = snapshot(kind);
+            let started = now_nanos();
+            assert_eq!(submit("winner", kind, "0", &first), "queued");
+            let late = snapshot_at(kind, started);
+            assert!(late.is_empty(), "a stale handler acquired a new token");
+            assert_eq!(submit("late", kind, "0", &late), "duplicate");
+            assert_eq!(run(&["LLEN", "queue:a:in"]), "1");
+            assert_eq!(run(&["GET", "rate:a"]), "1");
+            assert_eq!(admit("fresh", kind, "0"), "queued");
         }
 
         // A stalled contender must not become a new delivery after one second.
