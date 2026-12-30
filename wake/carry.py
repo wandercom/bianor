@@ -49,9 +49,14 @@ def carry(store, mail_dir, use_git, every, out):
         except BrokenPipeError:
             try:
                 serve.discard_stdout(out)
-            except (AttributeError, io.UnsupportedOperation):
-                # A redirected stream may have no file descriptor to replace.
-                pass
+            except (AttributeError, OSError):
+                # A buffered wrapper without a usable descriptor can still
+                # retry at shutdown. Close it while we can handle the error.
+                if isinstance(out, io.IOBase):
+                    try:
+                        out.close()
+                    except OSError:
+                        pass
             return 1
         return 0
 

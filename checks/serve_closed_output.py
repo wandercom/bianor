@@ -33,6 +33,22 @@ class ServeClosedOutput(unittest.TestCase):
     def test_one_shot_carry_closed_reader(self):
         self.check_one_shot([str(REPO / "bin" / "bianor-wake")])
 
+    def test_one_shot_carry_buffered_stdout_without_fileno(self):
+        self.check_one_shot(["-c", """
+import io, os, sys
+from wake.cli import main
+
+class Forward(io.RawIOBase):
+    def writable(self):
+        return True
+
+    def write(self, data):
+        return os.write(1, data)
+
+sys.stdout = io.TextIOWrapper(io.BufferedWriter(Forward()), encoding="utf8")
+sys.exit(main())
+"""])
+
     def test_one_shot_carry_replaced_stdout(self):
         self.check_one_shot(["-c", """
 import sys
