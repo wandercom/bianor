@@ -10,6 +10,7 @@ Returns once ``codex queue`` has; it never waits for the session. Exit 0 exactly
 when that run exited 0; 1 otherwise (reason on stderr); 2 on bad options.
 """
 import argparse
+import codecs
 import os
 import shutil
 import signal
@@ -25,7 +26,13 @@ def diagnose(message):
     if sys.stderr is None:
         return
     try:
-        sys.stderr.write("codex-queue: %s\n" % message)
+        line = "codex-queue: %s\n" % message
+        # TextIOWrapper suppresses the BOM on pipes. Encode the single
+        # diagnostic as a complete stream, leaving file offsets to the wrapper.
+        if not sys.stderr.seekable() and codecs.lookup(sys.stderr.encoding).name == "utf-16":
+            sys.stderr.buffer.write(line.encode("utf-16", sys.stderr.errors))
+        else:
+            sys.stderr.write(line)
         sys.stderr.flush()
     except OSError:
         # Prevent a shutdown flush from retrying the failed write and exiting 120.
