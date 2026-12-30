@@ -147,7 +147,7 @@ end
 -- Migrate once. Remove dated receipts from the set even when already stale.
 if ttl == 0 then
     redis.call('UNLINK', legacy)
-elseif redis.call('EXISTS', legacy) == 1 then
+elseif redis.call('TTL', legacy) == -1 then
     local pending = {}
     local scope = string.sub(legacy, #'dedup:' + 1)
     local time = redis.call('TIME')
@@ -182,9 +182,9 @@ elseif redis.call('EXISTS', legacy) == 1 then
         end
     end
     if next(pending) then return 'migration:' .. cjson.encode(pending) end
-    -- ACK removed the remaining receipts' timestamps. Discard the set
-    -- asynchronously without enumerating or renewing undated fingerprints.
-    redis.call('UNLINK', legacy)
+    -- ACK left only body fingerprints. A TTL also marks migration complete,
+    -- so later traffic cannot restart the window or revisit the lists.
+    redis.call('EXPIRE', legacy, ttl)
 end
 if ttl == 0 then
     first_field = 7
@@ -192,6 +192,9 @@ if ttl == 0 then
     -- stays invalid even if a later group has already come and gone.
     if redis.call('GET', marker .. ':generation') ~= ARGV[6] then return 'duplicate' end
 else
+    -- The first metadata pair is always the body fingerprint, even for IDs.
+    local fingerprint = ARGV[first_field + 1]
+    if redis.call('SISMEMBER', legacy, fingerprint) == 1 then return 'duplicate' end
     if redis.call('EXISTS', marker) == 1 then return 'duplicate' end
     -- Only a migrated receipt can match the old serializer's identity.
     -- Bind the first value for subsequent retries without extending expiry.
@@ -261,8 +264,9 @@ pub async fn enqueue(
     let nc = notify_channel(customer_id, &msg.endpoint);
 
     let fields: Vec<(&str, String)> = vec![
-        ("message_id", msg.message_id.clone()),
+        // ENQUEUE also uses this first pair for undated legacy receipts.
         ("fingerprint", msg.fingerprint.clone()),
+        ("message_id", msg.message_id.clone()),
         ("endpoint", msg.endpoint.clone()),
         ("headers", headers_val.to_string()),
         ("body", body_b64),
@@ -742,6 +746,10 @@ mod tests {
         run(&["DEL", "queue:a:in", "rate:a"]);
         run(&["SADD", "dedup:a:in", "fp"]);
         run(&["LPUSH", "queue:a:in", "missing"]);
+        assert_eq!(admit("missing-copy", "body:fp", "86400"), "duplicate");
+        assert_eq!(run(&["GET", "rate:a"]), "");
+        assert!((1..=86400).contains(&run(&["TTL", "dedup:a:in"]).parse::<i64>().unwrap()));
+        run(&["EXPIRE", "dedup:a:in", "0"]);
         assert_eq!(admit("replacement", "body:fp", "86400"), "queued");
         assert_eq!(admit("replacement-copy", "body:fp", "86400"), "duplicate");
         assert_eq!(run(&["GET", "rate:a"]), "1");
@@ -811,9 +819,27 @@ mod tests {
         assert!((1..=3600).contains(&run(&["TTL", "dedup:a:in:id:first"]).parse::<i64>().unwrap()));
         assert_eq!(admit("other-id", "id:other", "86400"), "queued");
 
-        // An expired legacy ACK and unrelated recent traffic share an account.
+        // An undated ACK keeps its body protection for one window only.
         run(&["DEL", "queue:a:in", migrated]);
-        run(&["SADD", "dedup:a:in", "fp"]);
+        run(&["SADD", "dedup:a:in", "fp", "other"]);
+        run(&["SET", "rate:a", "1", "EX", "60"]);
+        assert_eq!(admit("ack-retry", "body:fp", "1"), "duplicate");
+        let remaining = run(&["PTTL", "dedup:a:in"]).parse::<i64>().unwrap();
+        assert!((1..=1000).contains(&remaining));
+        assert_eq!(admit("ack-retry-id", "id:retry", "604800"), "duplicate");
+        assert_eq!(run(&["GET", "rate:a"]), "1");
+        assert_eq!(run(&["LLEN", "queue:a:in"]), "0");
+        assert_eq!(run(&[
+            "EVAL", ENQUEUE, "5", "dedup:a:in:body:new", "rate:a", "queue:a:in",
+            "meta:unrelated", "dedup:a:in", "30", "100", "100", "notify",
+            "unrelated", "fingerprint", "new", "body", "no",
+        ]), "queued");
+        assert_eq!(run(&["RPOP", "queue:a:in"]), "unrelated");
+        assert_eq!(run(&["GET", "rate:a"]), "2");
+        assert!((1..=remaining).contains(&run(&["PTTL", "dedup:a:in"]).parse::<i64>().unwrap()));
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_eq!(run(&["EXISTS", "dedup:a:in"]), "0");
+        assert_eq!(run(&["EXISTS", "dedup:a:in:body:new"]), "1");
         run(&["SET", "rate:a", "1", "EX", "60"]);
         assert_eq!(admit("fresh", "body:fp", "30"), "queued");
         assert_eq!(run(&["RPOP", "queue:a:in"]), "fresh");
@@ -826,9 +852,8 @@ mod tests {
         run(&["EXPIRE", migrated, "0"]);
         assert_eq!(admit("old-ack-new", "body:fp", "30"), "queued");
 
-        // An undated fingerprint cannot identify either of two new deliveries.
+        // After the legacy window, distinct IDs with identical bodies are independent.
         run(&["DEL", "queue:a:in", migrated]);
-        run(&["SADD", "dedup:a:in", "fp"]);
         run(&["SET", "rate:a", "1", "EX", "86400"]);
         for kind in ["id:first-new", "id:second-new"] {
             assert_eq!(admit(kind, kind, "604800"), "queued");
@@ -846,10 +871,13 @@ mod tests {
         assert!((1..=86400).contains(&run(&["TTL", migrated]).parse::<i64>().unwrap()));
         run(&["DEL", migrated]);
 
-        // No timestamp or metadata survives an old ACK. Migration must not
-        // start another retention window even when the set has no list entries.
+        // Even with empty lists, the set gets a full window independent of rate.
         run(&["DEL", "queue:a:in", "rate:a"]);
         run(&["SADD", "dedup:a:in", "fp"]);
+        assert_eq!(admit("undated-retry", "body:fp", "604800"), "duplicate");
+        assert_eq!(run(&["GET", "rate:a"]), "");
+        assert!((604790..=604800).contains(&run(&["TTL", "dedup:a:in"]).parse::<i64>().unwrap()));
+        run(&["EXPIRE", "dedup:a:in", "0"]);
         assert_eq!(admit("undated", "body:fp", "604800"), "queued");
         assert_eq!(admit("undated-copy", "body:fp", "604800"), "duplicate");
         assert_eq!(run(&["GET", "rate:a"]), "1");
