@@ -181,7 +181,10 @@ async fn nonzero_exit_and_spawn_error_follow_both_failure_policies() {
             (FailureAction::Nack, "requeue"),
             (FailureAction::NackPermanent, "dlq"),
         ] {
-            let expected = json!({"type":"nack","message_id":"failed","disposition":disposition});
+            let deliveries = [("failed", 9), ("another-failure", 14)].map(|(id, count)| {
+                let expected = json!({"type":"nack","message_id":id,"disposition":disposition});
+                (id, count, outcome, expected)
+            });
             let fixture = if outcome == Outcome::Nonzero {
                 let mut fixture = handler("/bin/sh", policy);
                 fixture.args = vec!["-c".into(), "printf handler-ran; exit 1".into()];
@@ -192,7 +195,7 @@ async fn nonzero_exit_and_spawn_error_follow_both_failure_policies() {
             session(
                 fixture,
                 json!({"type":"auth_ok"}),
-                &[("failed", 9, outcome, expected)],
+                &deliveries,
             )
             .await
             .unwrap();
@@ -246,6 +249,11 @@ async fn public_run_waits_before_reconnecting() {
         assert!(
             elapsed >= Duration::from_secs(5),
             "early retry after {elapsed:?}"
+        );
+        // Allow scheduling and loopback overhead, but catch a full extra second.
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "late retry after {elapsed:?}"
         );
     };
     tokio::select! {
