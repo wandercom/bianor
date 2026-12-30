@@ -28,7 +28,7 @@ class _PreciseTime(datetime):
 
     def replace(self, *args, **kwargs):
         result = super().replace(*args, **kwargs)
-        if not args and not kwargs:
+        if not args and (not kwargs or (kwargs.keys() == {"tzinfo"} and result.tzinfo is self.tzinfo)):
             result.tail = getattr(self, "tail", "")
         return result
 
