@@ -359,6 +359,9 @@ fn encode_body(
 }
 
 #[cfg(test)]
+mod delivery_behavior;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
