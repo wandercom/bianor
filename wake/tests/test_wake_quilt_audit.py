@@ -40,13 +40,14 @@ class QuiltAudit(unittest.TestCase):
     def check_snapshot(self, numbers, sender=False, confirmed=False):
         record = audit.Record(self.roots)
         feed = [audit.feed_row(e) for e in record.between(START, END)]
-        timeouts = [(e["thread"], e["place"], e["repeat"]) for e in feed
-                    if e["kind"] == "timed-out"]
         expected = [("bolt/r-%010d" % n, "leaf", True) for n in numbers if n != 10]
         if confirmed:
             expected.append(("bolt/r-0000000009", "bolt", False))
-        self.assertEqual(audit.count(record, "timed-out", START, END), int(confirmed))
-        self.assertCountEqual(timeouts, expected)
+        for kind in ("timed-out", "unclaimed"):
+            outcomes = [(e["thread"], e["place"], e["repeat"]) for e in feed
+                        if e["kind"] == kind]
+            self.assertCountEqual(outcomes, expected, kind)
+            self.assertEqual(audit.count(record, kind, START, END), int(confirmed), kind)
         rows = record.rows(END)
         self.assertCountEqual([r["thread"] for r in rows], ["bolt/r-%010d" % n for n in numbers])
         for row in rows:
