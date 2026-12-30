@@ -7,6 +7,7 @@ pub struct HeraldClient {
     base_url: String,
     api_key: String,
     http: reqwest::Client,
+    ack_http: reqwest::Client,
 }
 
 #[derive(Debug, Deserialize)]
@@ -59,15 +60,20 @@ enum Confirmation {
 
 impl HeraldClient {
     pub fn new(base_url: &str, api_key: &str) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
+        let builder = || reqwest::Client::builder().timeout(std::time::Duration::from_secs(30));
+        let http = builder().build().expect("failed to build HTTP client");
+        // A redirect or retry could repeat a queue mutation.
+        let ack_http = builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .build()
-            .expect("failed to build HTTP client");
+            .expect("failed to build acknowledgement client");
 
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
             http,
+            ack_http,
         }
     }
 
@@ -114,7 +120,7 @@ impl HeraldClient {
         );
 
         let resp = self
-            .http
+            .ack_http
             .post(&url)
             .header("Authorization", format!("Bearer {}", self.api_key))
             .send()
@@ -159,7 +165,7 @@ impl HeraldClient {
         };
 
         let resp = self
-            .http
+            .ack_http
             .post(&url)
             .header("Authorization", format!("Bearer {}", self.api_key))
             .json(&body)
@@ -203,6 +209,10 @@ mod tests {
     use tokio::net::TcpListener;
 
     async fn check_confirmation(permanent: Option<bool>, body: &str, expected: bool) {
+        check_response(permanent, "200 OK", body, expected).await;
+    }
+
+    async fn check_response(permanent: Option<bool>, status: &str, body: &str, expected: bool) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = HeraldClient::new(
             &format!("http://{}", listener.local_addr().unwrap()),
@@ -234,7 +244,7 @@ mod tests {
                 }
                 reader.read_exact(&mut vec![0; length]).await.unwrap();
                 let size = if body == "{" { 101 } else { body.len() };
-                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n{body}");
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n{body}");
                 reader
                     .get_mut()
                     .write_all(response.as_bytes())
@@ -248,6 +258,16 @@ mod tests {
         };
         assert_eq!(requests, 1);
         assert_eq!(result.is_ok(), expected, "{body:?}: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn redirects_must_not_repeat_ack_or_nack() {
+        for (operation, path) in [(None, "ack"), (Some(true), "nack")] {
+            let redirect = format!(
+                "307 Temporary Redirect\r\nLocation: /endpoints/demo/messages/msg_01/{path}"
+            );
+            check_response(operation, &redirect, "", false).await;
+        }
     }
 
     #[tokio::test]
