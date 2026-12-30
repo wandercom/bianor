@@ -29,7 +29,12 @@ class _PreciseTime(datetime):
     def replace(self, *args, **kwargs):
         result = super().replace(*args, **kwargs)
         # Datetime equality alone can ignore changes to the timezone or fold.
-        if result.tzinfo is self.tzinfo and result.fold == self.fold and result == self:
+        same_zone = result.tzinfo is self.tzinfo or (
+            isinstance(self.tzinfo, timezone)
+            and isinstance(result.tzinfo, timezone)
+            and result.tzinfo == self.tzinfo
+        )
+        if same_zone and result.fold == self.fold and result == self:
             result.tail = getattr(self, "tail", "")
         return result
 

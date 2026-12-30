@@ -27,9 +27,9 @@ or pushed, and writes nothing twice. The state lock is never held across a
 folder read, a folder write or a ``git`` command.
 """
 import fcntl
+import io
 import json
 import os
-import sys
 import time
 
 from . import clock, commands, exchange, gitmail, mailfolder, serve
@@ -47,9 +47,11 @@ def carry(store, mail_dir, use_git, every, out):
             out.write(line)
             out.flush()
         except BrokenPipeError:
-            # Only the original stdout needs protection from a shutdown flush.
-            if out is sys.__stdout__:
+            try:
                 serve.discard_stdout(out)
+            except (AttributeError, io.UnsupportedOperation):
+                # A redirected stream may have no file descriptor to replace.
+                pass
             return 1
         return 0
 
