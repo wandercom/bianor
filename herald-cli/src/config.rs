@@ -238,8 +238,8 @@ handlers:
     on_failure: nack_permanent
     hooks:
       pre:
-        command: kindex
-        args: ["ingest", "--stdin"]
+        command: kin
+        args: ["compact-hook"]
         stdin: body
 "#;
         let config: Config = serde_yaml::from_str(yaml).unwrap();
@@ -252,5 +252,74 @@ handlers:
         assert_eq!(handler.stdin, StdinMode::Prompt);
         assert_eq!(handler.on_failure, FailureAction::NackPermanent);
         assert!(handler.hooks.pre.is_some());
+        assert_kin_hook(handler.hooks.pre.as_ref().unwrap(), HookStdinMode::Body);
+    }
+
+    fn assert_kin_hook(hook: &HookConfig, stdin: HookStdinMode) {
+        assert_eq!(hook.command, "kin");
+        assert_eq!(hook.args, ["compact-hook"]);
+        assert_eq!(hook.stdin, stdin);
+    }
+
+    #[test]
+    fn documented_kindex_hooks() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
+        // Cargo packages contain only the CLI crate, without the workspace docs.
+        if !root.join("herald-cli/Cargo.toml").is_file() {
+            return;
+        }
+        for (file, expected_post) in [("README.md", 0), ("SPEC.md", 1)] {
+            let doc = std::fs::read_to_string(root.join(file)).unwrap();
+            assert_documented_hooks(&doc, expected_post);
+            assert_documented_hooks(
+                &format!("```yaml\nexample: true\n```\n{doc}"),
+                expected_post,
+            );
+            let lf = doc.replace("\r\n", "\n");
+            assert_documented_hooks(&lf.replace('\n', "\r\n"), expected_post);
+            assert_documented_hooks(
+                &lf.replace("handlers:", "handlers: # routes"),
+                expected_post,
+            );
+        }
+    }
+
+    fn assert_documented_hooks(doc: &str, expected_post: usize) {
+        let mut pre_count = 0;
+        let mut post_count = 0;
+        let mut lines = doc.lines();
+        while let Some(line) = lines.next() {
+            if line.trim() != "```yaml" {
+                continue;
+            }
+            let yaml = lines
+                .by_ref()
+                .take_while(|line| line.trim() != "```")
+                .collect::<Vec<_>>()
+                .join("\n");
+            if yaml.lines().next() != Some("# ~/.config/herald/config.yaml") {
+                continue;
+            }
+            let config: Config = serde_yaml::from_str(&yaml).unwrap();
+            if expected_post == 1 {
+                let demo = &config.handlers["sanitized-demo"];
+                assert!(demo.hooks.pre.is_some() && demo.hooks.post.is_some());
+            }
+            for handler in config.handlers.values() {
+                if let Some(pre) = &handler.hooks.pre {
+                    assert_kin_hook(pre, HookStdinMode::Body);
+                    pre_count += 1;
+                }
+                if let Some(post) = &handler.hooks.post {
+                    assert!(handler.hooks.pre.is_some());
+                    assert_kin_hook(post, HookStdinMode::Summary);
+                    post_count += 1;
+                }
+            }
+        }
+        assert_eq!(pre_count, 1);
+        assert_eq!(post_count, expected_post);
     }
 }
