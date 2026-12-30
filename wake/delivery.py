@@ -23,7 +23,8 @@ def wait(store, bot, timeout, out, program):
             raise UsageError("bot %r is not registered" % bot)
     deadline = None if timeout is None else time.monotonic() + timeout
     while True:
-        blocks = []
+        batch = []
+        encoding_error = None
         with store.transaction() as data:
             now = clock.now()
             for req in data["requests"]:
@@ -34,12 +35,20 @@ def wait(store, bot, timeout, out, program):
                     data["events"].extend(lifecycle.expire_stale_claim(req, now, time.time()))
                 if (req["state"] == lifecycle.SENT and not req["claim"]
                         and lifecycle.holder(req) == bot):
-                    blocks.append(text.render(req, bot, now, program, store.root))
-                    data["events"].extend(lifecycle.mark_delivered(req, now))
-            # Serialize before commit so an encoding error rolls back the batch.
-            if blocks:
-                payload = "\n".join(blocks).encode("utf-8")
-        if blocks:
+                    batch.append(req)
+            if batch:
+                blocks = [text.render(req, bot, now, program, store.root) for req in batch]
+                try:
+                    payload = "\n".join(blocks).encode("utf-8")
+                except UnicodeEncodeError as exc:
+                    # Commit overdue handoffs and stale claim updates before raising.
+                    encoding_error = exc
+                else:
+                    for req in batch:
+                        data["events"].extend(lifecycle.mark_delivered(req, now))
+        if encoding_error is not None:
+            raise encoding_error
+        if batch:
             out.write(payload)
             out.flush()
             return 0
