@@ -20,6 +20,7 @@ import tempfile
 from contextlib import contextmanager
 
 from .errors import StoreError
+from .text import is_node
 
 
 def _empty():
@@ -70,7 +71,7 @@ def peek_node(root):
     if not _has_state_shape(data):
         return None
     name = data.get("node")
-    return name if isinstance(name, str) else None
+    return name if is_node(name) else None
 
 
 class Store:
