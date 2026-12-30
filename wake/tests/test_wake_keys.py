@@ -49,6 +49,25 @@ class Keys(Across):
         path, = self.root(node).glob(".signing-*/key")
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
+    def test_local_revocation_holds_only_that_agents_mail(self):
+        self.listen("a")
+        self.enroll("a", "b", "sender")
+        self.enroll("b", "a", "sender")
+        rid = self.issue()
+        self.ok("a", "key", "revoke", "sender")
+        incoming = self.issue("X@a", node="b")
+        name = f"b.{incoming}.1.request"
+        self.carry("b", written=[name])
+        self.carry("a", taken=[name])
+        copy, = [r for r in self.ok("a", "status")["open"] if r["id"] != rid]
+        self.reply("a", "ack", copy["id"])
+        self.carry("a", written=[f"a.{incoming}.1.ack"])
+        path = self.mail / "b" / f"a.{rid}.1.request.json"
+        self.assertFalse(path.exists())
+        self.ok("a", "key", "create", "sender")
+        self.carry("a", written=[path.stem])
+        self.assertIn("signature", json.loads(path.read_text()))
+
     def test_forged(self):
         self.listen("a")
         self.enroll("b", "a", "X")

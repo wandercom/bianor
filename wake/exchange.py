@@ -104,7 +104,11 @@ def due(data, now):
                                         req["ack_by"]))
     out += [item["envelope"] for item in data.get("mail", {}).get("outbox", ())
             if item["envelope"]["to_node"] in accepted]
-    return [envelope.sign(data, env) for env in out]
+    # A revoked author keeps pending mail until rotation. An absent key
+    # still permits unsigned delivery for authors who have never enrolled.
+    keys = data.get("signing_keys", {})
+    return [envelope.sign(data, env) for env in out
+            if keys.get(envelope.author(env), True) is not None]
 
 
 def mark_written(data, envelopes, now):
