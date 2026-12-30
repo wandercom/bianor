@@ -109,7 +109,8 @@ def apply_due(req, now):
 
     Acknowledged, done and unclaimed requests are never handed on by time.
     """
-    if req["state"] in (SENT, DELIVERED) and now > clock.parse(req["ack_by"]):
+    if (req["state"] in (SENT, DELIVERED)
+            and clock.order_key(now) > clock.order_key(clock.parse(req["ack_by"]))):
         return _pass_on(req, now, "timed-out", "no ack by %s" % req["ack_by"])
     return []
 
