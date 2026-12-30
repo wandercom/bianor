@@ -62,6 +62,12 @@ class Tmux:
         if done.returncode != 0:
             err = done.stderr.decode("utf-8", "replace").strip().splitlines()
             raise Refused("tmux %s failed: %s" % (args[0], err[0] if err else done.returncode))
+        if args[0] == "list-panes":
+            # Replacement decoding could turn invalid bytes into a matching session name.
+            try:
+                return done.stdout.decode("utf-8")
+            except UnicodeDecodeError:
+                raise Refused("tmux list-panes returned invalid UTF-8; nothing typed")
         return done.stdout.decode("utf-8", "replace")
 
 
