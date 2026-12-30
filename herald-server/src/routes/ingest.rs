@@ -100,6 +100,7 @@ pub async fn ingest_webhook(
         &customer_id,
         &msg,
         delivery.as_deref(),
+        &state.config.service_encryption_key,
         retention_secs,
         &limits,
     )
@@ -148,6 +149,20 @@ fn delivery_digest(headers: &HeaderMap) -> Option<String> {
         }
     }
     None
+}
+
+/// The old writer stored a JSON header map inside the encrypted envelope.
+pub(crate) fn legacy_delivery_digest(key: &[u8; 32], envelope: &str) -> Option<String> {
+    let encrypted = base64::engine::general_purpose::STANDARD.decode(envelope).ok()?;
+    let plaintext = crypto::decrypt(key, &encrypted).ok()?;
+    let values: std::collections::HashMap<String, String> =
+        serde_json::from_slice(&plaintext).ok()?;
+    let mut headers = HeaderMap::new();
+    for (name, value) in values {
+        let name = axum::http::HeaderName::from_bytes(name.as_bytes()).ok()?;
+        headers.insert(name, value.parse().ok()?);
+    }
+    delivery_digest(&headers)
 }
 
 /// Serialize relevant request headers to JSON.

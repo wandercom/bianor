@@ -125,10 +125,17 @@ const ENQUEUE: &str = r#"
 local marker, rate, queue, meta, legacy = unpack(KEYS)
 local ttl, daily, capacity, channel, id = unpack(ARGV, 1, 5)
 ttl = tonumber(ttl)
+local first_field = 6
+local identities = {}
+if ttl > 0 and ARGV[6] == 'migration' then
+    identities = cjson.decode(ARGV[7])
+    first_field = 8
+end
 -- Migrate once. Remove dated receipts from the set even when already stale.
 if ttl == 0 then
     redis.call('UNLINK', legacy)
 elseif redis.call('EXISTS', legacy) == 1 then
+    local pending = {}
     local scope = string.sub(legacy, #'dedup:' + 1)
     local time = redis.call('TIME')
     local now = time[1] * 1000 + math.floor(time[2] / 1000)
@@ -136,33 +143,33 @@ elseif redis.call('EXISTS', legacy) == 1 then
         for offset = 0, redis.call('LLEN', list) - 1, 256 do
             for _, old_id in ipairs(redis.call('LRANGE', list, offset, offset + 255)) do
                 local key = 'meta:' .. old_id
-                local fp, received = unpack(redis.call('HMGET', key, 'fingerprint', 'received_at'))
-                if fp and redis.call('SREM', legacy, fp) == 1 then
+                local fp, received, headers = unpack(redis.call('HMGET', key, 'fingerprint', 'received_at', 'headers'))
+                if fp and redis.call('SISMEMBER', legacy, fp) == 1 then
                     local remaining = math.min(redis.call('PTTL', key), ttl * 1000)
                     if received then
                         local deadline = math.floor(tonumber(received) / 1000000) + ttl * 1000
                         remaining = math.min(remaining, deadline - now)
                     end
                     if remaining > 0 then
-                        redis.call('SET', legacy .. ':body:' .. fp, '1', 'PX', remaining, 'NX')
+                        -- Only the application can decrypt legacy headers. Recheck
+                        -- membership and remaining life when it returns the digest.
+                        if headers and headers ~= '' and not identities[old_id] then
+                            pending[old_id] = headers
+                        else
+                            local digest = identities[old_id]
+                            local suffix = digest and digest ~= '' and ':id:' .. digest or ':body:' .. fp
+                            redis.call('SET', legacy .. suffix, '1', 'PX', remaining, 'NX')
+                            redis.call('SREM', legacy, fp)
+                        end
                     end
                 end
             end
         end
     end
-    -- ACK erased receipt times. Protect undated retries for one window
-    -- from migration, without extending any existing marker.
-    local cursor = '0'
-    repeat
-        local members
-        cursor, members = unpack(redis.call('SSCAN', legacy, cursor, 'COUNT', 256))
-        for _, fp in ipairs(members) do
-            redis.call('SET', legacy .. ':body:' .. fp, '1', 'EX', ttl, 'NX')
-        end
-    until cursor == '0'
+    if next(pending) then return 'migration:' .. cjson.encode(pending) end
+    -- A set member without live metadata cannot establish a retention deadline.
     redis.call('UNLINK', legacy)
 end
-local first_field = 6
 if ttl == 0 then
     first_field = 7
     -- Only the current group of contenders can commit. A consumed token
@@ -188,12 +195,28 @@ redis.call('PUBLISH', channel, id)
 return 'queued'
 "#;
 
+fn migration_reply(result: &str, key: &[u8; 32]) -> Result<Option<String>, HeraldError> {
+    let Some(json) = result.strip_prefix("migration:") else {
+        return Ok(None);
+    };
+    let mut receipts: HashMap<String, String> = serde_json::from_str(json)
+        .map_err(|e| HeraldError::Internal(e.to_string()))?;
+    for envelope in receipts.values_mut() {
+        *envelope = crate::routes::ingest::legacy_delivery_digest(key, envelope)
+            .unwrap_or_default();
+    }
+    serde_json::to_string(&receipts)
+        .map(Some)
+        .map_err(|e| HeraldError::Internal(e.to_string()))
+}
+
 /// Enqueue a message. Returns true if enqueued, false if deduplicated.
 pub async fn enqueue(
     conn: &mut redis::aio::MultiplexedConnection,
     customer_id: &str,
     msg: &Message,
     delivery: Option<&str>,
+    service_key: &[u8; 32],
     retention_secs: u64,
     limits: &TierLimits,
 ) -> Result<bool, HeraldError> {
@@ -230,23 +253,31 @@ pub async fn enqueue(
     } else {
         None
     };
-    let result: String = redis::cmd("EVAL")
-        .arg(ENQUEUE)
-        .arg(5)
-        .arg(dk)
-        .arg(rate_key(customer_id))
-        .arg(qk)
-        .arg(mk)
-        .arg(format!("dedup:{customer_id}:{}", msg.endpoint))
-        .arg(retention_secs)
-        .arg(limits.max_messages_per_day)
-        .arg(limits.max_queue_depth)
-        .arg(nc)
-        .arg(&msg.message_id)
-        .arg(generation)
-        .arg(&fields)
-        .query_async(conn)
-        .await?;
+    let mut migration: Option<String> = None;
+    let result = loop {
+        let mut cmd = redis::cmd("EVAL");
+        cmd.arg(ENQUEUE)
+            .arg(5)
+            .arg(&dk)
+            .arg(rate_key(customer_id))
+            .arg(&qk)
+            .arg(&mk)
+            .arg(format!("dedup:{customer_id}:{}", msg.endpoint))
+            .arg(retention_secs)
+            .arg(limits.max_messages_per_day)
+            .arg(limits.max_queue_depth)
+            .arg(&nc)
+            .arg(&msg.message_id)
+            .arg(generation.as_deref());
+        if let Some(reply) = &migration {
+            cmd.arg("migration").arg(reply);
+        }
+        let result: String = cmd.arg(&fields).query_async(conn).await?;
+        migration = migration_reply(&result, service_key)?;
+        if migration.is_none() {
+            break result;
+        }
+    };
 
     match result.as_str() {
         "duplicate" => return Ok(false),
@@ -576,8 +607,14 @@ mod tests {
             if ttl == "0" {
                 args.push(generation);
             }
+            let fields_at = args.len();
             args.extend(["fingerprint", "fp", "body", "yes"]);
-            run(&args)
+            let result = run(&args);
+            if let Some(reply) = migration_reply(&result, &[7; 32]).unwrap() {
+                args.splice(fields_at..fields_at, ["migration", reply.as_str()]);
+                return run(&args);
+            }
+            result
         };
         let snapshot = |kind: &str| {
             run(&[
@@ -646,6 +683,15 @@ mod tests {
             assert_eq!(run(&["HGET", &format!("meta:{kind}-2"), "body"]), "yes");
         }
 
+        // Expired metadata leaves a dangling list entry and a permanent set member.
+        run(&["DEL", "queue:a:in", "rate:a"]);
+        run(&["SADD", "dedup:a:in", "fp"]);
+        run(&["LPUSH", "queue:a:in", "missing"]);
+        assert_eq!(admit("replacement", "body:fp", "86400"), "queued");
+        assert_eq!(admit("replacement-copy", "body:fp", "86400"), "duplicate");
+        assert_eq!(run(&["GET", "rate:a"]), "1");
+        run(&["DEL", "queue:a:in", "dedup:a:in:body:fp"]);
+
         // A persistent set alone cannot establish that a receipt is still current.
         std::thread::sleep(Duration::from_millis(1100));
         run(&["SADD", "dedup:a:in", "fp"]);
@@ -678,12 +724,39 @@ mod tests {
         assert!((1..=10).contains(&run(&["TTL", migrated]).parse::<i64>().unwrap()));
         run(&["EXPIRE", migrated, "0"]);
         assert_eq!(admit("again", "body:fp", "86400"), "queued");
+        // Recover the delivery identity from the old encrypted header envelope.
+        run(&["DEL", "queue:a:in", migrated]);
+        let encrypted = crate::crypto::encrypt(&[7; 32], br#"{"webhook-id":"42"}"#).unwrap();
+        let envelope = base64::engine::general_purpose::STANDARD.encode(encrypted);
+        run(&["SADD", "dedup:a:in", "fp"]);
+        run(&["HSET", "meta:original", "fingerprint", "fp", "headers", &envelope,
+            "received_at", &now_nanos().to_string(), "body", "yes"]);
+        run(&["EXPIRE", "meta:original", "3600"]);
+        run(&["LPUSH", "queue:a:in", "original"]);
+        run(&["SET", "rate:a", "1", "EX", "86400"]);
+        let kind = format!("id:{}", crate::crypto::fingerprint(b"webhook-id:42"));
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| admit("copy1", &kind, "86400"));
+            assert_eq!(admit("copy2", &kind, "86400"), "duplicate");
+            assert_eq!(other.join().unwrap(), "duplicate");
+        });
+        assert_eq!(run(&["LLEN", "queue:a:in"]), "1");
+        assert_eq!(run(&["GET", "rate:a"]), "1");
+        let old_marker = format!("dedup:a:in:{kind}");
+        assert!((1..=3600).contains(&run(&["TTL", &old_marker]).parse::<i64>().unwrap()));
+        assert_eq!(admit("other-id", "id:other", "86400"), "queued");
+
         // After a legacy ACK only the set member and rate charge survive.
         run(&["DEL", "queue:a:in", migrated]);
         run(&["SADD", "dedup:a:in", "fp"]);
         run(&["SET", "rate:a", "1", "EX", "86400"]);
+        // No timestamp survives. Accept once and ACK, then check both retries
+        // against the replacement's independently expiring marker.
+        assert_eq!(admit("replacement-ack", "body:fp", "604800"), "queued");
+        assert_eq!(run(&["RPOP", "queue:a:in"]), "replacement-ack");
+        run(&["DEL", "meta:replacement-ack"]);
         assert_eq!(admit("legacy-retry", "body:fp", "604800"), "duplicate");
-        assert_eq!(run(&["GET", "rate:a"]), "1");
+        assert_eq!(run(&["GET", "rate:a"]), "2");
         assert_eq!(run(&["LLEN", "queue:a:in"]), "0");
         assert_eq!(run(&["EXISTS", "meta:legacy-retry"]), "0");
         assert_eq!(run(&["EXISTS", "dedup:a:in"]), "0");
@@ -693,13 +766,13 @@ mod tests {
         assert!((1..=10).contains(&run(&["TTL", migrated]).parse::<i64>().unwrap()));
         run(&["EXPIRE", migrated, "0"]);
         assert_eq!(admit("after-legacy-ack", "body:fp", "604800"), "queued");
-        assert_eq!(run(&["GET", "rate:a"]), "2");
+        assert_eq!(run(&["GET", "rate:a"]), "3");
         assert_eq!(run(&["EXISTS", "dedup:a:in"]), "0");
         assert_eq!(run(&["RPOP", "queue:a:in"]), "after-legacy-ack");
         run(&["DEL", "meta:after-legacy-ack"]);
         assert_eq!(admit("ack-retry", "body:fp", "604800"), "duplicate");
         assert_eq!(run(&["LLEN", "queue:a:in"]), "0");
-        assert_eq!(run(&["GET", "rate:a"]), "2");
+        assert_eq!(run(&["GET", "rate:a"]), "3");
         assert!((1..=604800).contains(&run(&["TTL", migrated]).parse::<i64>().unwrap()));
         run(&["EXPIRE", migrated, "0"]);
         assert_eq!(admit("ack-again", "body:fp", "604800"), "queued");
