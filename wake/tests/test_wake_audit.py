@@ -22,15 +22,18 @@ class Audit(Across):
         self.listen("b", "X")
         self.looked = self.home / "looks.jsonl"
 
-    def audit(self, *args, places="ab", admins=(ME,), readers=(), code=0, now=30, **changes):
+    def audit(self, *args, places="ab", admins=(ME,), readers=(), code=0, now=30,
+              mode=0o600, env=(), **changes):
         chosen = {"schema": "bianor-audit/1", "roots": {p: str(self.root(p)) for p in places},
-                  "admins": list(admins), "readers": list(readers), "looks": str(self.looked)}
+                  "admins": list(admins), "readers": list(readers), "looks": str(self.looked),
+                  "runs_as": None}
         path = self.home / "audit.json"
         path.write_text(json.dumps({**chosen, **changes}))
+        path.chmod(mode)
         done = subprocess.run(
             [sys.executable, AUDIT, "--settings", path, *args], cwd=self.home, timeout=20,
             capture_output=True, text=True,
-            env=dict(self.environment, BIANOR_WAKE_NOW=at(now).isoformat()))
+            env=dict(self.environment, BIANOR_WAKE_NOW=at(now).isoformat(), **dict(env)))
         self.assertEqual(done.returncode, code, (args, done.stdout, done.stderr))
         self.assertNotIn("Traceback", done.stderr)
         return done.stdout
@@ -87,6 +90,8 @@ class Audit(Across):
             sender: dict(zero, bot=sender, sent=2),
             "X@b": dict(zero, bot="X@b", asked=1, took=1, done=1),
             "Y@a": dict(zero, bot="Y@a", asked=1, said_no=1)})
+        self.listen("a", "Idle")
+        self.assertIn(dict(zero, bot="Idle@a"), self.shown("bots")["bots"])
         self.assertEqual([r["subject"] for r in self.shown("bot", "Y@a")["threads"]], ["second"])
         self.assertEqual([r["subject"] for r in self.shown("bot", sender)["threads"]],
                          ["second", "review"])
@@ -136,6 +141,87 @@ class Audit(Across):
         self.audit("feed", *window, admins=[], readers=[], code=3)
         self.assertIn("a/" + rid, self.audit("feed", *window, admins=[], readers=[ME]))
 
+    def test_run_as_another_account(self):
+        """Catch settings brought by the person asking, and a name believed on the wrong account."""
+        self.issue()
+        ana = {"SUDO_USER": "ana"}
+        self.shown("bots", admins=["ana"], runs_as=ME, env=ana)
+        self.assertEqual([l["who"] for l in self.looks()], ["ana"])
+        answer = {"ok": False, "reason": "not-allowed", "who": ME}
+        self.assertEqual(self.shown("bots", admins=["ana"], env=ana, code=3), answer)
+        self.assertEqual(self.shown("bots", runs_as="somebody-else", env=ana, code=3), answer)
+        for mode in (0o620, 0o602):
+            self.audit("bots", mode=mode, code=2)
+
+    def test_only_the_receiving_machine(self):
+        """Catch one request read as several because each hand-over left a copy."""
+        self.listen("b", "Z")
+        rid = self.issue(to="X@b,Z@b")
+        for bot in "XZ":
+            for node in "aab":
+                self.now[node] += 5
+                self.raw(node, "carry", "--mail", self.mail)
+            copy = self.ok("b", "status")["open"][0]["id"]
+            if bot == "X":
+                self.ok("b", *action("decline", copy, "X"))
+                self.raw("b", "carry", "--mail", self.mail)
+        window = (at(0).isoformat(), at(60).isoformat())
+        for places in ("b", "ab"):
+            rows = self.shown("threads", places=places)["threads"]
+            self.assertEqual([(r["thread"], r["holder"]) for r in rows], [("a/" + rid, "Z@b")])
+            self.assertEqual(self.shown("bot", "X@b", places=places)["threads"], rows)
+            tally = {b["bot"]: (b["sent"], b["asked"]) for b in
+                     self.shown("bots", places=places)["bots"] if "@b" in b["bot"]}
+            self.assertEqual(tally, {"X@b": (0, 1), "Z@b": (0, 1)})
+            lines = [json.loads(l) for l in self.audit("feed", *window, places=places).splitlines()]
+            self.assertEqual([(l["kind"], l["bot"]) for l in lines if not l["repeat"]
+                              and l["kind"] in ("sent", "handed-on", "declined")],
+                             [("sent", "X@b"), ("declined", "X@b"), ("handed-on", "Z@b")])
+
+    def test_a_damaged_record_is_not_known(self):
+        self.finished()
+        state = self.root("a") / "state.json"
+        good = json.loads(state.read_text())
+        window = (at(1).isoformat(), at(60).isoformat())
+        for damage in (lambda d: d["events"][0].pop("kind"), lambda d: d["events"][0].update(at="soon"),
+                       lambda d: d.update(events=7), lambda d: d.update(bots=[]),
+                       lambda d: d["requests"][0].update(holders=[]),
+                       lambda d: d["requests"][0].update(origin="b")):
+            bad = json.loads(json.dumps(good))
+            damage(bad)
+            state.write_text(json.dumps(bad))
+            self.assertIsNone(self.shown("count", "done", *window))
+            self.audit("feed", *window, code=1)
+            self.assertEqual(self.audit("bots", code=1), "")
+
+    def test_a_private_word_does_not_change_the_stream(self):
+        rid = self.issue(to="Y")
+        self.ok("a", *action("decline", rid, "Y"))
+        window = (at(0).isoformat(), at(60).isoformat())
+        before = self.audit("feed", *window, places="a")
+        state = self.root("a") / "state.json"
+        data = json.loads(state.read_text())
+        for event in data["events"]:
+            event["detail"] = event["detail"] and "something else"
+        state.write_text(json.dumps(data))
+        self.assertEqual(self.audit("feed", *window, places="a"), before)
+
+    def test_half_a_look_is_no_look(self):
+        """Catch words shown, or half a line left behind, when the disk is full."""
+        rid = self.issue()
+        self.shown("bots")
+        kept = self.looked.read_bytes()
+        settings = self.home / "audit.json"
+        limited = subprocess.run(
+            [sys.executable, "-c", "import resource, runpy, signal, sys\n"
+             "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n"
+             "resource.setrlimit(resource.RLIMIT_FSIZE, (int(sys.argv[1]),) * 2)\n"
+             "sys.argv = sys.argv[2:]\nrunpy.run_path(sys.argv[0], run_name='__main__')",
+             str(len(kept) + 20), AUDIT, "--settings", settings, "words", "a/" + rid, "--why", "x"],
+            capture_output=True, text=True, timeout=20, env=self.environment)
+        self.assertEqual((limited.returncode, limited.stdout), (1, ""), limited.stderr)
+        self.assertEqual(self.looked.read_bytes(), kept)
+
     def test_the_stream(self):
         """Catch a subject, a word or a changing id in what programs read."""
         rid, _copy = self.finished()
@@ -169,9 +255,20 @@ class Audit(Across):
         for wrong in ({"admin": [ME]}, {"schema": "bianor-audit/2"}, {"roots": {}},
                       {"roots": {"a": "relative"}}, {"admins": [""]}, {"looks": "relative"}):
             self.assertEqual(self.audit("bots", code=2, **wrong), "")
+        self.shown("words", "a/r-none", "--why", "x")
+        state = self.root("a") / "state.json"
+        (self.home / "other name").symlink_to(state)
+        os.link(state, self.home / "third name")
+        before = state.read_bytes()
+        for path in (state, self.root("a") / "looks", self.home / "other name", self.home / "third name"):
+            self.audit("bots", code=2, looks=str(path))
+        self.assertEqual(state.read_bytes(), before)
+        (self.home / "third name").unlink()
         self.audit("bots", code=1, roots={"b": str(self.root("a"))})  # that root is a
         self.assertEqual(self.shown("thread", "a/r-none"),
                          {"ok": False, "reason": "unknown-thread"})
+        self.assertEqual([(l["looked_at"], l["about"]) for l in self.looks()],
+                         [("words", "a/r-none"), ("thread", "a/r-none")])
 
 
 if __name__ == "__main__":
