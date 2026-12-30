@@ -49,8 +49,7 @@ def wait(store, bot, timeout, out, program):
         if encoding_error is not None:
             raise encoding_error
         if batch:
-            out.write(payload)
-            out.flush()
+            _write_all(out, payload)
             return 0
         if deadline is not None:
             left = deadline - time.monotonic()
@@ -59,6 +58,17 @@ def wait(store, bot, timeout, out, program):
             time.sleep(min(POLL_SECONDS, left))
         else:
             time.sleep(POLL_SECONDS)
+
+
+def _write_all(out, payload):
+    remaining = memoryview(payload)
+    while remaining:
+        written = out.write(remaining)
+        # Unbuffered nonblocking stdout returns None when it would block.
+        if written is None or written <= 0:
+            raise OSError("listener output made no progress")
+        remaining = remaining[written:]
+    out.flush()
 
 
 @contextmanager
