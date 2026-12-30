@@ -10,9 +10,12 @@ Returns once ``codex queue`` has; it never waits for the session. Exit 0 exactly
 when that run exited 0; 1 otherwise (reason on stderr); 2 on bad options.
 """
 import argparse
+import os
 import shutil
+import signal
 import subprocess
 import sys
+import time
 import unicodedata
 
 TIMEOUT = 25
@@ -24,9 +27,42 @@ class Args(argparse.ArgumentParser):
         sys.exit(2)
 
 
-def run(argv):
-    return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, timeout=TIMEOUT)
+def run(argv, deadline):
+    proc = None
+    cancelled = False
+    waiting = False
+
+    def terminate(signum, frame):
+        nonlocal cancelled
+        # Let Popen finish handing us the group ID before unwinding.
+        if not cancelled:
+            cancelled = True
+            if waiting:
+                raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(argv, TIMEOUT)
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, start_new_session=True)
+        waiting = True
+        if cancelled:
+            raise SystemExit(128 + signal.SIGTERM)
+        out, err = proc.communicate(timeout=deadline - time.monotonic())
+        return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+    finally:
+        # Keep a second cancellation from interrupting cleanup.
+        waiting = False
+        if proc is not None and proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+        signal.signal(signal.SIGTERM, previous)
+        if cancelled:
+            os.kill(os.getpid(), signal.SIGTERM)
 
 
 def main():
@@ -47,12 +83,14 @@ def main():
     if not shutil.which("codex"):
         sys.stderr.write("codex-queue: codex is not on PATH\n")
         return 1
+    # Both groups must finish before the runner's outer timeout.
+    deadline = time.monotonic() + TIMEOUT
     try:
-        if run(["codex", "queue", "--help"]).returncode != 0:
+        if run(["codex", "queue", "--help"], deadline).returncode != 0:
             sys.stderr.write("codex-queue: this Codex has no queue command; "
                              "no message was submitted\n")
             return 1
-        done = run(["codex", "queue", "--thread", opts.thread, "--message", text])
+        done = run(["codex", "queue", "--thread", opts.thread, "--message", text], deadline)
     except subprocess.TimeoutExpired:
         sys.stderr.write("codex-queue: codex timed out\n")
         return 1
