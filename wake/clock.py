@@ -59,8 +59,9 @@ def format(moment):
     """Render an instant as RFC 3339 UTC, with fractions only when present."""
     moment = moment.astimezone(timezone.utc)
     stamp = "%04d-%s" % (moment.year, moment.strftime("%m-%dT%H:%M:%S"))
-    if moment.microsecond:
-        stamp += (".%06d" % moment.microsecond).rstrip("0")
+    tail = getattr(moment, "tail", "")
+    if moment.microsecond or tail:
+        stamp += (".%06d%s" % (moment.microsecond, tail)).rstrip("0")
     return stamp + "Z"
 
 
