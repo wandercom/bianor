@@ -1,10 +1,12 @@
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::client::HeraldClient;
-use crate::config::{parse_duration, Config, FailureAction};
+use crate::client::{HeraldClient, QueueMessage};
+use crate::config::{parse_duration, Config, FailureAction, Handler};
 use crate::error::CliError;
 use crate::handler;
 
@@ -27,6 +29,77 @@ fn poll_cycle<'a, T: Copy + 'a>(
 
 /// Run the poll loop — periodically fetch messages and dispatch to handlers.
 pub async fn run(config: &Config, client: &HeraldClient) -> Result<(), CliError> {
+    run_loop(config, client, std::iter::repeat(())).await
+}
+
+trait PollClient {
+    async fn poll(
+        &self,
+        endpoint: &str,
+        limit: usize,
+        visibility: u64,
+    ) -> Result<Vec<QueueMessage>, CliError>;
+    fn worker(&self) -> impl Worker + Send + 'static;
+    async fn sleep(&self, interval: Duration) {
+        tokio::time::sleep(interval).await;
+    }
+}
+
+trait Worker {
+    fn handle(
+        &self,
+        cfg: &Handler,
+        msg: &QueueMessage,
+    ) -> impl Future<Output = Result<handler::HandlerResult, CliError>> + Send;
+    fn ack(&self, endpoint: &str, id: &str) -> impl Future<Output = Result<(), CliError>> + Send;
+    fn nack(
+        &self,
+        endpoint: &str,
+        id: &str,
+        permanent: bool,
+    ) -> impl Future<Output = Result<(), CliError>> + Send;
+}
+
+impl PollClient for HeraldClient {
+    async fn poll(
+        &self,
+        endpoint: &str,
+        limit: usize,
+        visibility: u64,
+    ) -> Result<Vec<QueueMessage>, CliError> {
+        self.poll(endpoint, limit, visibility).await
+    }
+
+    fn worker(&self) -> impl Worker + Send + 'static {
+        (self.base_url().to_owned(), self.api_key().to_owned())
+    }
+}
+
+impl Worker for (String, String) {
+    async fn handle(
+        &self,
+        cfg: &Handler,
+        msg: &QueueMessage,
+    ) -> Result<handler::HandlerResult, CliError> {
+        handler::run_handler(cfg, msg).await
+    }
+
+    async fn ack(&self, endpoint: &str, id: &str) -> Result<(), CliError> {
+        HeraldClient::new(&self.0, &self.1).ack(endpoint, id).await
+    }
+
+    async fn nack(&self, endpoint: &str, id: &str, permanent: bool) -> Result<(), CliError> {
+        HeraldClient::new(&self.0, &self.1)
+            .nack(endpoint, id, permanent)
+            .await
+    }
+}
+
+async fn run_loop(
+    config: &Config,
+    client: &impl PollClient,
+    cycles: impl Iterator<Item = ()>,
+) -> Result<(), CliError> {
     let poll_interval = parse_duration(&config.poll_interval);
     let semaphore = Arc::new(Semaphore::new(config.max_concurrent));
 
@@ -38,7 +111,7 @@ pub async fn run(config: &Config, client: &HeraldClient) -> Result<(), CliError>
     );
 
     let mut endpoints = config.handlers.iter().collect();
-    loop {
+    for _ in cycles {
         for ((endpoint, handler_config), permit) in poll_cycle(&mut endpoints, &semaphore) {
             let messages = match client.poll(endpoint, 1, 300).await {
                 Ok(msgs) => msgs,
@@ -51,14 +124,12 @@ pub async fn run(config: &Config, client: &HeraldClient) -> Result<(), CliError>
 
             for msg in messages {
                 let handler_cfg = handler_config.clone();
-                let client_base = client.base_url().to_string();
-                let client_key = client.api_key().to_string();
+                let ack_client = client.worker();
                 let endpoint = endpoint.clone();
                 let permit = permit;
 
                 tokio::spawn(async move {
-                    let result = handler::run_handler(&handler_cfg, &msg).await;
-                    let ack_client = HeraldClient::new(&client_base, &client_key);
+                    let result = ack_client.handle(&handler_cfg, &msg).await;
 
                     match result {
                         Ok(hr) if hr.success => {
@@ -109,9 +180,13 @@ pub async fn run(config: &Config, client: &HeraldClient) -> Result<(), CliError>
             }
         }
 
-        tokio::time::sleep(poll_interval).await;
+        client.sleep(poll_interval).await;
     }
+    Ok(())
 }
+
+#[cfg(test)]
+mod run_checks;
 
 #[cfg(test)]
 mod tests {
