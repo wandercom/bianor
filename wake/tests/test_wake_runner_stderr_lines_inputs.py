@@ -18,7 +18,7 @@ class RunnerStderrInputs(unittest.TestCase):
         summaries = iter(results)
 
         def run(argv, *args):
-            child = subprocess.run(argv, capture_output=True, input=b"")
+            child = subprocess.run(argv, capture_output=True, input=b"", timeout=10)
             children.append((child.returncode, child.stderr))
             return next(summaries)
 
@@ -39,6 +39,11 @@ class RunnerStderrInputs(unittest.TestCase):
                 self.assertEqual(
                     self.failures(lambda: self.case.failure(message), "busy"),
                     [message.encode("utf-8")])
+
+    def test_incomplete_utf8_at_eof(self):
+        self.assertEqual(
+            self.failures(self.case.test_incomplete_utf8_at_eof, "busy\ufffd"),
+            [b"busy\xe2"])
 
     def test_blank_lines(self):
         self.assertEqual(
@@ -74,7 +79,7 @@ class RunnerStderrInputs(unittest.TestCase):
 
         def probe(message):
             os.pread(3, 4096, 0)
-            os.pread(3, 4096, 4096)
+            os.pread(3, len(message.encode("utf-8")) - 4096, 4096)
             return False, "exit status 7: " + message.strip()[:200]
 
         with patch.object(os, "pread", events.read), \
@@ -86,7 +91,7 @@ class RunnerStderrInputs(unittest.TestCase):
             call("busy" + " " * 4092 + "later\n"),
         ])
         self.assertEqual(events.mock_calls, [
-            call.sleep(1.05), call.read(3, 4096, 0), call.read(3, 4096, 4096),
+            call.sleep(1.05), call.read(3, 4096, 0), call.read(3, 6, 4096),
         ] * 2)
 
     def test_separator_bytes(self):
