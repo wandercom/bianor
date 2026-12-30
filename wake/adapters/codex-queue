@@ -121,10 +121,38 @@ def pipe_owner(proc, reader, writer):
     return matches
 
 
-def stop_session(proc, reader, writer):
+def orphan_matcher(marker):
+    # A reparented worker can close every descriptor but still inherits
+    # the invocation's environment across fork and exec. Only consider
+    # new orphans, and require the complete random entry before signalling.
+    entry = marker.encode() + b"\0"
+    if sys.platform == "darwin":
+        import ctypes
+        libc = ctypes.CDLL(None)
+        buf = ctypes.create_string_buffer(os.sysconf("SC_ARG_MAX"))
+
+        def matches(pid):
+            # CTL_KERN, KERN_PROCARGS2 returns NUL-separated arguments
+            # and environment. Search only the returned bytes.
+            mib = (ctypes.c_int * 3)(1, 49, pid)
+            size = ctypes.c_size_t(len(buf))
+            return (libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) == 0
+                    and buf.raw.find(b"\0" + entry, 0, size.value) >= 0)
+    else:
+        def matches(pid):
+            try:
+                with open("/proc/%d/environ" % pid, "rb") as env:
+                    return b"\0" + entry in b"\0" + env.read()
+            except OSError:
+                return False
+    return matches
+
+
+def stop_session(proc, reader, writer, marker, existing):
     # Keep the leader unreaped to reserve its session ID during cleanup.
     try:
         matches = pipe_owner(proc, reader, writer)
+        inherited = orphan_matcher(marker)
         detached = stop_detached(proc.pid)
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -135,6 +163,7 @@ def stop_session(proc, reader, writer):
         limit = time.monotonic() + 1
         while True:
             found = False
+            orphans = set(process_ids(1)) - existing
             for pid in process_ids():
                 if pid <= 0 or pid == proc.pid:
                     continue
@@ -142,7 +171,8 @@ def stop_session(proc, reader, writer):
                     if pid in detached:
                         # Wait for lock release without signalling a reused PID.
                         found = True
-                    elif matches(pid) or os.getsid(pid) == proc.pid:
+                    elif (matches(pid) or os.getsid(pid) == proc.pid
+                          or (pid in orphans and inherited(pid))):
                         os.kill(pid, signal.SIGKILL)
                         found = True
                 except (ProcessLookupError, PermissionError):
@@ -174,11 +204,15 @@ def run(argv, deadline):
             raise subprocess.TimeoutExpired(argv, TIMEOUT)
         # A forked worker can redirect both outputs and leave the session.
         # Keep a private pipe for identification even after that double fork.
+        existing = set(process_ids())
+        token = os.urandom(16).hex()
+        marker = "WAKE_QUEUE_INVOCATION=" + token
         reader, writer = os.pipe()
         try:
             proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, start_new_session=True,
-                                    pass_fds=(writer,))
+                                    pass_fds=(writer,),
+                                    env=dict(os.environ, WAKE_QUEUE_INVOCATION=token))
         finally:
             os.close(writer)
         waiting = True
@@ -190,7 +224,7 @@ def run(argv, deadline):
         # Keep a second cancellation from interrupting cleanup.
         waiting = False
         if proc is not None and proc.returncode is None:
-            stop_session(proc, reader, writer)
+            stop_session(proc, reader, writer, marker, existing)
         if reader is not None:
             os.close(reader)
         signal.signal(signal.SIGTERM, previous)
