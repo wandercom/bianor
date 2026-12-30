@@ -18,7 +18,10 @@ class GitBranchNames(unittest.TestCase):
     def test_non_utf8_branch_and_tag_share_name(self):
         self.check_upstream(os.fsdecode(b"mail-\xff"), collision=True)
 
-    def check_upstream(self, branch, collision=False):
+    def test_collision_with_multiple_merge_entries(self):
+        self.check_upstream("手紙", collision=True, extra_merge=True)
+
+    def check_upstream(self, branch, collision=False, extra_merge=False):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory).resolve()
             bare = home / "remote.git"
@@ -56,6 +59,11 @@ class GitBranchNames(unittest.TestCase):
                 run(mail, "git", "branch", "--track", "heads/" + branch, "origin/" + plain)
             if lossy != branch:
                 run(mail, "git", "branch", "--track", lossy, "origin/" + plain)
+            if extra_merge:
+                run(mail, "git", "config", "--add", "branch.%s.merge" % branch,
+                    "refs/heads/" + plain)
+                self.assertEqual(run(mail, "git", "rev-parse", "--symbolic-full-name", "@{u}"),
+                                 "refs/remotes/origin/" + branch)
             tip = commit("local work")
 
             cli = Path(__file__).resolve().parents[1] / "bin" / "bianor-wake"
