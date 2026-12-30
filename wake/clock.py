@@ -21,6 +21,15 @@ class _PreciseTime(datetime):
     """Keep digits beyond datetime precision for ordering parsed timestamps."""
     __slots__ = ("tail",)
 
+    def __copy__(self):
+        result = self.replace()
+        result.tail = getattr(self, "tail", "")
+        return result
+
+    def __deepcopy__(self, memo):
+        # Parsed timestamps use immutable UTC and a string tail.
+        return self.__copy__()
+
 
 def order_key(moment):
     """Compare UTC datetimes, breaking ties by their remaining decimal digits."""
