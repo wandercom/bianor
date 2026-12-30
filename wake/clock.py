@@ -26,10 +26,14 @@ class _PreciseTime(datetime):
         result.tail = getattr(self, "tail", "")
         return result
 
-    def __copy__(self):
-        result = self.replace()
-        result.tail = getattr(self, "tail", "")
+    def replace(self, *args, **kwargs):
+        result = super().replace(*args, **kwargs)
+        if not args and not kwargs:
+            result.tail = getattr(self, "tail", "")
         return result
+
+    def __copy__(self):
+        return self.replace()
 
     def __deepcopy__(self, memo):
         # Parsed timestamps use immutable UTC and a string tail.
