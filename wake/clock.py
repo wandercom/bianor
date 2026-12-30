@@ -27,6 +27,16 @@ def order_key(moment):
     return moment, getattr(moment, "tail", "")
 
 
+def whole_seconds(start, end):
+    """Round the interval down to whole seconds, including sub-microsecond digits."""
+    delta = end - start
+    seconds = delta // timedelta(seconds=1)
+    # Only an exact second at datetime precision can lose a second to the tail.
+    if delta.microseconds == 0 and order_key(end)[1] < order_key(start)[1]:
+        seconds -= 1
+    return seconds
+
+
 def parse(text):
     """Return the UTC instant of an RFC 3339 string; ``ValueError`` if invalid."""
     m = _RFC3339.fullmatch(text)
