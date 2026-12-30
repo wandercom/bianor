@@ -5,7 +5,7 @@ import runpy
 import unittest
 from unittest.mock import Mock
 
-ADAPTER = runpy.run_path(str(Path(__file__).resolve().parents[1] / "wake/adapters/tmux-type"))
+ADAPTER = runpy.run_path(str(Path(__file__).resolve().parents[1] / "adapters/tmux-type"))
 PLAIN = "%0 0 0 0 0 0 0 plain\n"
 UNICODE = "%1 0 0 0 0 0 0 東\u2028西\n"
 
