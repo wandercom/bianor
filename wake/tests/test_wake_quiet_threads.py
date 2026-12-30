@@ -39,6 +39,7 @@ class QuietThreads(unittest.TestCase):
             "schema": "bianor-audit/1", "roots": {"ridge": str(root)},
             "admins": [ADMIN], "readers": [], "runs_as": ME, "looks": str(self.looks),
         }))
+        self.settings.chmod(0o600)
 
     def store(self, requests, events):
         self.state.write_text(json.dumps(dict(node="ridge", bots={}, requests=requests,
