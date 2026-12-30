@@ -263,11 +263,20 @@ handlers:
 
     #[test]
     fn documented_kindex_hooks() {
-        for (doc, expected_post) in [
-            (include_str!("../../README.md"), 0),
-            (include_str!("../../SPEC.md"), 1),
-        ] {
-            assert_documented_hooks(doc, expected_post);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
+        // Cargo packages contain only the CLI crate, without the workspace docs.
+        if !root.join("herald-cli/Cargo.toml").is_file() {
+            return;
+        }
+        for (file, expected_post) in [("README.md", 0), ("SPEC.md", 1)] {
+            let doc = std::fs::read_to_string(root.join(file)).unwrap();
+            assert_documented_hooks(&doc, expected_post);
+            assert_documented_hooks(
+                &format!("```yaml\nexample: true\n```\n{doc}"),
+                expected_post,
+            );
             let lf = doc.replace("\r\n", "\n");
             assert_documented_hooks(&lf.replace('\n', "\r\n"), expected_post);
             assert_documented_hooks(
@@ -290,7 +299,14 @@ handlers:
                 .take_while(|line| line.trim() != "```")
                 .collect::<Vec<_>>()
                 .join("\n");
+            if yaml.lines().next() != Some("# ~/.config/herald/config.yaml") {
+                continue;
+            }
             let config: Config = serde_yaml::from_str(&yaml).unwrap();
+            if expected_post == 1 {
+                let demo = &config.handlers["sanitized-demo"];
+                assert!(demo.hooks.pre.is_some() && demo.hooks.post.is_some());
+            }
             for handler in config.handlers.values() {
                 if let Some(pre) = &handler.hooks.pre {
                     assert_kin_hook(pre, HookStdinMode::Body);

@@ -547,6 +547,8 @@ Single deployment. No tier separation. The operator configures limits and resour
 
 ### Configuration
 
+Reserve `sanitized-demo` for synthetic plain text that a trusted sender has already sanitized and approved for the configured Kindex extractor. The pre-hook runs before handler validation, and extraction can send data outside the daemon before candidate review. Never route raw payment events to this endpoint. The demo handler prints a fixed, approved summary.
+
 ```yaml
 # ~/.config/herald/config.yaml
 
@@ -580,6 +582,10 @@ handlers:
       HERALD_MESSAGE_ID: "{{.message_id}}"
       HERALD_FINGERPRINT: "{{.fingerprint}}"
 
+  sanitized-demo:
+    command: printf
+    args: ["Demo event received."]
+    stdin: none
     hooks:
       pre:
         command: kin

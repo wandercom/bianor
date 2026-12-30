@@ -73,7 +73,11 @@ HERALD_ENCRYPTION_KEY=$(openssl rand -hex 32) \
 
 ## herald-cli
 
-Optional local daemon that polls Herald and invokes your agent. The example pre-hook sends the body to Kindex for review. Use it only with trusted webhook payloads.
+Optional local daemon that polls Herald and invokes your agent.
+
+Before using this example, install Kindex and make sure the daemon can find `kin` on its `PATH`. If the pre-hook fails, Herald rejects the delivery before the handler runs.
+
+Use only trusted, sanitized payloads approved for the configured extractor. Kindex can send the body to that extractor before you review any candidates.
 
 ```yaml
 # ~/.config/herald/config.yaml
