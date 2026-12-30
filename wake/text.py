@@ -75,6 +75,21 @@ def clean(text, keep_newline=False):
     )
 
 
+def _quote_path(path):
+    """Keep embedded newlines out of the displayed shell command."""
+    if "\n" not in path:
+        return shlex.quote(path)
+    # Command substitution strips trailing newlines. Quote those separately
+    # with POSIX.1-2024 dollar-single-quotes.
+    stem = path.rstrip("\n")
+    trailing = r"$'\n'" * (len(path) - len(stem))
+    parts = stem.split("\n")
+    if len(parts) == 1:
+        return shlex.quote(stem) + trailing
+    fmt = r"\n".join(["%s"] * len(parts))
+    return f'"$(printf \'{fmt}\' {shlex.join(parts)})"' + trailing
+
+
 def render(req, bot, now, program, root):
     """The text a woken bot receives for ``req``, addressed to ``bot``.
 
@@ -90,14 +105,14 @@ def render(req, bot, now, program, root):
         "Subject: %s" % req["subject"],
         "Acknowledge within: %d seconds" % left,
     ]
-    earlier = [h["bot"] for h in req["holders"][:-1]]
+    earlier = [h["bot"] for h in req.get("holders", [])[:-1]]
     if earlier:
         lines.append("Handed on from: %s" % ", ".join(earlier))
     body = req["body"]
     if not body.endswith("\n"):
         body += "\n"
     rid = req["id"]
-    prefix = f"{shlex.quote(program)} --root {shlex.quote(root)}"
+    prefix = f"{_quote_path(program)} --root {_quote_path(root)}"
     last = (
         f"To take this request run `{prefix} ack {rid} --bot {bot}`; to refuse it run "
         f"`{prefix} decline {rid} --bot {bot} --reason TEXT`; when finished run "
