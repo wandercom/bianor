@@ -55,7 +55,7 @@ pub struct Handler {
     #[serde(default = "default_stdin")]
     pub stdin: StdinMode,
 
-    #[serde(default = "default_timeout")]
+    #[serde(default = "default_timeout", deserialize_with = "deserialize_timeout")]
     pub timeout: String,
 
     #[serde(default = "default_on_failure")]
@@ -126,18 +126,39 @@ fn default_hook_stdin() -> HookStdinMode {
     HookStdinMode::Body
 }
 
-/// Parse a duration string like "10s", "5m", "1h"
-pub fn parse_duration(s: &str) -> std::time::Duration {
+fn duration_parts(s: &str) -> (&str, u64) {
     let s = s.trim();
     if let Some(secs) = s.strip_suffix('s') {
-        std::time::Duration::from_secs(secs.parse().unwrap_or(10))
+        (secs, 1)
     } else if let Some(mins) = s.strip_suffix('m') {
-        std::time::Duration::from_secs(mins.parse::<u64>().unwrap_or(1) * 60)
+        (mins, 60)
     } else if let Some(hours) = s.strip_suffix('h') {
-        std::time::Duration::from_secs(hours.parse::<u64>().unwrap_or(1) * 3600)
+        (hours, 3600)
     } else {
-        std::time::Duration::from_secs(s.parse().unwrap_or(10))
+        (s, 1)
     }
+}
+
+fn deserialize_timeout<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    let timeout = String::deserialize(de)?;
+    let (amount, multiplier) = duration_parts(&timeout);
+    amount
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(multiplier))
+        .ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "invalid timeout {timeout:?}, expected whole seconds or a number followed by s, m or h"
+            ))
+        })?;
+    Ok(timeout)
+}
+
+/// Parse a duration string like "10s", "5m", "1h"
+pub fn parse_duration(s: &str) -> std::time::Duration {
+    let (amount, multiplier) = duration_parts(s);
+    let fallback = if multiplier == 1 { 10 } else { 1 };
+    std::time::Duration::from_secs(amount.parse::<u64>().unwrap_or(fallback) * multiplier)
 }
 
 impl Config {
@@ -177,6 +198,27 @@ mod tests {
     #[test]
     fn test_parse_duration_bare_number() {
         assert_eq!(parse_duration("60"), std::time::Duration::from_secs(60));
+    }
+
+    #[test]
+    fn rejects_invalid_handler_timeout() {
+        for value in ["500ms", "1.5m", "h", "18446744073709551615h"] {
+            let yaml = format!("command: echo\ntimeout: {value}");
+            let error = serde_yaml::from_str::<Handler>(&yaml)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("invalid timeout"), "{error}");
+            assert!(error.contains(value), "{error}");
+        }
+    }
+
+    #[test]
+    fn handler_timeout_defaults_to_300_seconds() {
+        let handler: Handler = serde_yaml::from_str("command: echo").unwrap();
+        assert_eq!(
+            parse_duration(&handler.timeout),
+            std::time::Duration::from_secs(300)
+        );
     }
 
     #[test]

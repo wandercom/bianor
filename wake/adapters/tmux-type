@@ -75,7 +75,11 @@ def resolve(tmux, target):
                        "#{pane_id} #{window_index} #{pane_index} #{pane_in_mode} #{pane_dead} "
                        "#{pane_input_off} #{pane_synchronized} #{session_name}")
     found = {}  # a pane of grouped sessions is listed once per session: one pane
-    for line in listing.splitlines():
+    # Only LF separates records. Unicode line separators can be part of a session name.
+    records = listing.removesuffix("\n").split("\n") if listing else []
+    for line in records:
+        if not line:
+            raise Refused("unexpected blank record in tmux list-panes")
         pane, window, index, in_mode, dead, input_off, sync, session = line.split(" ", 7)
         if by_id and pane == target or named and (session, window, index) == named.groups():
             found.setdefault(pane, (in_mode, dead, input_off, sync))

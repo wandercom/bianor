@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+"""Command line entry point for bianor-audit; see docs/AUDIT.md."""
+import os
+import sys
+
+program = os.path.realpath(__file__)
+sys.path.insert(0, os.path.dirname(os.path.dirname(program)))
+
+from wake.audit import main  # noqa: E402
+
+sys.exit(main())
