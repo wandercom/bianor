@@ -152,7 +152,10 @@ fn contains_declaration(text: &str, sym: &str) -> bool {
 #[test]
 fn zero_retention_does_not_order_requests_by_application_time() {
     let source = source_text();
-    let admission = source.split_once("let generation = if retention_secs == 0").unwrap().1;
+    let admission = source
+        .split_once("let generation = if retention_secs == 0")
+        .unwrap()
+        .1;
     let admission = admission.split_once(".query_async(conn)").unwrap().0;
     assert!(!admission.contains("msg.received_at"));
 }
@@ -162,7 +165,10 @@ fn migration_does_not_date_receipts_from_account_activity() {
     let source = source_text();
     let script = source.split_once("const ENQUEUE: &str = r#\"").unwrap().1;
     let migration = script.split_once("if next(pending)").unwrap().1;
-    let cleanup = migration.split_once("redis.call('EXPIRE', legacy, ttl)").unwrap().0;
+    let cleanup = migration
+        .split_once("redis.call('UNLINK', legacy)")
+        .unwrap()
+        .0;
     assert!(!cleanup.contains("rate"));
     assert!(!cleanup.contains("redis.call("));
 }
@@ -177,14 +183,22 @@ fn legacy_retry_is_checked_before_charging() {
 }
 
 #[test]
-fn undated_set_expires_once_and_blocks_retries_before_charge() {
+fn undated_set_cannot_extend_retention() {
     let source = source_text();
     let script = source.split_once("const ENQUEUE: &str = r#\"").unwrap().1;
     let before_charge = script.split_once("redis.call('INCR', rate)").unwrap().0;
-    let migration = before_charge.split_once("redis.call('TTL', legacy) == -1").unwrap().1;
-    let (_, admission) = migration.split_once("redis.call('EXPIRE', legacy, ttl)").unwrap();
-    assert!(admission.contains("marker == legacy .. ':body:' .. fingerprint and redis.call('SISMEMBER', legacy, fingerprint)"));
-    assert_eq!(before_charge.matches("redis.call('EXPIRE', legacy").count(), 1);
+    let migration = before_charge
+        .split_once("redis.call('TTL', legacy) == -1")
+        .unwrap()
+        .1;
+    let (_, admission) = migration
+        .split_once("redis.call('UNLINK', legacy)")
+        .unwrap();
+    assert!(!admission.contains("SISMEMBER"));
+    assert_eq!(
+        before_charge.matches("redis.call('EXPIRE', legacy").count(),
+        0
+    );
     assert!(!before_charge.contains("SMEMBERS"));
     assert!(!before_charge.contains("SSCAN"));
 }

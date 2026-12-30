@@ -77,10 +77,11 @@ pub async fn ingest_webhook(
 
     // Encrypt headers (always service key — headers may contain auth tokens)
     let headers_json = serialize_headers(&headers);
-    let encrypted_headers =
-        crypto::encrypt(&state.config.service_encryption_key, headers_json.as_bytes())?;
-    let headers_b64 =
-        base64::engine::general_purpose::STANDARD.encode(&encrypted_headers);
+    let encrypted_headers = crypto::encrypt(
+        &state.config.service_encryption_key,
+        headers_json.as_bytes(),
+    )?;
+    let headers_b64 = base64::engine::general_purpose::STANDARD.encode(&encrypted_headers);
 
     let msg = Message {
         message_id: message_id.clone(),
@@ -94,8 +95,7 @@ pub async fn ingest_webhook(
         deliver_count: 0,
     };
 
-    let retention_secs =
-        customer_config.effective_retention_secs(limits.retention.as_secs());
+    let retention_secs = customer_config.effective_retention_secs(limits.retention.as_secs());
     if !queue::enqueue(
         &mut conn,
         &customer_id,
@@ -135,9 +135,16 @@ pub async fn ingest_webhook(
     ))
 }
 
+const DELIVERY_HEADERS: [&str; 4] = [
+    "x-github-delivery",
+    "webhook-id",
+    "svix-id",
+    "idempotency-key",
+];
+
 /// An invalid first nonempty value selects body-based deduplication.
 fn delivery_digest(headers: &HeaderMap) -> Option<String> {
-    for name in ["x-github-delivery", "webhook-id", "svix-id", "idempotency-key"] {
+    for name in DELIVERY_HEADERS {
         for value in headers.get_all(name).iter() {
             let bytes = value.as_bytes();
             if bytes.is_empty() {
@@ -155,7 +162,9 @@ fn delivery_digest(headers: &HeaderMap) -> Option<String> {
 
 /// The old writer stored a JSON header map inside the encrypted envelope.
 pub(crate) fn legacy_delivery_digest(key: &[u8; 32], envelope: &str) -> Option<String> {
-    let encrypted = base64::engine::general_purpose::STANDARD.decode(envelope).ok()?;
+    let encrypted = base64::engine::general_purpose::STANDARD
+        .decode(envelope)
+        .ok()?;
     let plaintext = crypto::decrypt(key, &encrypted).ok()?;
     stored_delivery_digest(&plaintext)
 }
@@ -175,6 +184,16 @@ fn stored_delivery_digest(plaintext: &[u8]) -> Option<String> {
 fn serialize_headers(headers: &HeaderMap) -> String {
     let mut map = serde_json::Map::new();
     for (name, value) in headers.iter() {
+        // The envelope holds one value per name. Preserve the same first
+        // nonempty delivery value that admission selected.
+        if DELIVERY_HEADERS.contains(&name.as_str())
+            && map
+                .get(name.as_str())
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|v| !v.is_empty())
+        {
+            continue;
+        }
         if let Ok(v) = value.to_str() {
             map.insert(name.to_string(), serde_json::Value::String(v.to_string()));
         }
@@ -218,17 +237,33 @@ mod tests {
         headers.insert("webhook-id", "one".parse().unwrap());
         assert_ne!(delivery_digest(&headers).unwrap(), second);
         headers.insert("X-GitHub-Delivery", "one".parse().unwrap());
-        assert_eq!(delivery_digest(&headers).unwrap(), crypto::fingerprint(b"x-github-delivery:one"));
+        assert_eq!(
+            delivery_digest(&headers).unwrap(),
+            crypto::fingerprint(b"x-github-delivery:one")
+        );
     }
 
     #[test]
-    fn first_header_value_wins_even_when_storage_keeps_the_last() {
+    fn first_header_value_survives_storage() {
         let mut headers = HeaderMap::new();
+        headers.append("webhook-id", "".parse().unwrap());
         headers.append("webhook-id", "first".parse().unwrap());
         headers.append("webhook-id", "last".parse().unwrap());
-        assert_eq!(delivery_digest(&headers), Some(crypto::fingerprint(b"webhook-id:first")));
+        assert_eq!(
+            delivery_digest(&headers),
+            Some(crypto::fingerprint(b"webhook-id:first"))
+        );
         assert_eq!(
             stored_delivery_digest(serialize_headers(&headers).as_bytes()),
+            delivery_digest(&headers)
+        );
+    }
+
+    #[test]
+    fn legacy_map_only_identifies_the_surviving_value() {
+        let legacy = br#"{"webhook-id":"last"}"#;
+        assert_eq!(
+            stored_delivery_digest(legacy),
             Some(crypto::fingerprint(b"webhook-id:last"))
         );
     }
@@ -241,7 +276,10 @@ mod tests {
         assert!(delivery_digest(&headers).is_some());
         headers.insert("webhook-id", "a".repeat(201).parse().unwrap());
         assert_eq!(delivery_digest(&headers), None);
-        headers.insert("webhook-id", axum::http::HeaderValue::from_bytes(b"\xff").unwrap());
+        headers.insert(
+            "webhook-id",
+            axum::http::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
         assert_eq!(delivery_digest(&headers), None);
     }
 }

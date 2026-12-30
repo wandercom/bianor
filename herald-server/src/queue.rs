@@ -71,7 +71,9 @@ pub async fn check_dedup(
     endpoint: &str,
     fp: &str,
 ) -> Result<bool, HeraldError> {
-    let exists: bool = conn.exists(dedup_key(customer_id, endpoint, fp, None)).await?;
+    let exists: bool = conn
+        .exists(dedup_key(customer_id, endpoint, fp, None))
+        .await?;
     Ok(exists)
 }
 
@@ -150,12 +152,13 @@ if ttl == 0 then
 elseif redis.call('TTL', legacy) == -1 then
     local pending = {}
     local scope = string.sub(legacy, #'dedup:' + 1)
+    local receipts = 'receipts:' .. scope
     local time = redis.call('TIME')
     local now = time[1] * 1000 + math.floor(time[2] / 1000)
-    for _, list in ipairs({queue, 'inflight:' .. scope, 'dead:' .. scope}) do
+    for _, list in ipairs({queue, 'inflight:' .. scope, 'dead:' .. scope, receipts}) do
         for offset = 0, redis.call('LLEN', list) - 1, 256 do
             for _, old_id in ipairs(redis.call('LRANGE', list, offset, offset + 255)) do
-                local key = 'meta:' .. old_id
+                local key = (list == receipts and 'receipt:' or 'meta:') .. old_id
                 local fp, received, headers = unpack(redis.call('HMGET', key, 'fingerprint', 'received_at', 'headers'))
                 if fp and redis.call('SISMEMBER', legacy, fp) == 1 then
                     local remaining = math.min(redis.call('PTTL', key), ttl * 1000)
@@ -173,6 +176,7 @@ elseif redis.call('TTL', legacy) == -1 then
                             local suffix = digest and digest ~= '' and ':id:' .. digest or ':body:' .. fp
                             redis.call('SET', legacy .. suffix, '1', 'PX', remaining, 'NX')
                             redis.call('SREM', legacy, fp)
+                            if list == receipts then redis.call('DEL', key) end
                         end
                     else
                         redis.call('SREM', legacy, fp)
@@ -182,9 +186,9 @@ elseif redis.call('TTL', legacy) == -1 then
         end
     end
     if next(pending) then return 'migration:' .. cjson.encode(pending) end
-    -- ACK left only body fingerprints. A TTL also marks migration complete,
-    -- so later traffic cannot restart the window or revisit the lists.
-    redis.call('EXPIRE', legacy, ttl)
+    -- Remaining hashes have no delivery ID or timestamp. Never renew them.
+    redis.call('UNLINK', legacy)
+    redis.call('UNLINK', receipts)
 end
 if ttl == 0 then
     first_field = 7
@@ -192,9 +196,6 @@ if ttl == 0 then
     -- stays invalid even if a later group has already come and gone.
     if redis.call('GET', marker .. ':generation') ~= ARGV[6] then return 'duplicate' end
 else
-    -- The first metadata pair is always the body fingerprint, even for IDs.
-    local fingerprint = ARGV[first_field + 1]
-    if marker == legacy .. ':body:' .. fingerprint and redis.call('SISMEMBER', legacy, fingerprint) == 1 then return 'duplicate' end
     if redis.call('EXISTS', marker) == 1 then return 'duplicate' end
 end
 if tonumber(redis.call('GET', rate) or '0') >= tonumber(daily) then return 'limited' end
@@ -220,11 +221,11 @@ fn migration_reply(result: &str, key: &[u8; 32]) -> Result<Option<String>, Heral
     let Some(json) = result.strip_prefix("migration:") else {
         return Ok(None);
     };
-    let mut receipts: HashMap<String, String> = serde_json::from_str(json)
-        .map_err(|e| HeraldError::Internal(e.to_string()))?;
+    let mut receipts: HashMap<String, String> =
+        serde_json::from_str(json).map_err(|e| HeraldError::Internal(e.to_string()))?;
     for envelope in receipts.values_mut() {
-        *envelope = crate::routes::ingest::legacy_delivery_digest(key, envelope)
-            .unwrap_or_default();
+        *envelope =
+            crate::routes::ingest::legacy_delivery_digest(key, envelope).unwrap_or_default();
     }
     serde_json::to_string(&receipts)
         .map(Some)
@@ -252,7 +253,6 @@ pub async fn enqueue(
     let nc = notify_channel(customer_id, &msg.endpoint);
 
     let fields: Vec<(&str, String)> = vec![
-        // ENQUEUE also uses this first pair for undated legacy receipts.
         ("fingerprint", msg.fingerprint.clone()),
         ("message_id", msg.message_id.clone()),
         ("endpoint", msg.endpoint.clone()),
@@ -371,15 +371,12 @@ pub async fn fetch(
         }
 
         let body_b64 = fields.get("body").cloned().unwrap_or_default();
-        let body =
-            base64::engine::general_purpose::STANDARD.decode(&body_b64)
-                .unwrap_or_default();
+        let body = base64::engine::general_purpose::STANDARD
+            .decode(&body_b64)
+            .unwrap_or_default();
 
         let headers = fields.get("headers").cloned().filter(|h| !h.is_empty());
-        let key_version = fields
-            .get("key_version")
-            .cloned()
-            .filter(|v| !v.is_empty());
+        let key_version = fields.get("key_version").cloned().filter(|v| !v.is_empty());
 
         let received_at: u128 = fields
             .get("received_at")
@@ -414,6 +411,29 @@ pub async fn fetch(
     Ok(messages)
 }
 
+// An old message may be acknowledged before this endpoint's first new ingest.
+// Keep only the fields needed for migration, with the original expiry.
+const ACK: &str = r#"
+local inflight, meta, visibility, legacy = unpack(KEYS)
+local id = ARGV[1]
+if redis.call('LREM', inflight, 1, id) == 0 then return 0 end
+redis.call('DEL', visibility)
+local ttl = redis.call('PTTL', meta)
+if ttl > 0 and redis.call('TTL', legacy) == -1 then
+    local fp, received, headers = unpack(redis.call('HMGET', meta, 'fingerprint', 'received_at', 'headers'))
+    if fp and received and redis.call('SISMEMBER', legacy, fp) == 1 then
+        local receipt = 'receipt:' .. id
+        local list = 'receipts:' .. string.sub(legacy, #'dedup:' + 1)
+        redis.call('HSET', receipt, 'fingerprint', fp, 'received_at', received, 'headers', headers or '')
+        redis.call('PEXPIRE', receipt, ttl)
+        redis.call('LPUSH', list, id)
+        if redis.call('PTTL', list) < ttl then redis.call('PEXPIRE', list, ttl) end
+    end
+end
+redis.call('DEL', meta)
+return 1
+"#;
+
 /// Acknowledge a message — remove from inflight, delete metadata.
 pub async fn ack(
     conn: &mut redis::aio::MultiplexedConnection,
@@ -425,13 +445,19 @@ pub async fn ack(
     let mk = meta_key(message_id);
     let vk = visibility_key(message_id);
 
-    let removed: u32 = conn.lrem(&ik, 1, message_id).await?;
-    if removed == 0 {
+    let removed: bool = redis::cmd("EVAL")
+        .arg(ACK)
+        .arg(4)
+        .arg(ik)
+        .arg(mk)
+        .arg(vk)
+        .arg(format!("dedup:{customer_id}:{endpoint}"))
+        .arg(message_id)
+        .query_async(conn)
+        .await?;
+    if !removed {
         return Ok(false);
     }
-
-    let _: () = conn.del(&vk).await?;
-    let _: () = conn.del(&mk).await?;
 
     tracing::info!(message_id = %message_id, "acknowledged");
     Ok(true)
@@ -607,10 +633,13 @@ mod tests {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
         let socket = dir.join("r.sock");
-        let _server = Server(Command::new("redis-server")
-            .current_dir(&dir)
-            .args(["--port", "0", "--save", "", "--unixsocket", "r.sock"])
-            .spawn().unwrap());
+        let _server = Server(
+            Command::new("redis-server")
+                .current_dir(&dir)
+                .args(["--port", "0", "--save", "", "--unixsocket", "r.sock"])
+                .spawn()
+                .unwrap(),
+        );
         for _ in 0..200 {
             if socket.exists() {
                 break;
@@ -620,7 +649,10 @@ mod tests {
         let run = |args: &[&str]| {
             let output = Command::new("redis-cli")
                 .current_dir(&dir)
-                .args(["-s", "r.sock", "--raw"]).args(args).output().unwrap();
+                .args(["-s", "r.sock", "--raw"])
+                .args(args)
+                .output()
+                .unwrap();
             assert!(output.status.success());
             String::from_utf8(output.stdout).unwrap().trim().to_owned()
         };
@@ -628,8 +660,19 @@ mod tests {
             let marker = format!("dedup:a:in:{kind}");
             let meta = format!("meta:{id}");
             let mut args = vec![
-                "EVAL", ENQUEUE, "5", &marker, "rate:a", "queue:a:in",
-                &meta, "dedup:a:in", ttl, "100", "100", "notify", id,
+                "EVAL",
+                ENQUEUE,
+                "5",
+                &marker,
+                "rate:a",
+                "queue:a:in",
+                &meta,
+                "dedup:a:in",
+                ttl,
+                "100",
+                "100",
+                "notify",
+                id,
             ];
             if ttl == "0" {
                 args.push(generation);
@@ -643,16 +686,28 @@ mod tests {
             }
             result
         };
-        let sequence = || run(&["GET", "admission:sequence"]).parse::<u64>().unwrap_or_default();
+        let sequence = || {
+            run(&["GET", "admission:sequence"])
+                .parse::<u64>()
+                .unwrap_or_default()
+        };
         let snapshot_at = |kind: &str, started: u64| {
             run(&[
-                "EVAL", BEGIN_ADMISSION, "1", &format!("dedup:a:in:{kind}:generation"),
-                &uuid::Uuid::new_v4().to_string(), &started.to_string(),
+                "EVAL",
+                BEGIN_ADMISSION,
+                "1",
+                &format!("dedup:a:in:{kind}:generation"),
+                &uuid::Uuid::new_v4().to_string(),
+                &started.to_string(),
             ])
         };
         let snapshot = |kind: &str| snapshot_at(kind, sequence());
         let admit = |id: &str, kind: &str, ttl: &str| {
-            let token = if ttl == "0" { snapshot(kind) } else { String::new() };
+            let token = if ttl == "0" {
+                snapshot(kind)
+            } else {
+                String::new()
+            };
             submit(id, kind, ttl, &token)
         };
         let send = |id: &str| admit(id, "id:one", "1");
@@ -731,10 +786,12 @@ mod tests {
         run(&["DEL", "queue:a:in", "rate:a"]);
         run(&["SADD", "dedup:a:in", "fp"]);
         run(&["LPUSH", "queue:a:in", "missing"]);
-        assert_eq!(admit("missing-copy", "body:fp", "86400"), "duplicate");
-        assert_eq!(run(&["GET", "rate:a"]), "");
-        assert!((1..=86400).contains(&run(&["TTL", "dedup:a:in"]).parse::<i64>().unwrap()));
-        run(&["EXPIRE", "dedup:a:in", "0"]);
+        assert_eq!(admit("missing-copy", "body:fp", "86400"), "queued");
+        assert_eq!(run(&["GET", "rate:a"]), "1");
+        assert_eq!(run(&["EXISTS", "dedup:a:in"]), "0");
+        assert_eq!(admit("missing-retry", "body:fp", "86400"), "duplicate");
+        run(&["EXPIRE", "dedup:a:in:body:fp", "0"]);
+        run(&["DEL", "rate:a"]);
         assert_eq!(admit("replacement", "body:fp", "86400"), "queued");
         assert_eq!(admit("replacement-copy", "body:fp", "86400"), "duplicate");
         assert_eq!(run(&["GET", "rate:a"]), "1");
@@ -746,7 +803,14 @@ mod tests {
         run(&["LPUSH", "queue:a:in", "expired"]);
         // A longer former retention policy may leave metadata past today's cutoff.
         let old_time = (now_nanos() - 30 * 86400 * 1_000_000_000u128).to_string();
-        run(&["HSET", "meta:stale", "fingerprint", "fp", "received_at", &old_time]);
+        run(&[
+            "HSET",
+            "meta:stale",
+            "fingerprint",
+            "fp",
+            "received_at",
+            &old_time,
+        ]);
         run(&["EXPIRE", "meta:stale", "86400"]);
         run(&["LPUSH", "queue:a:in", "stale"]);
         assert_eq!(admit("fresh", "body:fp", "604800"), "queued");
@@ -777,8 +841,18 @@ mod tests {
         let encrypted = crate::crypto::encrypt(&[7; 32], br#"{"webhook-id":"42"}"#).unwrap();
         let envelope = base64::engine::general_purpose::STANDARD.encode(encrypted);
         run(&["SADD", "dedup:a:in", "fp"]);
-        run(&["HSET", "meta:original", "fingerprint", "fp", "headers", &envelope,
-            "received_at", &now_nanos().to_string(), "body", "yes"]);
+        run(&[
+            "HSET",
+            "meta:original",
+            "fingerprint",
+            "fp",
+            "headers",
+            &envelope,
+            "received_at",
+            &now_nanos().to_string(),
+            "body",
+            "yes",
+        ]);
         run(&["EXPIRE", "meta:original", "3600"]);
         run(&["LPUSH", "queue:a:in", "original"]);
         run(&["SET", "rate:a", "1", "EX", "86400"]);
@@ -797,17 +871,45 @@ mod tests {
         assert_eq!(admit("single", "id:first", "86400"), "duplicate");
         assert_eq!(run(&["GET", "rate:a"]), "2");
         assert_eq!(run(&["LLEN", "queue:a:in"]), "2");
-        assert!((3601..=86400).contains(&run(&["TTL", "dedup:a:in:id:first"]).parse::<i64>().unwrap()));
+        assert!(
+            (3601..=86400).contains(&run(&["TTL", "dedup:a:in:id:first"]).parse::<i64>().unwrap())
+        );
         assert!((1..=3600).contains(&run(&["TTL", &old_marker]).parse::<i64>().unwrap()));
         assert_eq!(admit("other-id", "id:other", "86400"), "queued");
 
-        // An undated ACK keeps its body protection for one window only.
-        run(&["DEL", "queue:a:in", migrated]);
-        run(&["SADD", "dedup:a:in", "fp", "other"]);
+        // ACK before the first new enqueue must preserve the old receipt's deadline.
+        run(&["DEL", "queue:a:in", migrated, &old_marker]);
+        run(&["SADD", "dedup:a:in", "fp"]);
+        run(&["LPUSH", "inflight:a:in", "original"]);
+        assert_eq!(
+            run(&[
+                "EVAL",
+                ACK,
+                "4",
+                "inflight:a:in",
+                "meta:original",
+                "visibility:original",
+                "dedup:a:in",
+                "original"
+            ]),
+            "1"
+        );
+        assert_eq!(run(&["EXISTS", "meta:original"]), "0");
+        assert_eq!(run(&["HEXISTS", "receipt:original", "body"]), "0");
         run(&["SET", "rate:a", "1", "EX", "60"]);
-        assert_eq!(admit("ack-retry", "body:fp", "1"), "duplicate");
-        let remaining = run(&["PTTL", "dedup:a:in"]).parse::<i64>().unwrap();
-        assert!((1..=1000).contains(&remaining));
+        assert_eq!(admit("ack-id-retry", &kind, "86400"), "duplicate");
+        assert_eq!(run(&["GET", "rate:a"]), "1");
+        assert!((1..=3600).contains(&run(&["TTL", &old_marker]).parse::<i64>().unwrap()));
+        assert_eq!(run(&["EXISTS", "receipt:original", "receipts:a:in"]), "0");
+
+        // An undated set cannot restart retention on the first request.
+        run(&["SADD", "dedup:a:in", "fp", "other"]);
+        assert_eq!(admit("ack-retry", "body:fp", "1"), "queued");
+        assert_eq!(admit("ack-retry-copy", "body:fp", "1"), "duplicate");
+        assert_eq!(run(&["RPOP", "queue:a:in"]), "ack-retry");
+        assert_eq!(run(&["GET", "rate:a"]), "2");
+        assert_eq!(run(&["EXISTS", "dedup:a:in"]), "0");
+        run(&["SET", "rate:a", "1", "EX", "60"]);
         assert_eq!(admit("ack-first", "id:retry", "604800"), "queued");
         assert_eq!(admit("ack-second", "id:another", "604800"), "queued");
         assert_eq!(admit("ack-copy", "id:retry", "604800"), "duplicate");
@@ -815,14 +917,31 @@ mod tests {
         assert_eq!(run(&["RPOP", "queue:a:in"]), "ack-first");
         assert_eq!(run(&["RPOP", "queue:a:in"]), "ack-second");
         assert_eq!(run(&["LLEN", "queue:a:in"]), "0");
-        assert_eq!(run(&[
-            "EVAL", ENQUEUE, "5", "dedup:a:in:body:new", "rate:a", "queue:a:in",
-            "meta:unrelated", "dedup:a:in", "30", "100", "100", "notify",
-            "unrelated", "fingerprint", "new", "body", "no",
-        ]), "queued");
+        assert_eq!(
+            run(&[
+                "EVAL",
+                ENQUEUE,
+                "5",
+                "dedup:a:in:body:new",
+                "rate:a",
+                "queue:a:in",
+                "meta:unrelated",
+                "dedup:a:in",
+                "30",
+                "100",
+                "100",
+                "notify",
+                "unrelated",
+                "fingerprint",
+                "new",
+                "body",
+                "no",
+            ]),
+            "queued"
+        );
         assert_eq!(run(&["RPOP", "queue:a:in"]), "unrelated");
         assert_eq!(run(&["GET", "rate:a"]), "4");
-        assert!((1..=remaining).contains(&run(&["PTTL", "dedup:a:in"]).parse::<i64>().unwrap()));
+        assert_eq!(run(&["EXISTS", "dedup:a:in"]), "0");
         std::thread::sleep(Duration::from_millis(1100));
         assert_eq!(run(&["EXISTS", "dedup:a:in"]), "0");
         assert_eq!(run(&["EXISTS", "dedup:a:in:body:new"]), "1");
@@ -838,7 +957,7 @@ mod tests {
         run(&["EXPIRE", migrated, "0"]);
         assert_eq!(admit("old-ack-new", "body:fp", "30"), "queued");
 
-        // After the legacy window, distinct IDs with identical bodies are independent.
+        // After migration, distinct IDs with identical bodies are independent.
         run(&["DEL", "queue:a:in", migrated]);
         run(&["SET", "rate:a", "1", "EX", "86400"]);
         for kind in ["id:first-new", "id:second-new"] {
@@ -857,13 +976,10 @@ mod tests {
         assert!((1..=86400).contains(&run(&["TTL", migrated]).parse::<i64>().unwrap()));
         run(&["DEL", migrated]);
 
-        // Even with empty lists, the set gets a full window independent of rate.
+        // An empty queue and an undated set give no evidence of a live receipt.
         run(&["DEL", "queue:a:in", "rate:a"]);
         run(&["SADD", "dedup:a:in", "fp"]);
-        assert_eq!(admit("undated-retry", "body:fp", "604800"), "duplicate");
         assert_eq!(run(&["GET", "rate:a"]), "");
-        assert!((604790..=604800).contains(&run(&["TTL", "dedup:a:in"]).parse::<i64>().unwrap()));
-        run(&["EXPIRE", "dedup:a:in", "0"]);
         assert_eq!(admit("undated", "body:fp", "604800"), "queued");
         assert_eq!(admit("undated-copy", "body:fp", "604800"), "duplicate");
         assert_eq!(run(&["GET", "rate:a"]), "1");
@@ -879,7 +995,10 @@ mod tests {
         assert_eq!(admit("ack-copy-body", "body:fp", "604800"), "duplicate");
         assert_eq!(run(&["GET", "rate:a"]), "2");
         assert_eq!(run(&["LLEN", "queue:a:in"]), "0");
-        assert_eq!(run(&["EXISTS", "meta:ack-copy-id", "meta:ack-copy-body"]), "0");
+        assert_eq!(
+            run(&["EXISTS", "meta:ack-copy-id", "meta:ack-copy-body"]),
+            "0"
+        );
         let receipt = "dedup:a:in:id:lost";
         assert!((1..=604800).contains(&run(&["TTL", receipt]).parse::<i64>().unwrap()));
         run(&["EXPIRE", receipt, "10"]);
@@ -927,6 +1046,9 @@ mod tests {
         assert_ne!(marker, dedup_key("b", "in", "yes", Some("one")));
         assert_ne!(marker, dedup_key("a", "out", "yes", Some("one")));
         assert_ne!(marker, dedup_key("a", "in", "one", None));
-        assert_ne!(dedup_key("a", "in", "yes", None), dedup_key("a", "in", "no", None));
+        assert_ne!(
+            dedup_key("a", "in", "yes", None),
+            dedup_key("a", "in", "no", None)
+        );
     }
 }
