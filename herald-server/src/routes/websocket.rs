@@ -4,6 +4,7 @@ use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use base64::Engine as _;
+use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
@@ -144,8 +145,22 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, endpoint_name: St
                 };
 
                 for msg in messages {
+                    // queue::fetch returns empty bytes for both invalid Base64 and
+                    // an empty payload. Only the latter is stored as an empty string.
+                    let stored_body: Option<String> = if msg.encryption == "none" && msg.body.is_empty() {
+                        match conn.hget(format!("meta:{}", msg.message_id), "body").await {
+                            Ok(value) => value,
+                            Err(e) => {
+                                tracing::error!(error = %e, "failed to verify empty WebSocket body");
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let Some(body_b64) = encode_body(
                         &state.config.service_encryption_key, &msg.encryption, &msg.body,
+                        stored_body.as_deref(),
                     ) else {
                         continue;
                     };
@@ -186,8 +201,8 @@ async fn authenticate(
 
     match auth_result {
         Ok(Some(Ok(WsMessage::Text(text)))) => {
-            let msg: ClientMessage =
-                serde_json::from_str(&text).map_err(|_| "expected JSON auth message".to_string())?;
+            let msg: ClientMessage = serde_json::from_str(&text)
+                .map_err(|_| "expected JSON auth message".to_string())?;
 
             match msg {
                 ClientMessage::Auth { api_key } => {
@@ -221,7 +236,9 @@ async fn handle_client_message(
                 Err(e) => {
                     let _ = send_json(
                         socket,
-                        &ServerMessage::Error { reason: e.to_string() },
+                        &ServerMessage::Error {
+                            reason: e.to_string(),
+                        },
                     )
                     .await;
                     return;
@@ -260,7 +277,9 @@ async fn handle_client_message(
                 Err(e) => {
                     let _ = send_json(
                         socket,
-                        &ServerMessage::Error { reason: e.to_string() },
+                        &ServerMessage::Error {
+                            reason: e.to_string(),
+                        },
                     )
                     .await;
                     return;
@@ -283,7 +302,9 @@ async fn handle_client_message(
                 Err(e) => {
                     let _ = send_json(
                         socket,
-                        &ServerMessage::Error { reason: e.to_string() },
+                        &ServerMessage::Error {
+                            reason: e.to_string(),
+                        },
                     )
                     .await;
                     return;
@@ -303,8 +324,17 @@ async fn handle_client_message(
     }
 }
 
-fn encode_body(key: &[u8; 32], encryption: &str, body: &[u8]) -> Option<String> {
+fn encode_body(
+    key: &[u8; 32],
+    encryption: &str,
+    body: &[u8],
+    stored_body: Option<&str>,
+) -> Option<String> {
     if encryption == "none" {
+        if body.is_empty() && stored_body != Some("") {
+            tracing::error!("invalid or missing plaintext WebSocket body");
+            return None;
+        }
         return Some(base64::engine::general_purpose::STANDARD.encode(body));
     }
 
@@ -322,10 +352,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn malformed_plaintext_is_not_delivered_as_empty() {
+        let stored = "!!!";
+        // Mirror queue::fetch's fallback on invalid Base64.
+        let body = base64::engine::general_purpose::STANDARD
+            .decode(stored)
+            .unwrap_or_default();
+        assert!(encode_body(&[7; 32], "none", &body, Some(stored)).is_none());
+    }
+
+    #[test]
+    fn empty_plaintext_requires_an_explicit_empty_body() {
+        assert_eq!(
+            encode_body(&[7; 32], "none", b"", Some("")).as_deref(),
+            Some("")
+        );
+        assert!(encode_body(&[7; 32], "none", b"", None).is_none());
+    }
+
+    #[test]
     fn unencrypted_body_preserves_exact_bytes() {
         let body = b"\x00\xffhello\r\n";
         assert_eq!(
-            encode_body(&[7; 32], "none", body).unwrap(),
+            encode_body(&[7; 32], "none", body, None).unwrap(),
             base64::engine::general_purpose::STANDARD.encode(body)
         );
     }
@@ -334,7 +383,10 @@ mod tests {
     fn service_body_is_decrypted_before_encoding() {
         let key = [7; 32];
         let body = crypto::encrypt(&key, b"hello").unwrap();
-        assert_eq!(encode_body(&key, "service", &body).unwrap(), "aGVsbG8=");
+        assert_eq!(
+            encode_body(&key, "service", &body, None).unwrap(),
+            "aGVsbG8="
+        );
     }
 
     #[test]
@@ -342,7 +394,7 @@ mod tests {
         let key = [7; 32];
         let mut body = crypto::encrypt(&key, b"hello").unwrap();
         *body.last_mut().unwrap() ^= 1;
-        assert!(encode_body(&key, "service", &body).is_none());
+        assert!(encode_body(&key, "service", &body, None).is_none());
     }
 
     #[test]
@@ -359,10 +411,9 @@ mod tests {
 
     #[test]
     fn test_nack_disposition_dlq_parses() {
-        let msg: ClientMessage = serde_json::from_str(
-            r#"{"type":"nack","message_id":"msg_x","disposition":"dlq"}"#,
-        )
-        .unwrap();
+        let msg: ClientMessage =
+            serde_json::from_str(r#"{"type":"nack","message_id":"msg_x","disposition":"dlq"}"#)
+                .unwrap();
         match msg {
             ClientMessage::Nack { disposition, .. } => {
                 assert_eq!(disposition, NackDisposition::Dlq);
