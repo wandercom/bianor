@@ -19,7 +19,7 @@ PILOT = {
 
 def instant(value: Any) -> datetime:
     if not isinstance(value, str) or not re.fullmatch(
-        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z", value
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z", value, re.ASCII
     ):
         raise ValueError("invalid supplied observation timestamp")
     # Python 3.9's fromisoformat rejects Z and some fractional widths.
