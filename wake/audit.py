@@ -263,7 +263,7 @@ class Record:
                 "holder": None if req["state"] == lifecycle.UNCLAIMED
                 else full_name(lifecycle.holder(req), place),
                 "sent_at": req["created"],
-                "late": waiting and now > clock.parse(req["ack_by"])}
+                "late": waiting and clock.order_key(now) > clock.order_key(clock.parse(req["ack_by"]))}
 
     def rows(self, now, since=None, bot=None):
         """One row for each thread, newest first; with ``bot``, those it sent or was given."""
@@ -277,7 +277,8 @@ class Record:
             if ((bot is None or bot == row["from"] or bot in given)
                     and _since(row["sent_at"], since)):
                 found.append(row)
-        return sorted(found, key=lambda r: (clock.parse(r["sent_at"]), r["message"]), reverse=True)
+        return sorted(found, key=lambda r: (clock.order_key(clock.parse(r["sent_at"])), r["message"]),
+                      reverse=True)
 
     def steps(self, thread):
         """What happened in one thread, in order. A bot's own words are left out and marked."""
