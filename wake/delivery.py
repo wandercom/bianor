@@ -1,4 +1,5 @@
 """Getting a request into a session: ``wait`` (listener) and ``tick`` (command)."""
+import io
 import secrets
 import time
 from contextlib import contextmanager
@@ -61,6 +62,11 @@ def wait(store, bot, timeout, out, program):
 
 
 def _write_all(out, payload):
+    if isinstance(out, io.BufferedWriter):
+        # Keep the payload out of Python's shutdown flush. Retrying a blocked
+        # flush there would replace the CLI's failure status with exit 120.
+        out.flush()
+        out = out.raw
     remaining = memoryview(payload)
     while remaining:
         written = out.write(remaining)

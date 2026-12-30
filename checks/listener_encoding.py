@@ -31,12 +31,19 @@ class ListenerEncoding(unittest.TestCase):
                 _write_all(out, payload)
 
     def test_listener_pipe(self):
+        self.check_listener_pipe("-Bu")
+
+    def test_buffered_listener_pipe(self):
+        self.check_listener_pipe("-B")
+
+    def check_listener_pipe(self, flags):
         with tempfile.TemporaryDirectory() as root:
             def run(*args, code=0, stdout=subprocess.PIPE):
                 result = subprocess.run(
-                    [sys.executable, "-Bu", str(CLI), "--root", root, *args],
+                    [sys.executable, flags, str(CLI), "--root", root, *args],
                     stdout=stdout, stderr=subprocess.PIPE, timeout=10,
-                    env=dict(os.environ, BIANOR_WAKE_NOW="2030-01-01T00:00:00Z"))
+                    env=dict(os.environ, PYTHONUNBUFFERED="",
+                             BIANOR_WAKE_NOW="2030-01-01T00:00:00Z"))
                 self.assertEqual(result.returncode, code, result.stderr)
                 return result.stdout
 
@@ -69,7 +76,7 @@ class ListenerEncoding(unittest.TestCase):
                 from wake import clock
                 from wake.text import render
             expected = render(state["requests"][-1], "b", clock.parse("2030-01-01T00:00:00Z"),
-                              str(CLI), os.path.realpath(root))
+                              str(CLI), root)
             output = run(*wait)
             self.assertIn("\n\n東京\n".encode("utf-8"), output)
             self.assertEqual(output, expected.encode("utf-8"))
