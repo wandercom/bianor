@@ -22,7 +22,9 @@ def instant(value: Any) -> datetime:
         r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z", value
     ):
         raise ValueError("invalid supplied observation timestamp")
-    return datetime.fromisoformat(value)
+    # Python 3.9 needs a numeric UTC offset and three or six fractional digits.
+    seconds, _, fraction = value[:-1].partition(".")
+    return datetime.fromisoformat(f"{seconds}.{fraction.ljust(6, '0')}+00:00")
 
 
 def correlate(value: Any) -> dict:
