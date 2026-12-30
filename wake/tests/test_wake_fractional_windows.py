@@ -10,7 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
-from wake import audit, cli
+from wake import audit, cli, clock, envelope, exchange, lifecycle
 
 SENT = "2032-05-31T23:59:59Z"
 MIDNIGHT = "2032-06-01T00:00:00"
@@ -93,3 +93,24 @@ class FractionalWindows(unittest.TestCase):
         for seed, fraction in enumerate(fractions):
             with self.subTest(seed=seed), tempfile.TemporaryDirectory() as home:
                 self.trace(Path(home), seed, MIDNIGHT + fraction + "Z")
+
+    def test_fractional_request_at_wire_limit(self):
+        data = {"node": "east", "peers": ["west"], "requests": []}
+        to = ["Lark@west"]
+        rid = "r-0123456789"
+        stamp = MIDNIGHT + ".1234567Z"
+        empty = envelope.request("east", "west", rid, 1, "Lark", envelope.LONGEST_TIME,
+                                 "Finch", "Borrow map", "", envelope.LONGEST_TIME)
+        body = "x" * (envelope.MAX_BYTES - len(envelope.encode(empty)))
+        self.assertTrue(exchange.request_fits(data, to, "Finch", "Borrow map", body))
+        self.assertFalse(exchange.request_fits(data, to, "Finch", "Borrow map", body + "x"))
+
+        with patch.dict(os.environ, BIANOR_WAKE_NOW=stamp):
+            now = clock.now()
+            req, events = lifecycle.new_request(
+                rid, None, "Finch", to, "Borrow map", body, 60, None, now)
+            data["requests"].append(req)
+            outgoing, = exchange.due(data, now)
+        self.assertEqual(events[0]["at"], stamp)
+        self.assertEqual(len(envelope.encode(outgoing)), envelope.MAX_BYTES)
+        self.assertEqual(outgoing["at"], MIDNIGHT + ".123456Z")
