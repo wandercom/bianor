@@ -169,7 +169,7 @@ async fn clean_close_reconnects_after_five_seconds() {
         let _next = authenticate(&listener, json!({"type":"auth_ok"})).await;
         let elapsed = start.elapsed();
         assert!(
-            (Duration::from_millis(4900)..Duration::from_millis(5800)).contains(&elapsed),
+            (Duration::from_millis(4900)..Duration::from_millis(5300)).contains(&elapsed),
             "reconnected after {elapsed:?}"
         );
     };
