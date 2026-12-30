@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::Arc;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -37,85 +38,133 @@ pub async fn run(config: &Config, client: &HeraldClient) -> Result<(), CliError>
         "starting poll loop"
     );
 
-    let mut endpoints = config.handlers.iter().collect();
-    loop {
-        for ((endpoint, handler_config), permit) in poll_cycle(&mut endpoints, &semaphore) {
+    poll_loop(
+        config.handlers.iter().collect::<VecDeque<_>>(),
+        semaphore,
+        |(endpoint, handler_config)| async move {
             let messages = match client.poll(endpoint, 1, 300).await {
                 Ok(msgs) => msgs,
                 Err(e) => {
                     tracing::error!(endpoint = %endpoint, error = %e, "poll failed");
-                    drop(permit);
-                    continue;
+                    return None;
                 }
             };
 
-            for msg in messages {
-                let handler_cfg = handler_config.clone();
-                let client_base = client.base_url().to_string();
-                let client_key = client.api_key().to_string();
-                let endpoint = endpoint.clone();
-                let permit = permit;
+            let msg = messages.into_iter().next()?;
+            let handler_cfg = handler_config.clone();
+            let client_base = client.base_url().to_string();
+            let client_key = client.api_key().to_string();
+            let endpoint = endpoint.clone();
+            Some(async move {
+                let result = handler::run_handler(&handler_cfg, &msg).await;
+                let ack_client = HeraldClient::new(&client_base, &client_key);
 
-                tokio::spawn(async move {
-                    let result = handler::run_handler(&handler_cfg, &msg).await;
-                    let ack_client = HeraldClient::new(&client_base, &client_key);
-
-                    match result {
-                        Ok(hr) if hr.success => {
-                            if let Err(e) = ack_client.ack(&endpoint, &msg.message_id).await {
-                                tracing::error!(
-                                    message_id = %msg.message_id,
-                                    error = %e,
-                                    "ACK failed"
-                                );
-                            } else {
-                                tracing::info!(message_id = %msg.message_id, "ACKed");
-                            }
-                        }
-                        Ok(hr) => {
-                            let permanent = hr.permanent_failure;
-                            if let Err(e) =
-                                ack_client.nack(&endpoint, &msg.message_id, permanent).await
-                            {
-                                tracing::error!(
-                                    message_id = %msg.message_id,
-                                    error = %e,
-                                    "NACK failed"
-                                );
-                            } else {
-                                tracing::warn!(
-                                    message_id = %msg.message_id,
-                                    permanent,
-                                    "NACKed"
-                                );
-                            }
-                        }
-                        Err(e) => {
+                match result {
+                    Ok(hr) if hr.success => {
+                        if let Err(e) = ack_client.ack(&endpoint, &msg.message_id).await {
                             tracing::error!(
                                 message_id = %msg.message_id,
                                 error = %e,
-                                "handler error"
+                                "ACK failed"
                             );
-                            let permanent = handler_cfg.on_failure == FailureAction::NackPermanent;
-                            let _ = ack_client.nack(&endpoint, &msg.message_id, permanent).await;
+                        } else {
+                            tracing::info!(message_id = %msg.message_id, "ACKed");
                         }
                     }
+                    Ok(hr) => {
+                        let permanent = hr.permanent_failure;
+                        if let Err(e) = ack_client.nack(&endpoint, &msg.message_id, permanent).await
+                        {
+                            tracing::error!(
+                                message_id = %msg.message_id,
+                                error = %e,
+                                "NACK failed"
+                            );
+                        } else {
+                            tracing::warn!(
+                                message_id = %msg.message_id,
+                                permanent,
+                                "NACKed"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            message_id = %msg.message_id,
+                            error = %e,
+                            "handler error"
+                        );
+                        let permanent = handler_cfg.on_failure == FailureAction::NackPermanent;
+                        let _ = ack_client.nack(&endpoint, &msg.message_id, permanent).await;
+                    }
+                }
+            })
+        },
+        || tokio::time::sleep(poll_interval),
+    )
+    .await
+}
 
+async fn poll_loop<T, P, H, S>(
+    mut endpoints: VecDeque<T>,
+    semaphore: Arc<Semaphore>,
+    mut poll: impl FnMut(T) -> P,
+    mut pause: impl FnMut() -> S,
+) -> Result<(), CliError>
+where
+    T: Copy,
+    P: Future<Output = Option<H>>,
+    H: Future<Output = ()> + Send + 'static,
+    S: Future<Output = ()>,
+{
+    loop {
+        for (endpoint, permit) in poll_cycle(&mut endpoints, &semaphore) {
+            if let Some(handler) = poll(endpoint).await {
+                tokio::spawn(async move {
+                    handler.await;
                     drop(permit);
                 });
-
-                // Only one permit was acquired above; break to re-check on next cycle
-                break;
             }
         }
-
-        tokio::time::sleep(poll_interval).await;
+        pause().await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn poll_loop_preserves_turns_and_holds_capacity_during_dispatch() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut pending = true;
+        let polling = poll_loop(
+            VecDeque::from(["busy", "occasional"]),
+            semaphore.clone(),
+            |endpoint| {
+                let has_message = endpoint == "busy" || std::mem::take(&mut pending);
+                let tx = tx.clone();
+                let capacity = semaphore.clone();
+                std::future::ready(has_message.then_some(async move {
+                    tx.send((endpoint, capacity.available_permits())).unwrap();
+                }))
+            },
+            tokio::task::yield_now,
+        );
+        tokio::pin!(polling);
+
+        // Drive one cycle at a time. Once the lone message is gone, the
+        // empty queue must let the busy endpoint run in the same cycle.
+        for expected in ["busy", "occasional", "busy", "busy"] {
+            assert!(futures_util::poll!(&mut polling).is_pending());
+            assert_eq!(semaphore.available_permits(), 0);
+            assert!(futures_util::poll!(&mut polling).is_pending());
+            assert_eq!(rx.recv().await, Some((expected, 0)));
+            drop(semaphore.acquire().await.unwrap());
+            assert!(rx.is_empty());
+        }
+    }
 
     #[test]
     fn busy_endpoints_alternate_even_after_a_saturated_cycle() {
