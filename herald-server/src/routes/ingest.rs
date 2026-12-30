@@ -77,6 +77,9 @@ pub async fn ingest_webhook(
 
     // Encrypt headers (always service key — headers may contain auth tokens)
     let headers_json = serialize_headers(&headers);
+    // The old JSON map retained only the last printable value per name.
+    let stored = stored_delivery_digest(headers_json.as_bytes());
+    let legacy_alias = (stored != delivery).then_some(stored.as_deref());
     let encrypted_headers =
         crypto::encrypt(&state.config.service_encryption_key, headers_json.as_bytes())?;
     let headers_b64 =
@@ -101,6 +104,7 @@ pub async fn ingest_webhook(
         &customer_id,
         &msg,
         delivery.as_deref(),
+        legacy_alias,
         started,
         &state.config.service_encryption_key,
         retention_secs,
@@ -157,8 +161,12 @@ fn delivery_digest(headers: &HeaderMap) -> Option<String> {
 pub(crate) fn legacy_delivery_digest(key: &[u8; 32], envelope: &str) -> Option<String> {
     let encrypted = base64::engine::general_purpose::STANDARD.decode(envelope).ok()?;
     let plaintext = crypto::decrypt(key, &encrypted).ok()?;
+    stored_delivery_digest(&plaintext)
+}
+
+fn stored_delivery_digest(plaintext: &[u8]) -> Option<String> {
     let values: std::collections::HashMap<String, String> =
-        serde_json::from_slice(&plaintext).ok()?;
+        serde_json::from_slice(plaintext).ok()?;
     let mut headers = HeaderMap::new();
     for (name, value) in values {
         let name = axum::http::HeaderName::from_bytes(name.as_bytes()).ok()?;
@@ -215,6 +223,18 @@ mod tests {
         assert_ne!(delivery_digest(&headers).unwrap(), second);
         headers.insert("X-GitHub-Delivery", "one".parse().unwrap());
         assert_eq!(delivery_digest(&headers).unwrap(), crypto::fingerprint(b"x-github-delivery:one"));
+    }
+
+    #[test]
+    fn repeated_header_retains_both_retry_identities() {
+        let mut headers = HeaderMap::new();
+        headers.append("webhook-id", "first".parse().unwrap());
+        headers.append("webhook-id", "last".parse().unwrap());
+        assert_eq!(delivery_digest(&headers), Some(crypto::fingerprint(b"webhook-id:first")));
+        assert_eq!(
+            stored_delivery_digest(serialize_headers(&headers).as_bytes()),
+            Some(crypto::fingerprint(b"webhook-id:last"))
+        );
     }
 
     #[test]

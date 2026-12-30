@@ -129,3 +129,11 @@ fn contains_declaration(text: &str, sym: &str) -> bool {
         || text.contains(&format!("impl<{}> ", sym))
         || text.contains(&format!("impl {}<", sym))
 }
+
+#[test]
+fn retry_identity_uses_the_same_map_as_legacy_storage() {
+    let source = source_text();
+    let ingest = source.split_once("let headers_json = serialize_headers(&headers);").unwrap().1;
+    let before_enqueue = ingest.split_once("queue::enqueue(").unwrap().0;
+    assert!(before_enqueue.contains("stored_delivery_digest(headers_json.as_bytes())"));
+}

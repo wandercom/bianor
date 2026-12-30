@@ -171,7 +171,7 @@ elseif redis.call('EXISTS', legacy) == 1 then
                         else
                             local digest = identities[old_id]
                             local suffix = digest and digest ~= '' and ':id:' .. digest or ':body:' .. fp
-                            redis.call('SET', legacy .. suffix, '1', 'PX', remaining, 'NX')
+                            redis.call('SET', legacy .. suffix, 'legacy', 'PX', remaining, 'NX')
                             redis.call('SREM', legacy, fp)
                         end
                     else
@@ -193,6 +193,16 @@ if ttl == 0 then
     if redis.call('GET', marker .. ':generation') ~= ARGV[6] then return 'duplicate' end
 else
     if redis.call('EXISTS', marker) == 1 then return 'duplicate' end
+    -- Only a migrated receipt can match the old serializer's identity.
+    -- Bind the first value for subsequent retries without extending expiry.
+    local alias = KEYS[6]
+    if alias and redis.call('GET', alias) == 'legacy' then
+        local remaining = redis.call('PTTL', alias)
+        if remaining > 0 then
+            redis.call('SET', marker, '1', 'PX', remaining)
+        end
+        return 'duplicate'
+    end
 end
 if tonumber(redis.call('GET', rate) or '0') >= tonumber(daily) then return 'limited' end
 if redis.call('LLEN', queue) >= tonumber(capacity) then return 'full' end
@@ -234,6 +244,8 @@ pub async fn enqueue(
     customer_id: &str,
     msg: &Message,
     delivery: Option<&str>,
+    // Outer None means no alternate key. Inner None selects the body key.
+    legacy_alias: Option<Option<&str>>,
     started: u64,
     service_key: &[u8; 32],
     retention_secs: u64,
@@ -280,13 +292,16 @@ pub async fn enqueue(
     let result = loop {
         let mut cmd = redis::cmd("EVAL");
         cmd.arg(ENQUEUE)
-            .arg(5)
+            .arg(if legacy_alias.is_some() { 6 } else { 5 })
             .arg(&dk)
             .arg(rate_key(customer_id))
             .arg(&qk)
             .arg(&mk)
-            .arg(format!("dedup:{customer_id}:{}", msg.endpoint))
-            .arg(retention_secs)
+            .arg(format!("dedup:{customer_id}:{}", msg.endpoint));
+        if let Some(alias) = legacy_alias {
+            cmd.arg(dedup_key(customer_id, &msg.endpoint, &msg.fingerprint, alias));
+        }
+        cmd.arg(retention_secs)
             .arg(limits.max_messages_per_day)
             .arg(limits.max_queue_depth)
             .arg(&nc)
@@ -784,6 +799,16 @@ mod tests {
         assert_eq!(run(&["GET", "rate:a"]), "1");
         let old_marker = format!("dedup:a:in:{kind}");
         assert!((1..=3600).contains(&run(&["TTL", &old_marker]).parse::<i64>().unwrap()));
+        // A retry sends two values. Only the last survived in the old map.
+        assert_eq!(run(&[
+            "EVAL", ENQUEUE, "6", "dedup:a:in:id:first", "rate:a", "queue:a:in",
+            "meta:repeated", "dedup:a:in", &old_marker, "86400", "100", "100",
+            "notify", "repeated", "fingerprint", "fp", "body", "yes",
+        ]), "duplicate");
+        assert_eq!(admit("single", "id:first", "86400"), "duplicate");
+        assert_eq!(run(&["GET", "rate:a"]), "1");
+        assert_eq!(run(&["LLEN", "queue:a:in"]), "1");
+        assert!((1..=3600).contains(&run(&["TTL", "dedup:a:in:id:first"]).parse::<i64>().unwrap()));
         assert_eq!(admit("other-id", "id:other", "86400"), "queued");
 
         // An expired legacy ACK and unrelated recent traffic share an account.

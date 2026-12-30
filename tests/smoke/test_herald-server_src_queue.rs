@@ -166,3 +166,12 @@ fn migration_does_not_date_receipts_from_account_activity() {
     assert!(!cleanup.contains("rate"));
     assert!(!cleanup.contains("redis.call("));
 }
+
+#[test]
+fn legacy_retry_is_checked_before_charging() {
+    let source = source_text();
+    let script = source.split_once("const ENQUEUE: &str = r#\"").unwrap().1;
+    let before_charge = script.split_once("redis.call('INCR', rate)").unwrap().0;
+    assert!(before_charge.contains("redis.call('GET', alias) == 'legacy'"));
+    assert!(before_charge.contains("redis.call('PTTL', alias)"));
+}
