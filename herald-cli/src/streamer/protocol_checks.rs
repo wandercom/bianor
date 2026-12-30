@@ -1,7 +1,8 @@
 use super::*;
 use crate::config::Handler;
 use serde_json::{json, Value};
-use std::time::{Duration, Instant};
+use std::cell::RefCell;
+use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tokio_tungstenite::{accept_async, WebSocketStream};
@@ -11,7 +12,28 @@ const KEY: &str = "fictional-stream-key";
 
 // Handler templates don't expose deliver_count. Observe it only in the scoped stream.
 tokio::task_local! {
-    pub(super) static CHECK_DELIVERY: fn(&QueueMessage);
+    static OBSERVED: RefCell<Vec<(QueueMessage, Outcome)>>;
+}
+
+#[derive(Debug, PartialEq, Copy, Clone)]
+enum Outcome {
+    Success,
+    Nonzero,
+    SpawnError,
+}
+
+pub(super) fn observe(msg: &QueueMessage, result: &Result<handler::HandlerResult, CliError>) {
+    let _ = OBSERVED.try_with(|observed| {
+        let outcome = match result {
+            Ok(hr) if hr.success => Outcome::Success,
+            Ok(_) => Outcome::Nonzero,
+            Err(CliError::Handler(reason)) if reason.starts_with("failed to spawn") => {
+                Outcome::SpawnError
+            }
+            Err(error) => panic!("unexpected handler error: {error}"),
+        };
+        observed.borrow_mut().push((msg.clone(), outcome));
+    });
 }
 
 async fn receive(peer: &mut Peer) -> Value {
@@ -49,7 +71,7 @@ fn handler(command: &str, policy: FailureAction) -> Handler {
 async fn session(
     handler: Handler,
     reply: Value,
-    deliveries: &[(&str, u32, Value)],
+    deliveries: &[(&str, u32, Outcome, Value)],
 ) -> Result<(), CliError> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
@@ -60,7 +82,7 @@ async fn session(
         let mut peer = authenticate(&listener, reply).await;
         if !deliveries.is_empty() {
             peer.send(WsMessage::Text("{".into())).await.unwrap();
-            for (id, count, expected) in deliveries {
+            for (id, count, _, expected) in deliveries {
                 send(
                     &mut peer,
                     json!({
@@ -74,12 +96,31 @@ async fn session(
             peer.close(None).await.unwrap();
         }
     };
-    timeout(Duration::from_secs(5), async {
-        let (result, ()) = tokio::join!(run_single_stream(&url, KEY, "inbox", &handler), server);
-        result
-    })
-    .await
-    .expect("stream stalled")
+    OBSERVED
+        .scope(RefCell::default(), async {
+            timeout(Duration::from_secs(5), async {
+                let (result, ()) =
+                    tokio::join!(run_single_stream(&url, KEY, "inbox", &handler), server);
+                OBSERVED.with(|observed| {
+                    let observed = observed.borrow();
+                    assert_eq!(observed.len(), deliveries.len());
+                    for ((msg, outcome), (id, count, expected, _)) in
+                        observed.iter().zip(deliveries)
+                    {
+                        assert_eq!(&msg.message_id, id);
+                        assert_eq!(msg.deliver_count, *count);
+                        assert_eq!(msg.body, "dGVzdA==");
+                        assert_eq!(msg.headers, Some(json!({"source":"fixture"})));
+                        assert_eq!(msg.received_at, 1234);
+                        assert_eq!(outcome, expected);
+                    }
+                });
+                result
+            })
+            .await
+            .expect("stream stalled")
+        })
+        .await
 }
 
 #[tokio::test]
@@ -107,37 +148,34 @@ async fn auth_errors_preserve_reason_and_distinguish_unexpected_replies() {
 #[tokio::test]
 async fn malformed_json_then_two_deliveries_and_clean_close() {
     let deliveries = [
-        ("first", 3, json!({"type":"ack","message_id":"first"})),
-        ("second", 17, json!({"type":"ack","message_id":"second"})),
+        (
+            "first",
+            3,
+            Outcome::Success,
+            json!({"type":"ack","message_id":"first"}),
+        ),
+        (
+            "second",
+            17,
+            Outcome::Success,
+            json!({"type":"ack","message_id":"second"}),
+        ),
     ];
-    CHECK_DELIVERY
-        .scope(
-            |msg| {
-                assert_eq!(
-                    msg.deliver_count,
-                    match msg.message_id.as_str() {
-                        "first" => 3,
-                        "second" => 17,
-                        other => panic!("unexpected delivery {other}"),
-                    }
-                );
-                assert_eq!(msg.body, "dGVzdA==");
-                assert_eq!(msg.headers, Some(json!({"source":"fixture"})));
-                assert_eq!(msg.received_at, 1234);
-            },
-            session(
-                handler("/usr/bin/true", FailureAction::NackPermanent),
-                json!({"type":"auth_ok"}),
-                &deliveries,
-            ),
-        )
-        .await
-        .unwrap();
+    session(
+        handler("/usr/bin/true", FailureAction::NackPermanent),
+        json!({"type":"auth_ok"}),
+        &deliveries,
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
 async fn nonzero_exit_and_spawn_error_follow_both_failure_policies() {
-    for command in ["/usr/bin/false", "/dev/null/missing-handler"] {
+    for (command, outcome) in [
+        ("/usr/bin/false", Outcome::Nonzero),
+        ("/dev/null/missing-handler", Outcome::SpawnError),
+    ] {
         for (policy, disposition) in [
             (FailureAction::Nack, "requeue"),
             (FailureAction::NackPermanent, "dlq"),
@@ -146,7 +184,7 @@ async fn nonzero_exit_and_spawn_error_follow_both_failure_policies() {
             session(
                 handler(command, policy),
                 json!({"type":"auth_ok"}),
-                &[("failed", 9, expected)],
+                &[("failed", 9, outcome, expected)],
             )
             .await
             .unwrap();
@@ -162,19 +200,23 @@ async fn clean_close_reconnects_after_five_seconds() {
         "api_key":KEY, "handlers":{"inbox":{"command":"/usr/bin/true"}}
     }))
     .unwrap();
+    // Hold the retry until the peer has checked the requested delay.
+    let (timers, mut pending) = tokio::sync::mpsc::unbounded_channel();
+    let sleep = move |delay| {
+        let (release, wait) = tokio::sync::oneshot::channel();
+        timers.send((delay, release)).unwrap();
+        async move { wait.await.unwrap() }
+    };
     let server = async {
         let mut peer = authenticate(&listener, json!({"type":"auth_ok"})).await;
-        let start = Instant::now();
         peer.close(None).await.unwrap();
+        let (delay, release) = pending.recv().await.unwrap();
+        assert_eq!(delay, Duration::from_secs(5));
+        release.send(()).unwrap();
         let _next = authenticate(&listener, json!({"type":"auth_ok"})).await;
-        let elapsed = start.elapsed();
-        assert!(
-            (Duration::from_millis(4900)..Duration::from_millis(5300)).contains(&elapsed),
-            "reconnected after {elapsed:?}"
-        );
     };
     tokio::select! {
-        result = run(&config) => panic!("stream stopped: {result:?}"),
+        result = run_with_sleep(&config, sleep) => panic!("stream stopped: {result:?}"),
         result = timeout(Duration::from_secs(8), server) => result.expect("no reconnect"),
     }
 }

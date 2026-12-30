@@ -43,6 +43,14 @@ enum ServerMsg {
 /// Run WebSocket streaming for all configured endpoints.
 /// Spawns one WebSocket connection per endpoint.
 pub async fn run(config: &Config) -> Result<(), CliError> {
+    run_with_sleep(config, tokio::time::sleep).await
+}
+
+async fn run_with_sleep<F, S>(config: &Config, sleep: F) -> Result<(), CliError>
+where
+    F: Fn(std::time::Duration) -> S + Clone + Send + 'static,
+    S: std::future::Future<Output = ()> + Send + 'static,
+{
     let mut handles = Vec::new();
 
     for (endpoint, handler_config) in &config.handlers {
@@ -51,6 +59,7 @@ pub async fn run(config: &Config) -> Result<(), CliError> {
         let handler_cfg = handler_config.clone();
         let endpoint = endpoint.clone();
 
+        let sleep = sleep.clone();
         let handle = tokio::spawn(async move {
             loop {
                 tracing::info!(endpoint = %endpoint, "connecting WebSocket");
@@ -66,7 +75,7 @@ pub async fn run(config: &Config) -> Result<(), CliError> {
 
                 // Reconnect with backoff
                 tracing::info!(endpoint = %endpoint, "reconnecting in 5s");
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                sleep(std::time::Duration::from_secs(5)).await;
             }
         });
 
@@ -167,9 +176,9 @@ async fn run_single_stream(
                     key_version: None,
                 };
 
-                #[cfg(test)]
-                let _ = protocol_checks::CHECK_DELIVERY.try_with(|check| check(&queue_msg));
                 let result = handler::run_handler(handler_config, &queue_msg).await;
+                #[cfg(test)]
+                protocol_checks::observe(&queue_msg, &result);
 
                 let response = match result {
                     Ok(hr) if hr.success => ClientMsg::Ack { message_id },
