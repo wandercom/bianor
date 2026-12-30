@@ -48,7 +48,10 @@ def run(argv, stdin_text, request_id, program, root):
     # none of it, or a background child that keeps stdin open, cannot make us
     # wait on a stream. Only the command's own exit (or the limit) decides.
     with tempfile.TemporaryFile() as err, tempfile.TemporaryFile() as inp:
-        inp.write(stdin_text.encode("utf-8"))
+        try:
+            inp.write(stdin_text.encode("utf-8"))
+        except UnicodeEncodeError:
+            return False, "could not encode wake input as UTF-8"
         inp.flush()
         inp.seek(0)
         try:
