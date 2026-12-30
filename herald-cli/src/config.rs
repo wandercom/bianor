@@ -196,8 +196,8 @@ handlers:
     on_failure: nack_permanent
     hooks:
       pre:
-        command: kindex
-        args: ["ingest", "--stdin"]
+        command: kin
+        args: ["compact-hook"]
         stdin: body
 "#;
         let config: Config = serde_yaml::from_str(yaml).unwrap();
@@ -210,5 +210,34 @@ handlers:
         assert_eq!(handler.stdin, StdinMode::Prompt);
         assert_eq!(handler.on_failure, FailureAction::NackPermanent);
         assert!(handler.hooks.pre.is_some());
+        assert_kin_hook(handler.hooks.pre.as_ref().unwrap(), HookStdinMode::Body);
+    }
+
+    fn assert_kin_hook(hook: &HookConfig, stdin: HookStdinMode) {
+        assert_eq!(hook.command, "kin");
+        assert_eq!(hook.args, ["compact-hook"]);
+        assert_eq!(hook.stdin, stdin);
+    }
+
+    #[test]
+    fn documented_kindex_hooks() {
+        for (doc, name, check_post) in [
+            (include_str!("../../README.md"), "github-push", false),
+            (include_str!("../../SPEC.md"), "stripe-payment", true),
+        ] {
+            let yaml = doc
+                .split("```yaml\n")
+                .skip(1)
+                .filter_map(|block| block.split_once("```"))
+                .map(|(yaml, _)| yaml)
+                .find(|yaml| yaml.contains("\nhandlers:"))
+                .expect("missing handler configuration example");
+            let config: Config = serde_yaml::from_str(yaml).unwrap();
+            let hooks = &config.handlers[name].hooks;
+            assert_kin_hook(hooks.pre.as_ref().unwrap(), HookStdinMode::Body);
+            if check_post {
+                assert_kin_hook(hooks.post.as_ref().unwrap(), HookStdinMode::Summary);
+            }
+        }
     }
 }
