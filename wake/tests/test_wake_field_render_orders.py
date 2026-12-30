@@ -1,12 +1,12 @@
 """Check reply cards without running any rendered command."""
-import functools
-import os
+import codecs
 import json
+import os
 import random
 import re
-import subprocess
-from unittest.mock import patch
+import shlex
 import unittest
+from unittest.mock import patch
 
 from wake import clock, text
 
@@ -20,20 +20,30 @@ REQUEST = {
 }
 
 
-@functools.lru_cache(maxsize=128)
-def record(command, shell="/bin/sh"):
-    # Use the archive tests' NUL recorder once per distinct command. For
-    # subshells, leave positional argument setup in front of the recorder.
-    if command.startswith("("):
-        setup, invocation = command.split("; ", 1)
-        command = setup + "; record " + invocation
-    else:
-        command = "record " + command
-    script = r"""record() { printf '%s\0' "$@"; }""" + "\n" + command
-    output = subprocess.check_output(
-        [shell, "-c", script], env={"PATH": ""}, stdin=subprocess.DEVNULL, timeout=2,
-    )
-    return output.split(b"\0")[:-1] if output.endswith(b"\0") else None
+def literal_path(match):
+    # Decode only the renderer's quoted printf form as data. Substitution
+    # strips trailing newlines before the shell uses the result as one word.
+    fmt, args = match.groups()
+    template = codecs.escape_decode(fmt.encode("ascii"))[0]
+    parts = shlex.split(args)
+    if shlex.join(parts) != args:
+        raise ValueError("Unexpected path quoting")
+    value = template % tuple(part.encode("latin1") for part in parts)
+    return shlex.quote(value.rstrip(b"\n").decode("latin1"))
+
+
+def arguments(command):
+    # Map each filesystem byte to one character for shlex.
+    command = os.fsencode(command).decode("latin1")
+    command = re.sub(r'''"\$\(printf '((?:%s|\\[nr]|\\[0-7]{3})+)' (.*?)\)"''',
+                     literal_path, command)
+    if command.startswith("(set -- "):
+        setup, reply = command[1:-1].split('; "${1%_}" --root "${2%_}" ', 1)
+        program, root = shlex.split(setup[len("set -- "):])
+        if not command.endswith(")") or not (program.endswith("_") and root.endswith("_")):
+            raise ValueError("Missing path sentinel or closing parenthesis")
+        return [program[:-1], "--root", root[:-1], *shlex.split(reply)]
+    return shlex.split(command)
 
 
 class FieldCards(unittest.TestCase):
@@ -54,12 +64,12 @@ class FieldCards(unittest.TestCase):
         commands = re.findall(r"`([^`]+)`", instructions)
         self.assertEqual(len(commands), 3)
         for command, action in zip(commands, ("ack", "decline", "done")):
-            argv = record(command)
             extra = {"ack": [], "decline": ["--reason", "TEXT"],
                      "done": ["--result", "TEXT"]}
             expected = [program, "--root", root, action, request["id"],
                         "--bot", "reader"] + extra[action]
-            self.assertEqual(argv, list(map(os.fsencode, expected)))
+            self.assertEqual([arg.encode("latin1") for arg in arguments(command)],
+                             list(map(os.fsencode, expected)))
         return block
 
     def test_space(self):
