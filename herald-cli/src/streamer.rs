@@ -167,6 +167,8 @@ async fn run_single_stream(
                     key_version: None,
                 };
 
+                #[cfg(test)]
+                let _ = protocol_checks::CHECK_DELIVERY.try_with(|check| check(&queue_msg));
                 let result = handler::run_handler(handler_config, &queue_msg).await;
 
                 let response = match result {
@@ -219,6 +221,9 @@ fn build_ws_url(server: &str, endpoint: &str) -> String {
         .trim_end_matches('/');
     format!("{ws_scheme}://{host}/endpoints/{endpoint}/stream")
 }
+
+#[cfg(test)]
+mod protocol_checks;
 
 #[cfg(test)]
 mod tests {
