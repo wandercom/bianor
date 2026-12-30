@@ -27,7 +27,7 @@ class Args(argparse.ArgumentParser):
         sys.exit(2)
 
 
-def process_ids():
+def process_ids(parent=None):
     if sys.platform == "darwin":
         # macOS has no /proc. Grow the snapshot if it filled the buffer.
         import ctypes
@@ -35,19 +35,62 @@ def process_ids():
         size = 2048
         while True:
             pids = (ctypes.c_int * size)()
-            count = libproc.proc_listallpids(pids, ctypes.sizeof(pids))
+            if parent is None:
+                count = libproc.proc_listallpids(pids, ctypes.sizeof(pids))
+            else:
+                count = libproc.proc_listchildpids(parent, pids, ctypes.sizeof(pids))
+                if count <= 0:
+                    return []
             if count <= 0:
                 raise OSError("cannot list processes")
             if count < size:
                 return pids[:count]
             size *= 2
+    if parent is not None:
+        # Linux records children per thread, including those that called setsid().
+        children = []
+        tasks = "/proc/%d/task" % parent
+        try:
+            for tid in os.listdir(tasks):
+                try:
+                    with open(os.path.join(tasks, tid, "children")) as handle:
+                        children.extend(map(int, handle.read().split()))
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        return children
     return [int(name) for name in os.listdir("/proc") if name.isdecimal()]
 
 
+def stop_detached(root):
+    # Walk before killing the group, since orphans lose their parent link.
+    # Signal individual descendants only, never a foreign session or group.
+    parents = [root]
+    detached = []
+    for parent in parents:
+        for pid in process_ids(parent):
+            if pid <= 0:
+                continue
+            try:
+                if os.getsid(pid) != root:
+                    detached.append((parent, pid))
+                parents.append(pid)
+            except (ProcessLookupError, PermissionError):
+                continue
+    for parent, pid in reversed(detached):
+        if pid in process_ids(parent):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+    return {pid for _, pid in detached}
+
+
 def stop_session(proc):
-    # Kill the main group first. Keep its leader unreaped so the session ID
-    # cannot be reused while looking for children that called setpgrp().
+    # Keep the leader unreaped to reserve its session ID during cleanup.
     try:
+        detached = stop_detached(proc.pid)
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
@@ -61,7 +104,10 @@ def stop_session(proc):
                 if pid <= 0 or pid == proc.pid:
                     continue
                 try:
-                    if os.getsid(pid) == proc.pid:
+                    if pid in detached:
+                        # Wait for lock release without signalling a reused PID.
+                        found = True
+                    elif os.getsid(pid) == proc.pid:
                         os.kill(pid, signal.SIGKILL)
                         found = True
                 except (ProcessLookupError, PermissionError):
