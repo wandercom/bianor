@@ -221,23 +221,34 @@ handlers:
 
     #[test]
     fn documented_kindex_hooks() {
-        for (doc, name, check_post) in [
-            (include_str!("../../README.md"), "github-push", false),
-            (include_str!("../../SPEC.md"), "stripe-payment", true),
+        for (doc, expected_post) in [
+            (include_str!("../../README.md"), 0),
+            (include_str!("../../SPEC.md"), 1),
         ] {
-            let yaml = doc
+            let mut pre_count = 0;
+            let mut post_count = 0;
+            for yaml in doc
                 .split("```yaml\n")
                 .skip(1)
                 .filter_map(|block| block.split_once("```"))
                 .map(|(yaml, _)| yaml)
-                .find(|yaml| yaml.contains("\nhandlers:"))
-                .expect("missing handler configuration example");
-            let config: Config = serde_yaml::from_str(yaml).unwrap();
-            let hooks = &config.handlers[name].hooks;
-            assert_kin_hook(hooks.pre.as_ref().unwrap(), HookStdinMode::Body);
-            if check_post {
-                assert_kin_hook(hooks.post.as_ref().unwrap(), HookStdinMode::Summary);
+                .filter(|yaml| yaml.lines().any(|line| line.trim() == "handlers:"))
+            {
+                let config: Config = serde_yaml::from_str(yaml).unwrap();
+                for handler in config.handlers.values() {
+                    if let Some(pre) = &handler.hooks.pre {
+                        assert_kin_hook(pre, HookStdinMode::Body);
+                        pre_count += 1;
+                    }
+                    if let Some(post) = &handler.hooks.post {
+                        assert!(handler.hooks.pre.is_some());
+                        assert_kin_hook(post, HookStdinMode::Summary);
+                        post_count += 1;
+                    }
+                }
             }
+            assert_eq!(pre_count, 1);
+            assert_eq!(post_count, expected_post);
         }
     }
 }
