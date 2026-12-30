@@ -36,3 +36,16 @@ class DuplicateFields(WakeCase):
         saved = json.loads(self.path.read_bytes())
         self.assertIn("owl", saved["bots"])
         self.assertEqual(saved["events"], self.events)
+
+    def test_registration_preserves_deep_valid_state(self):
+        depth = 986
+        extra = '{"a":' * depth + '0' + '}' * depth
+        self.path.write_text(self.state[:-1] + ',"extra":' + extra + '}', encoding="utf-8")
+        self.assertTrue(self.wake(*self.register)["ok"])
+        # Avoid decoding the deep object under unittest's extra stack frames.
+        saved = self.path.read_text(encoding="utf-8")
+        serialized = '{"a": ' * depth + '0' + '}' * depth
+        self.assertIn(serialized, saved)
+        state = json.loads(saved.replace(serialized, '0'))
+        self.assertIn("owl", state["bots"])
+        self.assertEqual(state["events"], self.events)

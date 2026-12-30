@@ -84,7 +84,9 @@ class Store:
     def _load(self):
         try:
             with open(self._state, encoding="utf-8") as handle:
-                data = json.load(handle, object_pairs_hook=_unique_fields)
+                # Decode directly to leave stack space for the duplicate check.
+                decoder = json.JSONDecoder(object_pairs_hook=_unique_fields)
+                data = decoder.decode(handle.read())
         except FileNotFoundError:
             return _empty()
         except (OSError, ValueError) as exc:
