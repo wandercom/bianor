@@ -21,8 +21,11 @@ TIMEOUT = 25
 
 def diagnose(message):
     # Buffered stderr can retry a failed write at shutdown and force exit 120.
+    if sys.stderr is None:
+        return
     try:
-        os.write(2, ("codex-queue: %s\n" % message).encode("utf-8", "backslashreplace"))
+        line = "codex-queue: %s\n" % message
+        os.write(2, line.encode(sys.stderr.encoding, sys.stderr.errors))
     except OSError:
         pass
 

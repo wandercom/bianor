@@ -98,6 +98,21 @@ class Queue(WakeCase):
                 calls = self.invoke(code, args=args, text=text)
                 self.assertFalse(any("--message" in a for a in calls), calls)
 
+    def test_validation_stderr_encoding(self):
+        self.options["env"]["PYTHONIOENCODING"] = "utf-16-le"
+        path = self.options["env"]["PATH"]
+        self.assertEqual(shutil.which("codex", path=path), str(self.program))
+        for code, args, reason in [(1, ["--thread", "demo"], "nothing to queue (empty request)"),
+                                   (2, [], "--thread")]:
+            with self.subTest(args=args):
+                p = subprocess.run([QUEUE, *args], input=b" ", capture_output=True,
+                                   timeout=10, **self.options)
+                self.assertFalse((self.home / "calls").exists())
+                self.assertEqual(p.returncode, code, p.stderr)
+                diagnostic = p.stderr.decode("utf-16-le")
+                self.assertTrue(diagnostic.startswith("codex-queue: "), diagnostic)
+                self.assertIn(reason, diagnostic)
+
     def test_validation_stderr(self):
         """A failed diagnostic must not change validation status or invoke codex."""
         limited = """
