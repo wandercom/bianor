@@ -26,6 +26,8 @@ class GitError(Exception):
 
 def shown(exc):
     """The JSON object printed on stderr for a failed pass or a failed step of a loop."""
+    if isinstance(exc, UsageError):
+        return {"error": "usage", "message": str(exc)}
     if isinstance(exc, GitError):
         return {"error": "git", "step": exc.step, "message": str(exc)}
     if isinstance(exc, MailError):

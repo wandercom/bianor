@@ -103,7 +103,8 @@ class Git:
                 raise GitError(step, "git %s timed out after %d seconds" % (args[0], GIT_SECONDS))
             if accept is None or proc.returncode in accept:
                 out.seek(0)
-                return proc.returncode, out.read().decode("utf-8", "replace")
+                # Ref and upstream bytes must round-trip through subprocess argv.
+                return proc.returncode, os.fsdecode(out.read())
             reason = _reason(err, out)
             status = ("killed by signal %d" % -proc.returncode if proc.returncode < 0
                       else "exit status %d" % proc.returncode)
@@ -131,17 +132,22 @@ class Git:
             same = False
         if not same:
             raise GitError("pull", "%s is not the top of a Git working copy" % self.top)
-        code, branch = self._run("pull", ["symbolic-ref", "--short", "-q", "HEAD"], None)
-        branch = branch.strip()
-        if code != 0 or not branch:
+        # With a same-named tag, --short can return heads/<name> instead of <name>.
+        code, ref = self._run("pull", ["symbolic-ref", "-q", "HEAD"], None)
+        # Unicode whitespace can be part of a ref. Remove only Git's output delimiter.
+        branch = ref.removesuffix("\n").removeprefix("refs/heads/")
+        if code != 0 or not ref.startswith("refs/heads/") or not branch:
             raise GitError("pull", "the working copy is not on a branch")
         found = []
         for key in ("remote", "merge"):
-            code, value = self._run("pull", ["config", "--get", "branch.%s.%s" % (branch, key)],
-                                    None)
-            if code != 0 or not value.strip():
+            # Git uses the first merge entry for @{u}, but the last remote.
+            lookup = "--get-all" if key == "merge" else "--get"
+            code, value = self._run("pull", ["config", "-z", lookup,
+                                             "branch.%s.%s" % (branch, key)], None)
+            value = value.partition("\0")[0]
+            if code != 0 or not value.strip(" \t\n\r\v\f"):
                 raise GitError("pull", "branch %s has no upstream" % branch)
-            found.append(value.strip())
+            found.append(value)
         self._remote, self._ref = found
 
     def _end_merge(self, step):

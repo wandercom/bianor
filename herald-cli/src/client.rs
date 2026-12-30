@@ -7,12 +7,10 @@ pub struct HeraldClient {
     base_url: String,
     api_key: String,
     http: reqwest::Client,
-    ack_http: reqwest::Client,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct PollResponse {
-    #[serde(default)]
     pub data: Vec<QueueMessage>,
     #[serde(default)]
     pub has_more: bool,
@@ -58,22 +56,48 @@ enum Confirmation {
     },
 }
 
+const MAX_CONFIRMATION_BYTES: usize = 4096;
+
+async fn read_confirmation(
+    mut resp: reqwest::Response,
+    operation: &str,
+) -> Result<Confirmation, CliError> {
+    let status = resp.status();
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| CliError::Http(format!("{operation} response: {e}")))?
+    {
+        if chunk.len() > MAX_CONFIRMATION_BYTES - body.len() {
+            return Err(CliError::Http(format!("{operation} response too large")));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    if !status.is_success() {
+        return Err(CliError::Http(format!(
+            "{operation} failed: {}",
+            String::from_utf8_lossy(&body)
+        )));
+    }
+    serde_json::from_slice(&body)
+        .map_err(|e| CliError::Http(format!("invalid {operation} confirmation: {e}")))
+}
+
 impl HeraldClient {
     pub fn new(base_url: &str, api_key: &str) -> Self {
-        let builder = || reqwest::Client::builder().timeout(std::time::Duration::from_secs(30));
-        let http = builder().build().expect("failed to build HTTP client");
-        // A redirect or retry could repeat a queue mutation.
-        let ack_http = builder()
+        // Poll and acknowledge at the same configured endpoint without replaying requests.
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .build()
-            .expect("failed to build acknowledgement client");
+            .expect("failed to build HTTP client");
 
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
             http,
-            ack_http,
         }
     }
 
@@ -120,23 +144,14 @@ impl HeraldClient {
         );
 
         let resp = self
-            .ack_http
+            .http
             .post(&url)
             .header("Authorization", format!("Bearer {}", self.api_key))
             .send()
             .await
             .map_err(|e| CliError::Http(e.to_string()))?;
 
-        if !resp.status().is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(CliError::Http(format!("ack failed: {body}")));
-        }
-
-        let confirmation = resp
-            .json::<Confirmation>()
-            .await
-            .map_err(|e| CliError::Http(format!("invalid ack confirmation: {e}")))?;
-        match confirmation {
+        match read_confirmation(resp, "ack").await? {
             Confirmation::AckResult {
                 message_id: id,
                 acknowledged: true,
@@ -165,7 +180,7 @@ impl HeraldClient {
         };
 
         let resp = self
-            .ack_http
+            .http
             .post(&url)
             .header("Authorization", format!("Bearer {}", self.api_key))
             .json(&body)
@@ -173,16 +188,7 @@ impl HeraldClient {
             .await
             .map_err(|e| CliError::Http(e.to_string()))?;
 
-        if !resp.status().is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(CliError::Http(format!("nack failed: {body}")));
-        }
-
-        let confirmation = resp
-            .json::<Confirmation>()
-            .await
-            .map_err(|e| CliError::Http(format!("invalid nack confirmation: {e}")))?;
-        match confirmation {
+        match read_confirmation(resp, "nack").await? {
             Confirmation::NackResult {
                 message_id: id,
                 disposition,
@@ -205,14 +211,21 @@ impl HeraldClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
     async fn check_confirmation(permanent: Option<bool>, body: &str, expected: bool) {
-        check_response(permanent, "200 OK", body, expected).await;
+        check_response(permanent, "200 OK", body, body.len(), expected).await;
     }
 
-    async fn check_response(permanent: Option<bool>, status: &str, body: &str, expected: bool) {
+    async fn check_response(
+        permanent: Option<bool>,
+        status: &str,
+        body: &str,
+        size: usize,
+        expected: bool,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = HeraldClient::new(
             &format!("http://{}", listener.local_addr().unwrap()),
@@ -242,8 +255,15 @@ mod tests {
                         length = value.trim().parse::<usize>().unwrap();
                     }
                 }
-                reader.read_exact(&mut vec![0; length]).await.unwrap();
-                let size = if body == "{" { 101 } else { body.len() };
+                let mut request = vec![0; length];
+                reader.read_exact(&mut request).await.unwrap();
+                if let Some(permanent) = permanent {
+                    let disposition = if permanent { "dlq" } else { "requeue" };
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&request).unwrap(),
+                        json!({"disposition": disposition})
+                    );
+                }
                 let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n{body}");
                 reader
                     .get_mut()
@@ -266,7 +286,7 @@ mod tests {
             let redirect = format!(
                 "307 Temporary Redirect\r\nLocation: /endpoints/demo/messages/msg_01/{path}"
             );
-            check_response(operation, &redirect, "", false).await;
+            check_response(operation, &redirect, "", 0, false).await;
         }
     }
 
@@ -316,7 +336,18 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_truncated_and_empty_confirmations() {
-        for operation in [None, Some(true)] {
+        for (operation, valid) in [
+            (
+                None,
+                r#"{"object":"ack_result","message_id":"msg_01","acknowledged":true}"#,
+            ),
+            (
+                Some(true),
+                r#"{"object":"nack_result","message_id":"msg_01","disposition":"dlq"}"#,
+            ),
+        ] {
+            check_response(operation, "200 OK", valid, valid.len() + 1, false).await;
+            check_response(operation, "200 OK", "{", 101, false).await;
             check_confirmation(operation, "{", false).await;
             check_confirmation(operation, "", false).await;
         }
@@ -326,9 +357,110 @@ mod tests {
     async fn nack_requires_requested_disposition() {
         let requeue = r#"{"object":"nack_result","message_id":"msg_01","disposition":"requeue"}"#;
         let dlq = r#"{"object":"nack_result","message_id":"msg_01","disposition":"dlq"}"#;
+        check_confirmation(Some(true), &dlq.replace("msg_01", "msg_02"), false).await;
         check_confirmation(Some(true), requeue, false).await;
         check_confirmation(Some(false), dlq, false).await;
         check_confirmation(Some(true), dlq, true).await;
         check_confirmation(Some(false), requeue, true).await;
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_confirmations() {
+        for (operation, valid) in [
+            (
+                None,
+                r#"{"object":"ack_result","message_id":"msg_01","acknowledged":true}"#,
+            ),
+            (
+                Some(false),
+                r#"{"object":"nack_result","message_id":"msg_01","disposition":"requeue"}"#,
+            ),
+        ] {
+            let mut padded = format!("{valid:MAX_CONFIRMATION_BYTES$}");
+            check_confirmation(operation, &padded, true).await;
+            padded.push(' ');
+            check_confirmation(operation, &padded, false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_rejects_redirect_before_following_location() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = HeraldClient::new(&url, "test-key");
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+            socket.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            drop(socket);
+            listener.accept().await.unwrap();
+            panic!("poll followed redirect");
+        };
+        tokio::select! {
+            result = client.poll("demo", 1, 30) => assert!(result.unwrap_err().to_string().contains("307")),
+            _ = server => unreachable!(),
+        }
+    }
+
+    async fn poll_with_response(body: Value) -> Result<Vec<QueueMessage>, CliError> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = HeraldClient::new(&url, "test-key");
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+
+            let body = body.to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (_, result) = tokio::join!(server, client.poll("demo", 1, 30));
+            result
+        })
+        .await
+        .expect("local poll timed out")
+    }
+
+    #[tokio::test]
+    async fn poll_rejects_missing_data() {
+        let body = json!({"object": "list", "queue_depth": 2, "has_more": true});
+        assert!(poll_with_response(body).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn poll_rejects_missing_data_at_zero_depth() {
+        let body = json!({"object": "list", "queue_depth": 0, "has_more": false});
+        assert!(poll_with_response(body).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn poll_accepts_explicit_empty_data() {
+        let body = json!({"object": "list", "data": [], "queue_depth": 0, "has_more": false});
+        assert!(poll_with_response(body).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn poll_preserves_messages() {
+        let message = json!({
+            "message_id": "msg_1234",
+            "fingerprint": "fp_abcd",
+            "body": "demo",
+            "headers": {"x-test": "sample"},
+            "received_at": 1700000000,
+            "deliver_count": 1,
+            "encryption": "none",
+            "key_version": null
+        });
+        let body = json!({
+            "object": "list", "data": [message], "queue_depth": 0, "has_more": false
+        });
+        let messages = poll_with_response(body.clone()).await.unwrap();
+        assert_eq!(serde_json::to_value(messages).unwrap(), body["data"]);
     }
 }
