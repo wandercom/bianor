@@ -23,13 +23,28 @@ class MockValidatePr:
 
 def initialize(db: sqlite3.Connection) -> None:
     """Create only fixture tables in a caller-provided disposable database."""
-    with db:
+    # DDL needs an explicit transaction. With autocommit=True the connection
+    # context manager cannot close it, so pair BEGIN with SQL transaction control.
+    owns_transaction = not db.in_transaction
+    if owns_transaction:
+        db.execute("BEGIN")
+    try:
         db.execute(
             "CREATE TABLE fixture_requests (request_id TEXT PRIMARY KEY, digest TEXT NOT NULL, phase TEXT NOT NULL)"
         )
         db.execute(
             "CREATE TABLE fixture_events (event_id TEXT PRIMARY KEY, request_id TEXT NOT NULL)"
         )
+        if owns_transaction:
+            db.execute("COMMIT")
+        else:
+            db.commit()
+    except BaseException:
+        if owns_transaction and db.in_transaction:
+            db.execute("ROLLBACK")
+        elif not owns_transaction:
+            db.rollback()
+        raise
 
 
 def receipt(request_id: str, digest: str, phase: str, replay: bool) -> dict:

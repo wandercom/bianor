@@ -120,7 +120,7 @@ def main() -> int:
         if len(raw) > 32000:
             raise ValueError("oversize fixture")
         result = validate(json.loads(raw, object_pairs_hook=unique))
-    except (ValueError, TypeError, KeyError, IndexError):
+    except (ValueError, TypeError, KeyError, IndexError, RecursionError):
         print(
             json.dumps(
                 {
