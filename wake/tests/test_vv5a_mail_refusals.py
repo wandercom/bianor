@@ -1,11 +1,14 @@
 """Inbox refusal rules in docs/ACROSS-MACHINES.md, lines 195–197 and 215–218."""
 
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from wake import mailfolder
+# Discovery from wake/ needs the package's parent during import.
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[2]), *sys.path]):
+    from wake import mailfolder
 
 
 class InboxRefusals(unittest.TestCase):
