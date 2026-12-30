@@ -1,4 +1,6 @@
-"""Check serve and carry after a real pipe loses its reader."""
+"""Check serve and carry exit statuses after a real pipe loses its reader."""
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -8,8 +10,26 @@ import tempfile
 import unittest
 
 
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from checks.offline_deadline_sequences import BrokenOutput
+from wake import cli
+
+
 class ServeClosedOutput(unittest.TestCase):
-    def test_one_shot_carry_with_closed_reader(self):
+    def test_one_shot_carry_broken_output_without_fileno(self):
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as mail:
+            args = ["--root", root]
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(args + ["node", "alpha"]), 0)
+            err = io.StringIO()
+            out = io.TextIOWrapper(BrokenOutput(), encoding="utf-8")
+            with redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(cli.main(args + ["carry", "--mail", mail]), 1)
+            self.assertEqual(err.getvalue(), "")
+
+    def test_one_shot_carry_closed_reader(self):
         program = Path(__file__).resolve().parents[1] / "bin" / "bianor-wake"
         with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as mail:
             cli = [sys.executable, "-B", str(program), "--root", root]
@@ -22,13 +42,12 @@ class ServeClosedOutput(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertEqual(result.stderr, b"")
 
-            # A second pass must acquire the same root's lock and print one line.
-            result = subprocess.run(carry, capture_output=True, timeout=10)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.count(b"\n"), 1)
-            self.assertTrue(result.stdout.endswith(b"\n"))
-            self.assertEqual(json.loads(result.stdout), {
-                "ok": True, "written": [], "taken": [], "refused": [], "unwritten": [],
+            retry = subprocess.run(carry, capture_output=True, timeout=10)
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertEqual(retry.stdout.count(b"\n"), 1)
+            self.assertTrue(retry.stdout.endswith(b"\n"))
+            self.assertEqual(json.loads(retry.stdout), {
+                "ok": True, "written": [], "taken": [], "refused": [], "unwritten": []
             })
 
     def test_closed_reader_after_delivery(self):

@@ -47,10 +47,9 @@ def carry(store, mail_dir, use_git, every, out):
             out.write(line)
             out.flush()
         except BrokenPipeError:
-            if out is sys.stdout:
-                # Keep Python's shutdown flush from overriding exit 1.
-                with open(os.devnull, "wb") as sink:
-                    os.dup2(sink.fileno(), out.fileno())
+            # Only the original stdout needs protection from a shutdown flush.
+            if out is sys.__stdout__:
+                serve.discard_stdout(out)
             return 1
         return 0
 

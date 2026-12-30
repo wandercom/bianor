@@ -17,6 +17,13 @@ def _line(out, obj):
     out.flush()  # a reader on a pipe must see the line while serve keeps running
 
 
+def discard_stdout(out):
+    if out is sys.stdout:
+        # Python retries buffered output at shutdown, overriding exit 1 on failure.
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), out.fileno())
+
+
 def serve(store, every, out, program):
     """Tick now and then ``every`` seconds after each tick ends; return the exit code.
 
@@ -58,10 +65,7 @@ def loop(every, out, step):
             if line is not None:
                 _line(out, line)
         except BrokenPipeError:
-            if out is sys.stdout:
-                # Python retries buffered output at shutdown, overriding exit 1 on failure.
-                with open(os.devnull, "wb") as sink:
-                    os.dup2(sink.fileno(), out.fileno())
+            discard_stdout(out)
             return 1  # nobody reads our output any more
         except Exception as exc:  # never a traceback, never stop the loop
             sys.stderr.write(json.dumps(errors.shown(exc)) + "\n")
