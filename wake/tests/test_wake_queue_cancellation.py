@@ -3,6 +3,7 @@ import fcntl
 import os
 import signal
 import subprocess
+import sys
 import time
 from unittest.mock import patch
 
@@ -23,32 +24,34 @@ if mode == 'slow':
         time.sleep(29)
         sys.exit(0)
     time.sleep(27)
-elif mode != 'worker':
-    if mode in ('intermediate', 'redirected', 'closed', 'clean') and os.fork():
+elif mode not in ('worker', 'timeout-worker'):
+    clean = mode in ('clean', 'detached-timeout')
+    if (clean or mode in ('intermediate', 'redirected', 'closed')) and os.fork():
         os.wait()
-        time.sleep(5)
+        time.sleep(29 if mode == 'detached-timeout' else 5)
         sys.exit(0)
     parent = os.getpid()
     if os.fork():
-        if mode == "clean":
+        if clean:
             os._exit(0)
         sys.exit(0)
     os.setsid()
     while os.getppid() == parent:
         time.sleep(.01)
-    if mode in ('redirected', 'closed', 'clean'):
+    if clean or mode in ('redirected', 'closed'):
         with open(os.devnull, 'w') as sink:
             os.dup2(sink.fileno(), 1)
             os.dup2(sink.fileno(), 2)
-    if mode in ('closed', 'clean'):
+    if clean or mode == 'closed':
         os.closerange(3, os.sysconf('SC_OPEN_MAX'))
-    if mode == 'clean':
-        os.execve(sys.executable, [sys.executable, __file__, 'worker'], {})
+    if clean:
+        worker = 'timeout-worker' if mode == 'detached-timeout' else 'worker'
+        os.execve(sys.executable, [sys.executable, __file__, worker], {})
 if mode != 'slow':
     lock = (home / 'lock').open('w')
     fcntl.flock(lock, fcntl.LOCK_EX)
     (home / 'ready').touch()
-    time.sleep(2)
+    time.sleep(27 if mode == 'timeout-worker' else 2)
 (home / 'sent').touch()
 """
 
@@ -99,4 +102,39 @@ class Cancellation(WakeCase):
             result = runner.run(ARGV, "slow", "demo", ARGV[0], str(self.home))
         self.assertEqual(result, (False, "exit status 1: codex-queue: codex timed out"))
         time.sleep(3)
+        self.assertFalse((self.home / "sent").exists())
+
+    def test_detached_timeout(self):
+        with patch.dict(os.environ, self.options["env"], clear=True):
+            result = runner.run(ARGV, "detached-timeout", "demo", ARGV[0], str(self.home))
+        self.assertEqual(result, (False, "exit status 1: codex-queue: codex timed out"))
+        self.assertTrue((self.home / "ready").exists())
+        with (self.home / "lock").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        time.sleep(3)
+        self.assertFalse((self.home / "sent").exists())
+
+    def test_cancel_during_spawn(self):
+        # Hold the adapter inside Popen until it has received SIGTERM.
+        script = '''
+import os, runpy, signal, subprocess, sys
+spawn = subprocess.Popen
+def cancel(argv, **kwargs):
+    proc = spawn(argv, **kwargs)
+    if '--message' in argv:
+        os.kill(os.getpid(), signal.SIGTERM)
+    return proc
+subprocess.Popen = cancel
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name='__main__')
+'''
+        (self.home / "codex").write_text('''#!/usr/bin/env python3
+import sys
+from pathlib import Path
+if '--message' in sys.argv:
+    Path('sent').touch()
+''')
+        proc = subprocess.run([sys.executable, "-c", script, *ARGV], input=b"cancel",
+                              timeout=5, **self.options)
+        self.assertEqual(proc.returncode, -signal.SIGTERM)
         self.assertFalse((self.home / "sent").exists())

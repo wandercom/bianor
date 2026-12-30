@@ -28,124 +28,71 @@ class Args(argparse.ArgumentParser):
 
 
 def process_ids(parent=None):
-    if sys.platform == "darwin":
-        # macOS has no /proc. Grow the snapshot if it filled the buffer.
-        import ctypes
-        libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
-        size = 2048
-        while True:
-            pids = (ctypes.c_int * size)()
-            if parent is None:
-                count = libproc.proc_listallpids(pids, ctypes.sizeof(pids))
-            else:
-                count = libproc.proc_listchildpids(parent, pids, ctypes.sizeof(pids))
-                if count <= 0:
-                    return []
+    import ctypes
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    size = 2048
+    while True:
+        pids = (ctypes.c_int * size)()
+        if parent is None:
+            count = libproc.proc_listallpids(pids, ctypes.sizeof(pids))
             if count <= 0:
                 raise OSError("cannot list processes")
-            if count < size:
-                return pids[:count]
-            size *= 2
-    if parent is not None:
-        # Linux records children per thread, including those that called setsid().
-        children = []
-        tasks = "/proc/%d/task" % parent
+        else:
+            count = libproc.proc_listchildpids(parent, pids, ctypes.sizeof(pids))
+            if count <= 0:
+                return []
+        if count < size:
+            return pids[:count]
+        size *= 2
+
+
+def pipe_owner(reader):
+    # Darwin pipe_fdinfo ends with the two handles and a status word.
+    # Retain our copy of the EOF-only stdin so its handle cannot be reused.
+    import ctypes
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    info = (ctypes.c_uint64 * 23)()
+    handle = os.fstat(reader).st_ino
+
+    def matches(pid, fd=0):
+        size = libproc.proc_pidfdinfo(pid, fd, 6, info, ctypes.sizeof(info))
+        return size == ctypes.sizeof(info) and info[20] == handle
+
+    if not handle or not matches(os.getpid(), reader):
+        raise OSError("cannot identify queue pipe")
+    return matches
+
+
+def enable_subreaper():
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    enabled = ctypes.c_int()
+    if (libc.prctl(36, 1, 0, 0, 0) != 0 or  # PR_SET_CHILD_SUBREAPER
+            libc.prctl(37, ctypes.byref(enabled), 0, 0, 0) != 0 or
+            not enabled.value):
+        raise OSError("cannot adopt queue workers")
+    children = "/proc/thread-self/children"
+    with open(children) as handle:
+        handle.read()
+    return children
+
+
+def reap_workers(children, limit):
+    # Only signal our own children. Killing and reaping each generation
+    # brings even double-forked, new-session workers under the subreaper.
+    while time.monotonic() < limit:
         try:
-            for tid in os.listdir(tasks):
-                try:
-                    with open(os.path.join(tasks, tid, "children")) as handle:
-                        children.extend(map(int, handle.read().split()))
-                except OSError:
-                    continue
-        except OSError:
-            pass
-        return children
-    return [int(name) for name in os.listdir("/proc") if name.isdecimal()]
-
-
-def stop_detached(root):
-    # Walk before killing the group, since orphans lose their parent link.
-    # Signal individual descendants only, never a foreign session or group.
-    parents = [root]
-    detached = []
-    for parent in parents:
-        for pid in process_ids(parent):
-            if pid <= 0:
-                continue
-            try:
-                if os.getsid(pid) != root:
-                    detached.append((parent, pid))
-                parents.append(pid)
-            except (ProcessLookupError, PermissionError):
-                continue
-    for parent, pid in reversed(detached):
-        if pid in process_ids(parent):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
+            while os.waitpid(-1, os.WNOHANG)[0]:
                 pass
-    return {pid for _, pid in detached}
-
-
-def pipe_owner(proc, reader, writer):
-    # A double fork followed by setsid loses both ancestry and session.
-    # Match only writers of this invocation's still-open private pipes.
-    readers = {os.fstat(stream.fileno()).st_ino for stream in (proc.stdout, proc.stderr)
-               if not stream.closed}
-    readers.add(os.fstat(reader).st_ino)
-    readers.discard(0)
-    if sys.platform == "darwin":
-        import ctypes
-        libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
-        # Darwin pipe_fdinfo ends with pipe_handle, pipe_peerhandle and
-        # the pipe status word. Each end has its own inode on macOS.
-        info = (ctypes.c_uint64 * 23)()
-
-        def matches(pid):
-            for fd in (writer, 1, 2):
-                size = libproc.proc_pidfdinfo(pid, fd, 6, info, ctypes.sizeof(info))
-                if size == ctypes.sizeof(info) and info[21] in readers:
-                    return True
-            return False
-    else:
-        pipes = {"pipe:[%d]" % inode for inode in readers}
-
-        def matches(pid):
-            for fd in (writer, 1, 2):
+        except ChildProcessError:
+            return
+        with open(children) as handle:
+            for pid in map(int, handle.read().split()):
                 try:
-                    if os.readlink("/proc/%d/fd/%d" % (pid, fd)) in pipes:
-                        return True
-                except OSError:
-                    continue
-            return False
-    return matches
-
-
-def orphan_matcher(marker):
-    # A reparented worker can close every descriptor but still inherits
-    # the invocation's environment across fork and exec. Only consider
-    # new orphans, and require the complete random entry before signalling.
-    entry = marker.encode() + b"\0"
-    if sys.platform == "darwin":
-        import ctypes
-        libc = ctypes.CDLL(None)
-        buf = ctypes.create_string_buffer(os.sysconf("SC_ARG_MAX"))
-
-        def matches(pid):
-            # CTL_KERN, KERN_PROCARGS2 returns NUL-separated arguments
-            # and environment. Search only the returned bytes.
-            mib = (ctypes.c_int * 3)(1, 49, pid)
-            size = ctypes.c_size_t(len(buf))
-            return (libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) == 0
-                    and buf.raw.find(b"\0" + entry, 0, size.value) >= 0)
-    else:
-        def matches(pid):
-            try:
-                with open("/proc/%d/environ" % pid, "rb") as env:
-                    return b"\0" + entry in b"\0" + env.read()
-            except OSError:
-                return False
-    return matches
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        time.sleep(.01)
 
 
 def track_forks(root):
@@ -200,7 +147,7 @@ def track_forks(root):
 
     def finish():
         stopped.set()
-        thread.join()
+        thread.join(timeout=.2)
         events.close()
 
         def belongs(pid):
@@ -210,96 +157,100 @@ def track_forks(root):
     return finish
 
 
-def stop_session(proc, reader, writer, marker, existing, belongs):
-    # Keep the leader unreaped to reserve its session ID during cleanup.
+def stop_session(proc, children, matches, finish):
+    limit = time.monotonic() + 1
     try:
-        matches = pipe_owner(proc, reader, writer)
-        inherited = orphan_matcher(marker)
-        detached = stop_detached(proc.pid)
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        # Allow descendants to release locks, but don't wait indefinitely
-        # for another process to reap zombies.
-        limit = time.monotonic() + 1
-        while True:
-            found = False
-            orphans = set(process_ids(1)) - existing
-            for pid in process_ids():
-                if pid <= 0 or pid == proc.pid:
-                    continue
-                try:
-                    if pid in detached:
-                        # Wait for lock release without signalling a reused PID.
-                        found = True
-                    elif (belongs(pid) or matches(pid) or os.getsid(pid) == proc.pid
-                          or (pid in orphans and inherited(pid))):
-                        os.kill(pid, signal.SIGKILL)
-                        found = True
-                except (ProcessLookupError, PermissionError):
-                    continue
-            if not found or time.monotonic() >= limit:
-                break
-            time.sleep(0.02)
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        if not children:
+            belongs = finish() if finish else lambda pid: False
+            while time.monotonic() < limit:
+                found = False
+                for pid in process_ids():
+                    if pid <= 0 or pid in (proc.pid, os.getpid()):
+                        continue
+                    try:
+                        if matches(pid) or belongs(pid) or os.getsid(pid) == proc.pid:
+                            os.kill(pid, signal.SIGKILL)
+                            found = True
+                    except (ProcessLookupError, PermissionError):
+                        continue
+                if not found:
+                    break
+                time.sleep(.01)
     finally:
-        proc.wait()
+        proc.wait(timeout=max(.01, limit - time.monotonic()))
+    if children:
+        reap_workers(children, limit)
+
+
+# Popen must return a group ID before the queue can perform any work.
+# A closed gate means cancellation, including during Popen itself.
+START = """
+import os, sys
+gate = int(sys.argv[1])
+if os.read(gate, 1) != b'1':
+    sys.exit(1)
+os.close(gate)
+os.execvp(sys.argv[2], sys.argv[2:])
+"""
 
 
 def run(argv, deadline):
-    reader = writer = None
-    proc = None
-    finish = None
-    belongs = lambda pid: False
-    cancelled = False
-    waiting = False
+    proc = finish = children = matches = None
+    cancelled = waiting = False
 
     def terminate(signum, frame):
         nonlocal cancelled
-        # Let Popen finish handing us the group ID before unwinding.
         if not cancelled:
             cancelled = True
             if waiting:
                 raise SystemExit(128 + signum)
 
-    previous = signal.signal(signal.SIGTERM, terminate)
-    try:
-        if time.monotonic() >= deadline:
-            raise subprocess.TimeoutExpired(argv, TIMEOUT)
-        # A forked worker can redirect both outputs and leave the session.
-        # Keep a private pipe for identification even after that double fork.
-        existing = set(process_ids())
-        token = os.urandom(16).hex()
-        marker = "WAKE_QUEUE_INVOCATION=" + token
-        if sys.platform == "linux" and "--message" in argv:
-            # Adopt orphaned submission workers in this single-purpose adapter.
-            import ctypes
-            if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0:  # PR_SET_CHILD_SUBREAPER
-                belongs = lambda pid: pid in process_ids(os.getpid())
-        reader, writer = os.pipe()
-        try:
-            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, start_new_session=True,
-                                    pass_fds=(writer,),
-                                    env=dict(os.environ, WAKE_QUEUE_INVOCATION=token))
-        finally:
-            os.close(writer)
-        if sys.platform == "darwin":
-            finish = track_forks(proc.pid)
-        waiting = True
+    def check_start():
         if cancelled:
             raise SystemExit(128 + signal.SIGTERM)
-        out, err = proc.communicate(timeout=deadline - time.monotonic())
-        return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(argv, TIMEOUT)
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        check_start()
+        reader, writer = os.pipe()
+        os.close(writer)
+        with os.fdopen(reader, "rb") as source:
+            if sys.platform == "linux":
+                children = enable_subreaper()
+            elif sys.platform == "darwin":
+                matches = pipe_owner(source.fileno())
+            else:
+                raise OSError("cannot track queue workers on this platform")
+            gate, release = os.pipe()
+            try:
+                check_start()
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", "-S", "-c", START, str(gate), *argv],
+                    stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    start_new_session=True, pass_fds=(gate,))
+                check_start()
+                if matches:
+                    finish = track_forks(proc.pid)
+                waiting = True
+                check_start()
+                os.write(release, b"1")
+                out, err = proc.communicate(timeout=deadline - time.monotonic())
+                return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+            finally:
+                waiting = False
+                os.close(release)
+                os.close(gate)
+                if proc is not None and proc.returncode is None:
+                    stop_session(proc, children, matches, finish)
+                elif finish:
+                    finish()
     finally:
-        # Keep a second cancellation from interrupting cleanup.
-        waiting = False
-        if finish:
-            belongs = finish()
-        if proc is not None and proc.returncode is None:
-            stop_session(proc, reader, writer, marker, existing, belongs)
-        if reader is not None:
-            os.close(reader)
         signal.signal(signal.SIGTERM, previous)
         if cancelled:
             os.kill(os.getpid(), signal.SIGTERM)
