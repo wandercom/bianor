@@ -35,13 +35,6 @@ def unique(pairs: list) -> dict:
     return result
 
 
-def decode_fixture(text: str) -> Any:
-    try:
-        return json.loads(text, object_pairs_hook=unique)
-    except RecursionError as exc:
-        raise ValueError("fixture nesting too deep") from exc
-
-
 def validate(value: Any) -> dict:
     if (
         not isinstance(value, dict)
@@ -126,7 +119,11 @@ def main() -> int:
         raw = sys.stdin.read(32001)
         if len(raw) > 32000:
             raise ValueError("oversize fixture")
-        result = validate(decode_fixture(raw))
+        try:
+            value = json.loads(raw, object_pairs_hook=unique)
+        except RecursionError as exc:
+            raise ValueError("fixture nesting too deep") from exc
+        result = validate(value)
     except (ValueError, TypeError, KeyError, IndexError):
         print(
             json.dumps(
