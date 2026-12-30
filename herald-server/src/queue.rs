@@ -146,7 +146,8 @@ if ttl > 0 and ARGV[6] == 'migration' then
     identities = cjson.decode(ARGV[7])
     first_field = 8
 end
--- Migrate once. Remove dated receipts from the set even when already stale.
+-- Keep membership intact until every receipt has been examined. Concurrent
+-- legacy writers could store multiple delivery IDs for a single fingerprint.
 if ttl == 0 then
     redis.call('UNLINK', legacy)
 elseif redis.call('TTL', legacy) == -1 then
@@ -175,18 +176,15 @@ elseif redis.call('TTL', legacy) == -1 then
                             local digest = identities[old_id]
                             local suffix = digest and digest ~= '' and ':id:' .. digest or ':body:' .. fp
                             redis.call('SET', legacy .. suffix, '1', 'PX', remaining, 'NX')
-                            redis.call('SREM', legacy, fp)
                             if list == receipts then redis.call('DEL', key) end
                         end
-                    else
-                        redis.call('SREM', legacy, fp)
                     end
                 end
             end
         end
     end
     if next(pending) then return 'migration:' .. cjson.encode(pending) end
-    -- Remaining hashes have no delivery ID or timestamp. Never renew them.
+    -- Discard the set together, including hashes without dated receipts.
     redis.call('UNLINK', legacy)
     redis.call('UNLINK', receipts)
 end
@@ -840,6 +838,38 @@ mod tests {
         run(&["DEL", "queue:a:in", migrated]);
         let encrypted = crate::crypto::encrypt(&[7; 32], br#"{"webhook-id":"42"}"#).unwrap();
         let envelope = base64::engine::general_purpose::STANDARD.encode(encrypted);
+        // Two old writers could both pass SISMEMBER before either ran SADD.
+        let other = crate::crypto::encrypt(&[7; 32], br#"{"webhook-id":"43"}"#).unwrap();
+        let other = base64::engine::general_purpose::STANDARD.encode(other);
+        run(&["SADD", "dedup:a:in", "fp"]);
+        for (id, headers) in [("left", &envelope), ("right", &other)] {
+            let meta = format!("meta:{id}");
+            run(&[
+                "HSET",
+                &meta,
+                "fingerprint",
+                "fp",
+                "headers",
+                headers,
+                "received_at",
+                &now_nanos().to_string(),
+                "body",
+                "yes",
+            ]);
+            run(&["EXPIRE", &meta, "3600"]);
+            run(&["LPUSH", "queue:a:in", id]);
+        }
+        run(&["SET", "rate:a", "2", "EX", "86400"]);
+        for value in ["42", "43"] {
+            let digest = crate::crypto::fingerprint(format!("webhook-id:{value}").as_bytes());
+            let kind = format!("id:{digest}");
+            assert_eq!(admit("race-retry", &kind, "86400"), "duplicate");
+            run(&["DEL", &format!("dedup:a:in:{kind}")]);
+        }
+        assert_eq!(run(&["GET", "rate:a"]), "2");
+        assert_eq!(run(&["LLEN", "queue:a:in"]), "2");
+        run(&["DEL", "queue:a:in"]);
+
         run(&["SADD", "dedup:a:in", "fp"]);
         run(&[
             "HSET",
