@@ -225,30 +225,43 @@ handlers:
             (include_str!("../../README.md"), 0),
             (include_str!("../../SPEC.md"), 1),
         ] {
-            let mut pre_count = 0;
-            let mut post_count = 0;
-            for yaml in doc
-                .split("```yaml\n")
-                .skip(1)
-                .filter_map(|block| block.split_once("```"))
-                .map(|(yaml, _)| yaml)
-                .filter(|yaml| yaml.lines().any(|line| line.trim() == "handlers:"))
-            {
-                let config: Config = serde_yaml::from_str(yaml).unwrap();
-                for handler in config.handlers.values() {
-                    if let Some(pre) = &handler.hooks.pre {
-                        assert_kin_hook(pre, HookStdinMode::Body);
-                        pre_count += 1;
-                    }
-                    if let Some(post) = &handler.hooks.post {
-                        assert!(handler.hooks.pre.is_some());
-                        assert_kin_hook(post, HookStdinMode::Summary);
-                        post_count += 1;
-                    }
+            assert_documented_hooks(doc, expected_post);
+            let lf = doc.replace("\r\n", "\n");
+            assert_documented_hooks(&lf.replace('\n', "\r\n"), expected_post);
+            assert_documented_hooks(
+                &lf.replace("handlers:", "handlers: # routes"),
+                expected_post,
+            );
+        }
+    }
+
+    fn assert_documented_hooks(doc: &str, expected_post: usize) {
+        let mut pre_count = 0;
+        let mut post_count = 0;
+        let mut lines = doc.lines();
+        while let Some(line) = lines.next() {
+            if line.trim() != "```yaml" {
+                continue;
+            }
+            let yaml = lines
+                .by_ref()
+                .take_while(|line| line.trim() != "```")
+                .collect::<Vec<_>>()
+                .join("\n");
+            let config: Config = serde_yaml::from_str(&yaml).unwrap();
+            for handler in config.handlers.values() {
+                if let Some(pre) = &handler.hooks.pre {
+                    assert_kin_hook(pre, HookStdinMode::Body);
+                    pre_count += 1;
+                }
+                if let Some(post) = &handler.hooks.post {
+                    assert!(handler.hooks.pre.is_some());
+                    assert_kin_hook(post, HookStdinMode::Summary);
+                    post_count += 1;
                 }
             }
-            assert_eq!(pre_count, 1);
-            assert_eq!(post_count, expected_post);
         }
+        assert_eq!(pre_count, 1);
+        assert_eq!(post_count, expected_post);
     }
 }
