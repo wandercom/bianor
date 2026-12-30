@@ -1,4 +1,5 @@
 """``serve``: run ``tick`` every few seconds until stopped; the loop ``carry`` shares."""
+import codecs
 import json
 import os
 import signal
@@ -12,12 +13,10 @@ MAX_EVERY = 86400.0
 SLICE = 0.2  # longest sleep between looks at the stop flag
 
 
-def _line(out, obj):
+def _line(stream, encoder, obj):
     line = json.dumps(obj) + "\n"
-    # With -u, TextIOWrapper can report success even when the raw write returned None.
-    stream = getattr(out, "buffer", out)
-    if stream is not out:
-        line = line.encode(out.encoding, out.errors)
+    if encoder is not None:
+        line = encoder.encode(line)
     try:
         if stream.write(line) != len(line):
             raise BrokenPipeError("incomplete report")
@@ -53,6 +52,12 @@ def loop(every, out, step):
     thread it interrupts, and it does not raise, so a step is never cut inside
     a transaction); the loop sleeps in short slices and looks at it.
     """
+    # With -u, TextIOWrapper can hide a raw short write. Check the bytes
+    # directly, keeping one encoder for the stream so a BOM appears only once.
+    stream = getattr(out, "buffer", out)
+    encoder = None
+    if stream is not out:
+        encoder = codecs.getincrementalencoder(out.encoding)(out.errors)
     code = []
 
     def on_signal(signum, _frame):
@@ -65,7 +70,7 @@ def loop(every, out, step):
         try:
             line = step(lambda: bool(code))
             if line is not None:
-                _line(out, line)
+                _line(stream, encoder, line)
         except BrokenPipeError:
             if out is sys.stdout:
                 # Python retries buffered output at shutdown, overriding exit 1 on failure.
