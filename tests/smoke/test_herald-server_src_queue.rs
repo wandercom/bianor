@@ -156,3 +156,13 @@ fn zero_retention_does_not_order_requests_by_application_time() {
     let admission = admission.split_once(".query_async(conn)").unwrap().0;
     assert!(!admission.contains("msg.received_at"));
 }
+
+#[test]
+fn migration_does_not_date_receipts_from_account_activity() {
+    let source = source_text();
+    let script = source.split_once("const ENQUEUE: &str = r#\"").unwrap().1;
+    let migration = script.split_once("if next(pending)").unwrap().1;
+    let cleanup = migration.split_once("redis.call('UNLINK', legacy)").unwrap().0;
+    assert!(!cleanup.contains("rate"));
+    assert!(!cleanup.contains("redis.call("));
+}

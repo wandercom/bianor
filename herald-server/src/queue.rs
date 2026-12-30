@@ -182,19 +182,8 @@ elseif redis.call('EXISTS', legacy) == 1 then
         end
     end
     if next(pending) then return 'migration:' .. cjson.encode(pending) end
-    -- ACK erased the timestamp. Protect undated bodies only while their
-    -- original daily charge could still count, capped by current retention.
-    local grace = math.min(redis.call('PTTL', rate), ttl * 1000)
-    if grace > 0 then
-        local cursor = '0'
-        repeat
-            local batch = redis.call('SSCAN', legacy, cursor, 'COUNT', 256)
-            cursor = batch[1]
-            for _, fp in ipairs(batch[2]) do
-                redis.call('SET', legacy .. ':body:' .. fp, '1', 'PX', grace, 'NX')
-            end
-        until cursor == '0'
-    end
+    -- ACK removed the remaining receipts' timestamps. Discard the set
+    -- asynchronously without enumerating or renewing undated fingerprints.
     redis.call('UNLINK', legacy)
 end
 if ttl == 0 then
@@ -797,12 +786,16 @@ mod tests {
         assert!((1..=3600).contains(&run(&["TTL", &old_marker]).parse::<i64>().unwrap()));
         assert_eq!(admit("other-id", "id:other", "86400"), "queued");
 
-        // A legacy ACK deleted the receipt, but its daily charge is still live.
+        // An expired legacy ACK and unrelated recent traffic share an account.
         run(&["DEL", "queue:a:in", migrated]);
         run(&["SADD", "dedup:a:in", "fp"]);
         run(&["SET", "rate:a", "1", "EX", "60"]);
+        assert_eq!(admit("fresh", "body:fp", "30"), "queued");
+        assert_eq!(run(&["RPOP", "queue:a:in"]), "fresh");
+        run(&["DEL", "meta:fresh"]);
+        assert_eq!(run(&["GET", "rate:a"]), "2");
         assert_eq!(admit("old-ack-copy", "body:fp", "30"), "duplicate");
-        assert_eq!(run(&["GET", "rate:a"]), "1");
+        assert_eq!(run(&["GET", "rate:a"]), "2");
         assert_eq!(run(&["LLEN", "queue:a:in"]), "0");
         assert!((1..=30).contains(&run(&["TTL", migrated]).parse::<i64>().unwrap()));
         run(&["EXPIRE", migrated, "0"]);
@@ -820,7 +813,11 @@ mod tests {
         assert_eq!(run(&["LLEN", "queue:a:in"]), "2");
         assert_eq!(run(&["EXISTS", "dedup:a:in", "dedup:a:in:ack:fp"]), "0");
 
-        // ID-based requests migrated the undated body without consuming it.
+        // Only a new ID-less delivery can create the body marker.
+        assert_eq!(run(&["TTL", migrated]), "-2");
+        assert_eq!(admit("new-body", "body:fp", "86400"), "queued");
+        assert_eq!(admit("new-body-copy", "body:fp", "86400"), "duplicate");
+        assert_eq!(run(&["GET", "rate:a"]), "4");
         assert!((1..=86400).contains(&run(&["TTL", migrated]).parse::<i64>().unwrap()));
         run(&["DEL", migrated]);
 
