@@ -29,6 +29,7 @@ folder read, a folder write or a ``git`` command.
 import fcntl
 import json
 import os
+import sys
 import time
 
 from . import clock, commands, exchange, gitmail, mailfolder, serve
@@ -41,8 +42,16 @@ def carry(store, mail_dir, use_git, every, out):
         if data.get("node") is None:
             raise UsageError("carry needs a node name: run `node NAME` on this root first")
     if every is None:
-        out.write(json.dumps(once(store, mail_dir, use_git)) + "\n")
-        out.flush()
+        line = json.dumps(once(store, mail_dir, use_git)) + "\n"
+        try:
+            out.write(line)
+            out.flush()
+        except BrokenPipeError:
+            if out is sys.stdout:
+                # Keep Python's shutdown flush from overriding exit 1.
+                with open(os.devnull, "wb") as sink:
+                    os.dup2(sink.fileno(), out.fileno())
+            return 1
         return 0
 
     def step(stop):
