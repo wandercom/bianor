@@ -19,10 +19,12 @@ PILOT = {
 
 def instant(value: Any) -> datetime:
     if not isinstance(value, str) or not re.fullmatch(
-        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z", value
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z", value, re.ASCII
     ):
         raise ValueError("invalid supplied observation timestamp")
-    return datetime.fromisoformat(value)
+    # Python 3.9's fromisoformat rejects Z and some fractional widths.
+    fmt = "%Y-%m-%dT%H:%M:%S.%f%z" if "." in value else "%Y-%m-%dT%H:%M:%S%z"
+    return datetime.strptime(value, fmt)
 
 
 def correlate(value: Any) -> dict:

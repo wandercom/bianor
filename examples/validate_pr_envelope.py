@@ -119,12 +119,8 @@ def main() -> int:
         raw = sys.stdin.read(32001)
         if len(raw) > 32000:
             raise ValueError("oversize fixture")
-        try:
-            value = json.loads(raw, object_pairs_hook=unique)
-        except RecursionError as exc:
-            raise ValueError("fixture nesting too deep") from exc
-        result = validate(value)
-    except (ValueError, TypeError, KeyError, IndexError):
+        result = validate(json.loads(raw, object_pairs_hook=unique))
+    except (ValueError, TypeError, KeyError, IndexError, RecursionError):
         print(
             json.dumps(
                 {
