@@ -6,6 +6,20 @@ from wake import clock, text
 
 
 class MosaicPrecision(unittest.TestCase):
+    def test_timezone_with_unchanged_fields(self):
+        label = "2044-03-01T00:00:00.0000011Z"
+        original = clock.parse(label)
+        earlier = clock.parse("2044-03-01T00:00:00.0000010Z")
+        deadline = clock.parse("2044-03-01T00:00:01.000001Z")
+        for field in ("second", "microsecond"):
+            with self.subTest(field=field):
+                moment = original.replace(
+                    tzinfo=original.tzinfo, **{field: getattr(original, field)}
+                )
+                self.assertEqual(clock.format(moment), label)
+                self.assertGreater(clock.order_key(moment), clock.order_key(earlier))
+                self.assertEqual(clock.whole_seconds(moment, deadline), 0)
+
     def test_repeated_timezone_replacement(self):
         utc = "2044-03-01T00:00:00."
         deadline = "2044-03-01T00:00:01.000001Z"
