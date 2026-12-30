@@ -31,6 +31,10 @@ class RunnerDiagnostics(unittest.TestCase):
         result = self.fail_with_stderr("\n  \t\n  missing input \t\nmore details\n")
         self.assertEqual(result, (False, "exit status 7: missing input"))
 
+    def test_reason_removes_embedded_control_character(self):
+        self.assertEqual(self.fail_with_stderr("a\x07b"),
+                         (False, "exit status 7: ab"))
+
     def test_reason_length_limit(self):
         reason = "a" * 199 + "b"
         for message in (reason, reason + "c"):
