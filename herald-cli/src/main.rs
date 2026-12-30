@@ -36,6 +36,13 @@ enum Commands {
     Show,
 }
 
+fn validate_handlers(config: &Config) -> Result<(), &'static str> {
+    if config.handlers.is_empty() {
+        return Err("No handlers configured. Add handlers to your config file.");
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -51,6 +58,10 @@ async fn main() {
         Commands::Check => {
             match Config::load(&config_path) {
                 Ok(config) => {
+                    if let Err(message) = validate_handlers(&config) {
+                        eprintln!("{message}");
+                        std::process::exit(1);
+                    }
                     println!("Config valid: {}", config_path.display());
                     println!("  Server: {}", config.server);
                     println!("  Connection: {:?}", config.connection);
@@ -88,8 +99,8 @@ async fn main() {
                 }
             };
 
-            if config.handlers.is_empty() {
-                eprintln!("No handlers configured. Add handlers to your config file.");
+            if let Err(message) = validate_handlers(&config) {
+                eprintln!("{message}");
                 std::process::exit(1);
             }
 
@@ -116,5 +127,31 @@ async fn main() {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(handlers: &str) -> Config {
+        let yaml = format!("server: http://localhost.invalid\napi_key: fixture\n{handlers}");
+        serde_yaml::from_str(&yaml).unwrap()
+    }
+
+    #[test]
+    fn rejects_empty_handlers() {
+        assert!(validate_handlers(&fixture("handlers: {}\n")).is_err());
+    }
+
+    #[test]
+    fn rejects_omitted_handlers() {
+        assert!(validate_handlers(&fixture("")).is_err());
+    }
+
+    #[test]
+    fn accepts_one_handler() {
+        let config = fixture("handlers:\n  example:\n    command: echo\n");
+        assert_eq!(validate_handlers(&config), Ok(()));
     }
 }
