@@ -87,13 +87,47 @@ def stop_detached(root):
     return {pid for _, pid in detached}
 
 
+def output_owner(proc):
+    # A double fork followed by setsid loses both ancestry and session.
+    # Match only writers of this invocation's still-open private pipes.
+    readers = {os.fstat(stream.fileno()).st_ino for stream in (proc.stdout, proc.stderr)
+               if not stream.closed}
+    readers.discard(0)
+    if sys.platform == "darwin":
+        import ctypes
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+        # Darwin pipe_fdinfo ends with pipe_handle, pipe_peerhandle and
+        # the pipe status word. Each end has its own inode on macOS.
+        info = (ctypes.c_uint64 * 23)()
+
+        def matches(pid):
+            for fd in (1, 2):
+                size = libproc.proc_pidfdinfo(pid, fd, 6, info, ctypes.sizeof(info))
+                if size == ctypes.sizeof(info) and info[21] in readers:
+                    return True
+            return False
+    else:
+        pipes = {"pipe:[%d]" % inode for inode in readers}
+
+        def matches(pid):
+            for fd in (1, 2):
+                try:
+                    if os.readlink("/proc/%d/fd/%d" % (pid, fd)) in pipes:
+                        return True
+                except OSError:
+                    continue
+            return False
+    return matches
+
+
 def stop_session(proc):
     # Keep the leader unreaped to reserve its session ID during cleanup.
     try:
+        matches = output_owner(proc)
         detached = stop_detached(proc.pid)
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
         # Allow descendants to release locks, but don't wait indefinitely
         # for another process to reap zombies.
@@ -107,7 +141,7 @@ def stop_session(proc):
                     if pid in detached:
                         # Wait for lock release without signalling a reused PID.
                         found = True
-                    elif os.getsid(pid) == proc.pid:
+                    elif matches(pid) or os.getsid(pid) == proc.pid:
                         os.kill(pid, signal.SIGKILL)
                         found = True
                 except (ProcessLookupError, PermissionError):
