@@ -110,13 +110,18 @@ def _state(name, root):
     if not isinstance(data, dict) or not {"bots", "requests", "events"} <= set(data):
         raise StoreError("root %s: %s is not a bianor-wake state file" % (name, path))
     if data.get("node") not in (None, name):
-        raise StoreError("root %s calls itself %s; use that name in the settings"
-                         % (name, data["node"]))
+        raise StoreError("root %s has another node name; use that name in the settings" % name)
     try:
         _check(data)
     except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
-        raise StoreError("root %s: its state file is damaged: %s" % (name, exc))
+        # Other errors can quote the file, and so someone's words, to a reader who gets none.
+        about = str(exc) if isinstance(exc, _Damaged) else "a field is missing or has the wrong form"
+        raise StoreError("root %s: its state file is damaged: %s" % (name, about)) from None
     return data
+
+
+class _Damaged(ValueError):
+    """What is wrong, in fixed words that never quote the file."""
 
 
 def _check(data):
@@ -124,24 +129,24 @@ def _check(data):
     def texts(*values):
         for value in values:
             if not isinstance(value, str):
-                raise ValueError("%r is not text" % type(value).__name__)
+                raise _Damaged("something that should be text is not")
 
     def lists(*values):
         for value in values:
             if not isinstance(value, list) or not value:
-                raise ValueError("a list is missing or empty")
+                raise _Damaged("a list is missing or empty")
 
     if not (isinstance(data["bots"], dict) and isinstance(data["requests"], list)
             and isinstance(data["events"], list)):
-        raise ValueError("bots, requests or events has the wrong shape")
+        raise _Damaged("bots, requests or events has the wrong shape")
     texts(*data["bots"].keys())
     known = set()
     for req in data["requests"]:
         lists(req["to"], req["holders"])
         if req["state"] not in _STATES:
-            raise ValueError("a request has an unknown state")
+            raise _Damaged("a request has an unknown state")
         if req["id"] in known:
-            raise ValueError("two requests have one id")
+            raise _Damaged("two requests have one id")
         known.add(req["id"])
         texts(req["id"], req["from"], req["subject"], req["body"], req["state"], *req["to"])
         texts(lifecycle.holder(req), *(turn["bot"] for turn in req["holders"]))
@@ -151,14 +156,14 @@ def _check(data):
         if "origin" in req:
             texts(req["origin"]["node"], req["origin"]["request"])
             if type(req["origin"]["turn"]) is not int:
-                raise ValueError("a turn is not a number")
+                raise _Damaged("a turn is not a number")
     for event in data["events"]:
         texts(event["kind"], *(event[k] for k in ("request", "bot", "detail") if event[k] is not None))
         clock.parse(event["at"])
         if event["kind"] not in KINDS:
-            raise ValueError("an event has an unknown kind")
+            raise _Damaged("an event has an unknown kind")
         if event["request"] is not None and event["request"] not in known:
-            raise ValueError("an event names a request that is not there")
+            raise _Damaged("an event names a request that is not there")
 
 
 def account():

@@ -22,21 +22,24 @@ class Audit(Across):
         self.listen("b", "X")
         self.looked = self.home / "looks.jsonl"
 
-    def audit(self, *args, places="ab", admins=(ME,), readers=(), code=0, now=30,
-              mode=0o600, env=(), **changes):
+    def audit(self, *args, code=0, **options):
+        done = self.run_audit(*args, **options)
+        self.assertEqual(done.returncode, code, (args, done.stdout, done.stderr))
+        self.assertNotIn("Traceback", done.stderr)
+        return done.stdout
+
+    def run_audit(self, *args, places="ab", admins=(ME,), readers=(), now=30,
+                  mode=0o600, env=(), **changes):
         chosen = {"schema": "bianor-audit/1", "roots": {p: str(self.root(p)) for p in places},
                   "admins": list(admins), "readers": list(readers), "looks": str(self.looked),
                   "runs_as": None}
         path = self.home / "audit.json"
         path.write_text(json.dumps({**chosen, **changes}))
         path.chmod(mode)
-        done = subprocess.run(
+        return subprocess.run(
             [sys.executable, AUDIT, "--settings", path, *args], cwd=self.home, timeout=20,
             capture_output=True, text=True,
             env=dict(self.environment, BIANOR_WAKE_NOW=at(now).isoformat(), **dict(env)))
-        self.assertEqual(done.returncode, code, (args, done.stdout, done.stderr))
-        self.assertNotIn("Traceback", done.stderr)
-        return done.stdout
 
     def shown(self, *args, **options):
         return json.loads(self.audit(*args, **options))
@@ -198,6 +201,30 @@ class Audit(Across):
             self.assertIsNone(self.shown("count", "done", *window))
             self.audit("feed", *window, code=1)
             self.assertEqual(self.audit("bots", code=1), "")
+
+    def test_an_error_never_quotes_the_record(self):
+        """Catch words that ended up in the wrong field and came out in an error."""
+        self.finished()
+        state = self.root("a") / "state.json"
+        good, secret = json.loads(state.read_text()), "SECRET-words"
+        window = (at(1).isoformat(), at(60).isoformat())
+        for damage in (lambda d: d["events"][0].update(at=secret),
+                       lambda d: d["events"][0].update(kind=secret),
+                       lambda d: d["events"][0].update(request=secret),
+                       lambda d: d["requests"][0].update(created=secret),
+                       lambda d: d["requests"][0].update(state=secret),
+                       lambda d: d["events"][0].update(at="0001-01-01T00:00:00+23:00"),
+                       lambda d: d["requests"][0].update(to={secret: 1}),
+                       lambda d: d["requests"].append(secret),
+                       lambda d: d.update(node=secret)):
+            bad = json.loads(json.dumps(good))
+            damage(bad)
+            state.write_text(json.dumps(bad))
+            for command in (("count", "done", *window), ("feed", *window), ("bots",), ("export",)):
+                done = self.run_audit(*command)
+                self.assertEqual(done.returncode, 0 if command[0] == "count" else 1)
+                self.assertTrue(done.stderr)
+                self.assertNotIn(secret, done.stdout + done.stderr)
 
     def test_the_person_to_tell_is_words(self):
         """Catch the free text of --escalate in a list, where no reason was given."""
