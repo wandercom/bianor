@@ -75,9 +75,24 @@ pub async fn register(
 
     let created_at = queue::now_seconds();
 
-    let claimed =
-        auth::register_account(&mut conn, &api_key, &body.customer_id, Tier::Free, created_at)
-            .await?;
+    // Prepare both values before the claim so encoding cannot strand a name.
+    let ingest_auth = body
+        .ingest_auth
+        .as_ref()
+        .map(|auth| auth::encode_ingest_auth(auth, &state.config.service_encryption_key))
+        .transpose()?;
+    let config = body.config.as_ref().map(auth::encode_customer_config).transpose()?;
+
+    let claimed = auth::register_account(
+        &mut conn,
+        &api_key,
+        &body.customer_id,
+        Tier::Free,
+        created_at,
+        ingest_auth.as_deref(),
+        config.as_deref(),
+    )
+    .await?;
     let existing = if claimed {
         None
     } else {
@@ -91,22 +106,13 @@ pub async fn register(
         Some(auth::lookup_account(&mut conn, &current).await?)
     };
 
-    if let Some(ref ingest_auth) = body.ingest_auth {
-        auth::store_ingest_auth(
-            &mut conn,
-            &body.customer_id,
-            ingest_auth,
-            &state.config.service_encryption_key,
-        )
-        .await?;
-    }
-
-    // Store/update customer config if provided
-    if let Some(ref config) = body.config {
-        auth::store_customer_config(&mut conn, &body.customer_id, config).await?;
-    }
-
     if let Some(account) = existing {
+        if let Some(encoded) = ingest_auth.as_deref() {
+            auth::store_ingest_auth(&mut conn, &body.customer_id, encoded).await?;
+        }
+        if let Some(json) = config.as_deref() {
+            auth::store_customer_config(&mut conn, &body.customer_id, json).await?;
+        }
         return Ok((
             StatusCode::OK,
             Json(json!({

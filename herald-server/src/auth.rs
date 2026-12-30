@@ -99,6 +99,8 @@ pub async fn register_account(
     customer_id: &str,
     tier: Tier,
     created_at: i64,
+    ingest_auth: Option<&str>,
+    config: Option<&str>,
 ) -> Result<bool, HeraldError> {
     let tier_str = match tier {
         Tier::Free => "free",
@@ -118,14 +120,35 @@ pub async fn register_account(
         if not redis.call('SET', KEYS[1], ARGV[1], 'NX') then
             return 0
         end
-        redis.call('SET', KEYS[2], ARGV[2])
+        -- Redis scripts isolate writes but do not roll them back on error.
+        -- Publish all supplied settings in one final command so neither
+        -- setting can survive a failed registration. Empty means omitted.
+        local function publish()
+            redis.call('SET', KEYS[2], ARGV[2])
+            if ARGV[3] ~= '' and ARGV[4] ~= '' then
+                redis.call('MSET', KEYS[3], ARGV[3], KEYS[4], ARGV[4])
+            elseif ARGV[3] ~= '' then
+                redis.call('SET', KEYS[3], ARGV[3])
+            elseif ARGV[4] ~= '' then
+                redis.call('SET', KEYS[4], ARGV[4])
+            end
+        end
+        local ok = pcall(publish)
+        if not ok then
+            redis.call('DEL', KEYS[1], KEYS[2])
+            return redis.error_reply('ERR account registration failed')
+        end
         return 1
         "#,
     )
     .key(format!("customer_apikey:{customer_id}"))
     .key(format!("apikey:{api_key}"))
+    .key(format!("ingest_auth:{customer_id}"))
+    .key(format!("config:{customer_id}"))
     .arg(api_key)
     .arg(json.to_string())
+    .arg(ingest_auth.unwrap_or_default())
+    .arg(config.unwrap_or_default())
     .invoke_async(conn)
     .await?;
 
@@ -146,18 +169,23 @@ pub enum IngestAuth {
     Hmac { key: String, header: String },
 }
 
-/// Store ingest auth config in Redis (encrypted).
-pub async fn store_ingest_auth(
-    conn: &mut redis::aio::MultiplexedConnection,
-    customer_id: &str,
+pub fn encode_ingest_auth(
     auth: &IngestAuth,
     encryption_key: &[u8; 32],
-) -> Result<(), HeraldError> {
+) -> Result<String, HeraldError> {
     let json = serde_json::to_vec(auth)
         .map_err(|e| HeraldError::Internal(format!("serialize ingest_auth: {e}")))?;
     let encrypted = crypto::encrypt(encryption_key, &json)?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(&encrypted);
+    Ok(encoded)
+}
 
+/// Store ingest auth config in Redis (encrypted).
+pub async fn store_ingest_auth(
+    conn: &mut redis::aio::MultiplexedConnection,
+    customer_id: &str,
+    encoded: &str,
+) -> Result<(), HeraldError> {
     let _: () = redis::cmd("SET")
         .arg(format!("ingest_auth:{customer_id}"))
         .arg(encoded)
@@ -307,15 +335,18 @@ impl CustomerConfig {
     }
 }
 
+pub fn encode_customer_config(config: &CustomerConfig) -> Result<String, HeraldError> {
+    let json = serde_json::to_string(config)
+        .map_err(|e| HeraldError::Internal(format!("serialize config: {e}")))?;
+    Ok(json)
+}
+
 /// Store customer config in Redis (plain JSON — no secrets in config).
 pub async fn store_customer_config(
     conn: &mut redis::aio::MultiplexedConnection,
     customer_id: &str,
-    config: &CustomerConfig,
+    json: &str,
 ) -> Result<(), HeraldError> {
-    let json = serde_json::to_string(config)
-        .map_err(|e| HeraldError::Internal(format!("serialize config: {e}")))?;
-
     let _: () = redis::cmd("SET")
         .arg(format!("config:{customer_id}"))
         .arg(json)

@@ -157,3 +157,18 @@ fn registration_guards_writes_and_only_issues_one_key() {
     assert!(conflict < handler.find("auth::store_ingest_auth").unwrap());
     assert!(conflict < handler.find("auth::store_customer_config").unwrap());
 }
+
+#[test]
+fn new_registration_cannot_fail_on_a_later_settings_write() {
+    let handler = source_text();
+    let auth = std::fs::read_to_string(workspace_root().join("herald-server/src/auth.rs")).unwrap();
+    let claim = handler.find("auth::register_account").unwrap();
+    assert!(handler.find("auth::encode_ingest_auth").unwrap() < claim);
+    assert!(handler.find("auth::encode_customer_config").unwrap() < claim);
+    let owner = handler.find("if let Some(account) = existing").unwrap();
+    assert!(owner < handler.find("auth::store_ingest_auth").unwrap());
+    assert!(owner < handler.find("auth::store_customer_config").unwrap());
+    let publish = auth.find("pcall(publish)").unwrap();
+    let rollback = auth.find("redis.call('DEL', KEYS[1], KEYS[2])").unwrap();
+    assert!(publish < rollback);
+}
