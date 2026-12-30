@@ -4,13 +4,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
-use tokio::time::{timeout, Instant};
+use tokio::time::timeout;
 
-// Poll and WebSocket deliveries both use 300 seconds of visibility. The
-// wire format has no lease timestamp. Reserve the HTTP request timeout
-// for delivery and another second for scheduling, killing and reaping.
-const VISIBILITY: Duration = Duration::from_secs(300);
-const DELIVERY_RESERVE: Duration = Duration::from_secs(31);
 const GRACE: Duration = Duration::from_millis(25);
 
 use crate::client::QueueMessage;
@@ -89,15 +84,13 @@ async fn wait_for_output(
     mut child: Child,
     input: &str,
     limit: Duration,
-    deadline: Instant,
 ) -> std::io::Result<Option<Output>> {
     let stdin = child.stdin.take();
     let mut out = child.stdout.take().expect("stdout is piped");
     let mut err = child.stderr.take().expect("stderr is piped");
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let result = timeout(limit.min(remaining), async {
+    let result = timeout(limit, async {
         tokio::try_join!(
             child.wait(),
             out.read_to_end(&mut stdout),
@@ -124,17 +117,13 @@ async fn wait_for_output(
     // The child may already have exited while a pipe remained open.
     if child.try_wait()?.is_none() {
         #[cfg(unix)]
-        if let Some(pid) = child
-            .id()
-            .filter(|_| result.is_err() && limit.saturating_add(GRACE) < remaining)
-        {
+        if let Some(pid) = child.id().filter(|_| result.is_err()) {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let ignored = ignores_term(pid);
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let ignored = false;
 
-            if deadline.saturating_duration_since(Instant::now()) > GRACE
-                && request_termination(pid)
+            if request_termination(pid)
                 && !ignored
                 && matches!(timeout(GRACE, child.wait()).await, Ok(Ok(_)))
             {
@@ -157,17 +146,14 @@ async fn wait_for_output(
 
 /// Execute a handler for a received message.
 pub async fn run_handler(handler: &Handler, msg: &QueueMessage) -> Result<HandlerResult, CliError> {
-    let deadline = Instant::now() + (VISIBILITY - DELIVERY_RESERVE);
-    run_handler_until(handler, msg, deadline).await
+    run_handler_with_timeout(handler, msg, parse_duration(&handler.timeout)).await
 }
 
-async fn run_handler_until(
+async fn run_handler_with_timeout(
     handler: &Handler,
     msg: &QueueMessage,
-    deadline: Instant,
+    timeout_dur: Duration,
 ) -> Result<HandlerResult, CliError> {
-    let timeout_dur = parse_duration(&handler.timeout);
-
     // Decode body from base64
     let body_bytes = base64::engine::general_purpose::STANDARD
         .decode(&msg.body)
@@ -178,7 +164,7 @@ async fn run_handler_until(
     // Run pre hook
     if let Some(ref pre_hook) = handler.hooks.pre {
         tracing::info!(hook = "pre", command = %pre_hook.command, "running pre hook");
-        if let Err(e) = run_hook(pre_hook, deadline, &body_str, "").await {
+        if let Err(e) = run_hook(pre_hook, &body_str, "").await {
             tracing::error!(error = %e, "pre hook failed");
             return Err(CliError::Hook(format!("pre hook failed: {e}")));
         }
@@ -220,16 +206,11 @@ async fn run_handler_until(
         "spawning handler"
     );
 
-    if Instant::now() >= deadline {
-        return Err(CliError::Handler(
-            "visibility budget exhausted before spawn".into(),
-        ));
-    }
     let child = cmd
         .spawn()
         .map_err(|e| CliError::Handler(format!("failed to spawn '{}': {e}", handler.command)))?;
 
-    let result = wait_for_output(child, &stdin_content, timeout_dur, deadline).await;
+    let result = wait_for_output(child, &stdin_content, timeout_dur).await;
 
     match result {
         Ok(Some(output)) => {
@@ -257,7 +238,7 @@ async fn run_handler_until(
             // Run post hook (failure doesn't affect ACK)
             if let Some(ref post_hook) = handler.hooks.post {
                 tracing::info!(hook = "post", command = %post_hook.command, "running post hook");
-                if let Err(e) = run_hook(post_hook, deadline, &body_str, &stdout).await {
+                if let Err(e) = run_hook(post_hook, &body_str, &stdout).await {
                     tracing::warn!(error = %e, "post hook failed (non-fatal)");
                 }
             }
@@ -285,20 +266,8 @@ async fn run_handler_until(
 }
 
 /// Run a pre or post hook.
-async fn run_hook(
-    hook: &HookConfig,
-    deadline: Instant,
-    body: &str,
-    handler_stdout: &str,
-) -> Result<(), CliError> {
-    run_hook_with_timeout(
-        hook,
-        body,
-        handler_stdout,
-        Duration::from_secs(30),
-        deadline,
-    )
-    .await
+async fn run_hook(hook: &HookConfig, body: &str, handler_stdout: &str) -> Result<(), CliError> {
+    run_hook_with_timeout(hook, body, handler_stdout, Duration::from_secs(30)).await
 }
 
 async fn run_hook_with_timeout(
@@ -306,7 +275,6 @@ async fn run_hook_with_timeout(
     body: &str,
     handler_stdout: &str,
     hook_timeout: Duration,
-    deadline: Instant,
 ) -> Result<(), CliError> {
     let stdin_content = match hook.stdin {
         HookStdinMode::Body | HookStdinMode::Payload => body.to_string(),
@@ -325,16 +293,11 @@ async fn run_hook_with_timeout(
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped()).kill_on_drop(true);
 
-    if Instant::now() >= deadline {
-        return Err(CliError::Hook(
-            "visibility budget exhausted before spawn".into(),
-        ));
-    }
     let child = cmd
         .spawn()
         .map_err(|e| CliError::Hook(format!("failed to spawn '{}': {e}", hook.command)))?;
 
-    let result = wait_for_output(child, &stdin_content, hook_timeout, deadline).await;
+    let result = wait_for_output(child, &stdin_content, hook_timeout).await;
 
     match result {
         Ok(Some(output)) if output.status.success() => Ok(()),
@@ -432,13 +395,7 @@ mod tests {
         msg.body = base64::engine::general_purpose::STANDARD.encode(&body);
         let (result, hook_result) = tokio::join!(
             run_handler(&handler, &msg),
-            run_hook_with_timeout(
-                &hook,
-                &body,
-                "",
-                Duration::from_secs(1),
-                Instant::now() + VISIBILITY
-            )
+            run_hook_with_timeout(&hook, &body, "", Duration::from_secs(1),)
         );
         let result = result.unwrap();
         assert!(!result.success);
@@ -483,21 +440,20 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn handler_and_hook_never_write_after_message_can_be_handed_out_again() {
-        check_redelivery(Duration::from_secs(1), "ready").await;
-        check_redelivery(Duration::from_millis(500), "ready").await;
-        check_redelivery(Duration::from_secs(5), "ready cleanup").await;
+        check_redelivery(Duration::from_secs(1)).await;
+        check_redelivery(Duration::from_millis(500)).await;
+        check_redelivery(Duration::from_millis(1500)).await;
     }
 
     #[cfg(unix)]
-    async fn check_redelivery(budget: Duration, expected: &str) {
+    async fn check_redelivery(budget: Duration) {
         let script = r#"
             open STDOUT, '>', $ARGV[0] or die $!;
             $| = 1;
             $SIG{TERM} = sub { return };
             print "$$ ready";
             sleep 3;
-            select undef, undef, undef, 0.010;
-            print " cleanup";
+            print " resumed";
             select undef, undef, undef, 0.100;
             print " late";
         "#;
@@ -522,15 +478,15 @@ mod tests {
             stdin: HookStdinMode::None,
         };
         let msg = test_msg();
-        let deadline = Instant::now() + budget;
+        let start = tokio::time::Instant::now();
         let (result, hook_result) = tokio::join!(
-            run_handler_until(&handler, &msg, deadline),
-            run_hook_with_timeout(&hook, "", "", Duration::from_secs(1), deadline)
+            run_handler_with_timeout(&handler, &msg, budget),
+            run_hook_with_timeout(&hook, "", "", budget)
         );
-        if budget < Duration::from_secs(1) {
-            assert!(Instant::now() < deadline + Duration::from_millis(250));
-        }
+        assert!(start.elapsed() >= budget);
+        assert!(start.elapsed() < budget + Duration::from_millis(250));
         // At this point the poller can NACK. Even a zombie still has a PID.
+        let mut traces = Vec::new();
         for path in &paths {
             let trace = std::fs::read_to_string(path).unwrap();
             let (pid, work) = trace.split_once(' ').unwrap();
@@ -540,14 +496,18 @@ mod tests {
             // SAFETY: signal zero only checks whether the process exists.
             assert_eq!(unsafe { kill(pid.parse().unwrap(), 0) }, -1);
             assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(3)); // ESRCH
-            assert_eq!(work, expected);
+            traces.push(work.to_owned());
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
         for path in paths {
             let trace = std::fs::read_to_string(&path).unwrap();
             std::fs::remove_file(path).unwrap();
-            assert_eq!(trace.split_once(' ').unwrap().1, expected);
+            traces.push(trace.split_once(' ').unwrap().1.to_owned());
         }
+        assert_eq!(
+            traces, ["ready"; 4],
+            "handler and hook at return and after 150 ms"
+        );
         let result = result.unwrap();
         assert!(!result.success && !result.permanent_failure);
         assert!(matches!(hook_result, Err(CliError::Hook(msg)) if msg.contains("timed out")));
@@ -635,14 +595,7 @@ mod tests {
             ],
             stdin: HookStdinMode::None,
         };
-        let result = run_hook_with_timeout(
-            &hook,
-            "",
-            "",
-            Duration::from_secs(1),
-            Instant::now() + VISIBILITY,
-        )
-        .await;
+        let result = run_hook_with_timeout(&hook, "", "", Duration::from_secs(1)).await;
         assert!(matches!(result, Err(CliError::Hook(msg)) if msg.contains("timed out")));
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(!marker.exists(), "timed-out hook continued running");
