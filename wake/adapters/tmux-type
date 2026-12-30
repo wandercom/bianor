@@ -34,7 +34,7 @@ class Refused(Exception):
 
 class Args(argparse.ArgumentParser):
     def error(self, message):
-        sys.stderr.write("tmux-type: %s\n" % message)
+        sys.stderr.write("tmux-type: %s\n" % " ".join(message.splitlines()))
         sys.exit(2)
 
 
