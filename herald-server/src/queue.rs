@@ -117,6 +117,8 @@ pub async fn depth(
 const ENQUEUE: &str = r#"
 local marker, rate, queue, meta = unpack(KEYS)
 local ttl, daily, capacity, channel, id = unpack(ARGV, 1, 5)
+-- EXPIRE 0 deletes both keys immediately, leaving an unreadable queue entry.
+if ttl == '0' then ttl = '1' end
 if redis.call('EXISTS', marker) == 1 then return 'duplicate' end
 if tonumber(redis.call('GET', rate) or '0') >= tonumber(daily) then return 'limited' end
 if redis.call('LLEN', queue) >= tonumber(capacity) then return 'full' end
@@ -462,6 +464,59 @@ pub fn nanos_to_seconds(nanos: u128) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_retention_admits_one_copy_until_expiry() {
+        use std::process::{Child, Command};
+
+        struct Server(Child);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let socket = dir.join("r.sock");
+        let _server = Server(Command::new("redis-server")
+            .current_dir(&dir)
+            .args(["--port", "0", "--save", "", "--unixsocket", "r.sock"])
+            .spawn().unwrap());
+        for _ in 0..200 {
+            if socket.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let run = |args: &[&str]| {
+            let output = Command::new("redis-cli")
+                .current_dir(&dir)
+                .args(["-s", "r.sock", "--raw"]).args(args).output().unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let send = |id: &str| run(&[
+            "EVAL", ENQUEUE, "4", "dedup:a:in:id:one", "rate:a", "queue:a:in",
+            &format!("meta:{id}"), "0", "100", "100", "notify", id, "body", "yes",
+        ]);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| send("m1"));
+            let mut results = [send("m2"), first.join().unwrap()];
+            results.sort();
+            assert_eq!(results, ["duplicate", "queued"]);
+        });
+        assert_eq!(run(&["GET", "rate:a"]), "1");
+        assert_eq!(run(&["LLEN", "queue:a:in"]), "1");
+        let id = run(&["LINDEX", "queue:a:in", "0"]);
+        assert_eq!(run(&["HGET", &format!("meta:{id}"), "body"]), "yes");
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_eq!(send("m3"), "queued");
+        drop(_server);
+        std::fs::remove_file(socket).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn markers_separate_accounts_endpoints_and_identity_sources() {
