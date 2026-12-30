@@ -41,8 +41,13 @@ def carry(store, mail_dir, use_git, every, out):
         if data.get("node") is None:
             raise UsageError("carry needs a node name: run `node NAME` on this root first")
     if every is None:
-        out.write(json.dumps(once(store, mail_dir, use_git)) + "\n")
-        out.flush()
+        line = json.dumps(once(store, mail_dir, use_git)) + "\n"
+        try:
+            out.write(line)
+            out.flush()
+        except BrokenPipeError:
+            serve.discard_stdout(out)
+            return 1
         return 0
 
     def step(stop):
