@@ -12,14 +12,16 @@ class ProgramReads(Across):
     def test_feed_and_count_leave_only_admin_looks(self):
         self.listen("a")
         settings = self.home / "audit.json"
-        settings.write_text(json.dumps({
+        config = {
             "schema": "bianor-audit/1", "roots": {"a": str(self.root("a"))},
             "admins": [ME], "readers": [], "runs_as": None,
             "looks": str(self.home / "looks.jsonl"),
-        }))
-        settings.chmod(0o600)
+        }
 
-        def audit(*args):
+        def audit(*args, reader_only=False):
+            roles = {"admins": [], "readers": [ME]} if reader_only else {}
+            settings.write_text(json.dumps({**config, **roles}))
+            settings.chmod(0o600)
             return subprocess.run(
                 [sys.executable, AUDIT, "--settings", settings, *args],
                 cwd=self.home, env=self.environment, capture_output=True,
@@ -30,5 +32,7 @@ class ProgramReads(Across):
         window = (at(0).isoformat(), at(60).isoformat())
         audit("feed", *window)
         audit("count", "sent", *window)
+        audit("feed", *window, reader_only=True)
+        audit("count", "sent", *window, reader_only=True)
         looks = json.loads(audit("looks"))["looks"]
         self.assertEqual([entry["looked_at"] for entry in looks], ["bots", "looks"])
