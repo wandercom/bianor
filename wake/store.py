@@ -80,7 +80,10 @@ class Store:
             return _empty()
         except (OSError, ValueError) as exc:
             raise StoreError("cannot read %s: %s" % (self._state, exc))
-        if not isinstance(data, dict) or not {"bots", "requests", "events"} <= set(data):
+        if (not isinstance(data, dict)
+                or not isinstance(data.get("bots"), dict)
+                or not isinstance(data.get("requests"), list)
+                or not isinstance(data.get("events"), list)):
             raise StoreError("%s is not a bianor-wake state file" % self._state)
         return data
 
