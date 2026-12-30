@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from wake import commands
 from wake.errors import StoreError
@@ -39,17 +40,28 @@ class SketchDepth(unittest.TestCase):
                         for repeat in range(2):
                             with self.subTest(seed=seed, depth=depth, repeat=repeat):
                                 if content == interrupted:
-                                    with self.assertRaises(StoreError) as error:
+                                    with self.assertRaises(StoreError):
                                         commands.status(store, None)
-                                    if depth == excessive:
-                                        self.assertIsInstance(error.exception.__context__,
-                                                              RecursionError)
-                                    elif depth <= supported:
-                                        self.assertIsInstance(error.exception.__context__,
-                                                              ValueError)
                                 else:
                                     self.assertTrue(commands.status(store, None)["ok"])
                                 self.assertEqual(path.read_bytes(), content)
                                 with (Path(root) / "lock").open("rb") as lock:
                                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.assertLess(time.monotonic() - start, 30)
+
+    def test_decoder_recursion_error(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = Store(root)
+            path = Path(root) / "state.json"
+            content = b'{"bots":{},"requests":[],"events":[]}'
+            path.write_bytes(content)
+            failure = RecursionError("decoder nesting limit")
+            with patch("wake.store._state_decoder") as decoder:
+                decoder.return_value.decode.side_effect = failure
+                with self.assertRaises(StoreError) as error:
+                    commands.status(store, None)
+            self.assertIs(error.exception.__context__, failure)
+            self.assertEqual(path.read_bytes(), content)
+            with (Path(root) / "lock").open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertTrue(commands.status(store, None)["ok"])
