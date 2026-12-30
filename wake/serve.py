@@ -1,4 +1,6 @@
 """``serve``: run ``tick`` every few seconds until stopped; the loop ``carry`` shares."""
+import codecs
+import io
 import json
 import os
 import signal
@@ -13,8 +15,26 @@ SLICE = 0.2  # longest sleep between looks at the stop flag
 
 
 def _line(out, obj):
-    out.write(json.dumps(obj) + "\n")
-    out.flush()  # a reader on a pipe must see the line while serve keeps running
+    line = json.dumps(obj) + "\n"
+    stream = out
+    try:
+        # With -u the text wrapper can report success even when a nonblocking
+        # FileIO writes only a prefix or returns None. Check its byte count.
+        raw = getattr(out, "buffer", None)
+        if isinstance(raw, io.FileIO) and not os.get_blocking(raw.fileno()):
+            # Let the existing wrapper emit any initial BOM just once, even
+            # when other CLI commands share stdout before or after serve.
+            out.write("")
+            out.flush()
+            encoder = codecs.getincrementalencoder(out.encoding)(out.errors)
+            encoder.encode("")
+            line = encoder.encode(line)
+            stream = raw
+        if stream.write(line) != len(line):
+            raise BrokenPipeError("incomplete report")
+        stream.flush()  # a reader must see the line while serve keeps running
+    except BlockingIOError as exc:
+        raise BrokenPipeError("blocked report") from exc
 
 
 def discard_stdout(out):
@@ -66,7 +86,7 @@ def loop(every, out, step):
                 _line(out, line)
         except BrokenPipeError:
             discard_stdout(out)
-            return 1  # nobody reads our output any more
+            return 1  # the report could not be written
         except Exception as exc:  # never a traceback, never stop the loop
             sys.stderr.write(json.dumps(errors.shown(exc)) + "\n")
             sys.stderr.flush()
