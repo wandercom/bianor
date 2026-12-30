@@ -9,6 +9,8 @@ mod state;
 
 use std::time::Duration;
 
+use axum::extract::State;
+use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::Router;
 use tower_http::trace::TraceLayer;
@@ -116,6 +118,85 @@ async fn main() {
     axum::serve(listener, app).await.expect("server error");
 }
 
-async fn health_check() -> &'static str {
-    "ok"
+async fn health_check(State(mut state): State<AppState>) -> (StatusCode, &'static str) {
+    queue_health(&mut state.redis).await
+}
+
+async fn queue_health(conn: &mut impl redis::aio::ConnectionLike) -> (StatusCode, &'static str) {
+    // Leave time for the HTTP response within Fly's five-second deadline.
+    let ping = redis::cmd("PING");
+    match tokio::time::timeout(Duration::from_secs(2), ping.query_async::<String>(conn)).await {
+        Ok(Ok(reply)) if reply == "PONG" => (StatusCode::OK, "ok"),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+    }
+}
+
+#[cfg(test)]
+mod health_behavior {
+    use super::*;
+    use redis::{Cmd, Pipeline, RedisFuture, Value};
+
+    enum FakeRedis {
+        Connected,
+        Disconnected,
+        Silent,
+    }
+
+    impl redis::aio::ConnectionLike for FakeRedis {
+        fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+            assert_eq!(
+                cmd.get_packed_command(),
+                redis::cmd("PING").get_packed_command()
+            );
+            Box::pin(async move {
+                match self {
+                    Self::Connected => Ok(Value::SimpleString("PONG".into())),
+                    Self::Disconnected => Err((
+                        redis::ErrorKind::IoError,
+                        "disconnected from redis://fake:secret@example.invalid",
+                    )
+                        .into()),
+                    Self::Silent => std::future::pending().await,
+                }
+            })
+        }
+
+        fn req_packed_commands<'a>(
+            &'a mut self,
+            _: &'a Pipeline,
+            _: usize,
+            _: usize,
+        ) -> RedisFuture<'a, Vec<Value>> {
+            panic!("unexpected pipeline")
+        }
+
+        fn get_db(&self) -> i64 {
+            0
+        }
+    }
+
+    #[tokio::test]
+    async fn pong_returns_ok() {
+        assert_eq!(
+            queue_health(&mut FakeRedis::Connected).await,
+            (StatusCode::OK, "ok")
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_returns_unavailable_without_credentials() {
+        assert_eq!(
+            queue_health(&mut FakeRedis::Disconnected).await,
+            (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_queue_returns_unavailable_before_deployment_timeout() {
+        let response =
+            tokio::time::timeout(Duration::from_secs(5), queue_health(&mut FakeRedis::Silent))
+                .await
+                .expect("deployment deadline exceeded");
+        assert_eq!(response.0, StatusCode::SERVICE_UNAVAILABLE);
+    }
 }
