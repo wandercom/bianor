@@ -341,6 +341,12 @@ namespace `wake-envelope-v1` and cover the JSON object minus `signature`,
 including any extra fields, with sorted keys, ASCII escapes and compact
 separators (Python `json.dumps`). Duplicate field names are refused.
 
+If a queued answer or a remaining request turn lacks room for a signature,
+`key create` returns `pending-too-large` before creating a key. Existing
+delivery rules remain in effect. Carry the queued mail and retry enrollment
+once any affected handoffs have finished. Enrolled agents reserve signature
+space when queuing new mail.
+
 Trust takes effect immediately. To stop accepting that key, run
 `key revoke reviewer --node lab` on each receiver. To stop signing, run
 `key revoke reviewer` at lab. Revocation keeps the name reserved and leaves

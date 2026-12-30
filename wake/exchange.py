@@ -46,14 +46,31 @@ def _find(data, rid):
 
 # -- the sending side of a request -------------------------------------------------
 
-def request_fits(data, to, sender, subject, body):
+def request_fits(data, to, sender, subject, body, *, first_turn=1):
     """Whether a request to ``to`` fits in one envelope for each entry on another node."""
     rid = lifecycle.fresh_id(())  # every id has the same length
-    for turn, entry in enumerate(to, 1):
+    for turn, entry in enumerate(to, first_turn):
         bot, node = text.split_address(entry)
         if node is not None and not envelope.fits(envelope.request(
                 data["node"], node, rid, turn, bot, envelope.LONGEST_TIME,
                 sender, subject, body, envelope.LONGEST_TIME), data):
+            return False
+    return True
+
+
+def pending_fits_signed(data, agent):
+    """Check even paused peers and future handoffs before enabling signing."""
+    enrolled = dict(data, signing_keys={agent: True})
+    for req in data["requests"]:
+        if req["from"] != agent or req["state"] not in lifecycle.OPEN_STATES:
+            continue
+        first = max(len(req["holders"]), req.get("carried", 0) + 1)
+        if not request_fits(enrolled, req["to"][first - 1:], agent, req["subject"],
+                            req["body"], first_turn=first):
+            return False
+    for item in data.get("mail", {}).get("outbox", ()):
+        env = item["envelope"]
+        if envelope.author(env) == agent and not envelope.fits(env, enrolled):
             return False
     return True
 

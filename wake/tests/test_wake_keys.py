@@ -1,6 +1,7 @@
 """Authentication across independent temporary roots."""
 import json
 
+from test_wake_contract import send
 from test_wake_across_refusals import envelope
 from test_wake_across_support import Across
 
@@ -48,6 +49,30 @@ class Keys(Across):
         self.ok(peer, "key", "trust", agent, "--node", node, "--public", public)
         path, = self.root(node).glob(".signing-*/key")
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_enrollment_with_large_pending_request(self):
+        body = self.home / "large"
+        body.write_bytes(b"x" * 261800)
+        large = self.ok("a", *send("X@b", body="@" + str(body)))["request"]
+        small = self.ok("a", *send("X@b", sender="other"))["request"]
+        result = self.cli("a", "key", "create", "sender")
+        self.carry("a", written=[f"a.{rid}.1.request" for rid in (large, small)])
+        self.assertEqual(result, {"ok": False, "reason": "pending-too-large"})
+        self.enroll("a", "b", "sender")
+
+    def test_enrollment_with_large_pending_answer(self):
+        self.listen("b")
+        rid = self.issue()
+        name = f"a.{rid}.1.request"
+        self.carry("a", written=[name])
+        self.carry("b", taken=[name])
+        copy, = self.ok("b", "status")["open"]
+        # JSON escapes each quote, keeping the CLI argument under 128 KiB.
+        self.ok("b", "decline", copy["id"], "--bot", "X", "--reason", '"' * 130900)
+        self.assertEqual(self.cli("b", "key", "create", "X"),
+                         {"ok": False, "reason": "pending-too-large"})
+        self.carry("b", written=[f"b.{rid}.1.decline"])
+        self.enroll("b", "a", "X")
 
     def test_local_revocation_holds_only_that_agents_mail(self):
         self.listen("a")

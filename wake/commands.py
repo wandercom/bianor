@@ -198,6 +198,8 @@ def key(store, action, agent, node=None, public=None):
         else:
             if keys.get(agent):
                 return {"ok": False, "reason": "key-exists"}
+            if not exchange.pending_fits_signed(data, agent):
+                return {"ok": False, "reason": "pending-too-large"}
             folder = tempfile.mkdtemp(dir=store.root, prefix=".signing-")
             path = Path(folder, "key").absolute()
             envelope.ssh("-q", "-t", "ed25519", "-N", "", "-C", "", "-f", str(path))
