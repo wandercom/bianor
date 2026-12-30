@@ -117,24 +117,43 @@ pub async fn depth(
 const ENQUEUE: &str = r#"
 local marker, rate, queue, meta, legacy = unpack(KEYS)
 local ttl, daily, capacity, channel, id = unpack(ARGV, 1, 5)
-local legacy_fp = ARGV[6]
--- Old sets have no per-member timestamps. Bound their lifetime once, without
--- adding new entries or extending the window on retries.
-if legacy_fp ~= '' then
-    if redis.call('TTL', legacy) == -1 then redis.call('EXPIRE', legacy, ttl) end
-    if ttl ~= '0' and redis.call('SISMEMBER', legacy, legacy_fp) == 1 then
-        return 'duplicate'
+-- Use the same minimum window as immediate delivery for concurrent copies.
+ttl = math.max(1, tonumber(ttl))
+-- Migrate once, before any new messages enter these lists. The old set has
+-- no dates, so only surviving receipts can establish a remaining lifetime.
+if redis.call('EXISTS', legacy) == 1 then
+    local scope = string.sub(legacy, #'dedup:' + 1)
+    local time = redis.call('TIME')
+    local now = time[1] * 1000 + math.floor(time[2] / 1000)
+    for _, list in ipairs({queue, 'inflight:' .. scope, 'dead:' .. scope}) do
+        for offset = 0, redis.call('LLEN', list) - 1, 256 do
+            for _, old_id in ipairs(redis.call('LRANGE', list, offset, offset + 255)) do
+                local key = 'meta:' .. old_id
+                local fp, received = unpack(redis.call('HMGET', key, 'fingerprint', 'received_at'))
+                if fp and redis.call('SISMEMBER', legacy, fp) == 1 then
+                    local remaining = math.min(redis.call('PTTL', key), ttl * 1000)
+                    if received then
+                        local deadline = math.floor(tonumber(received) / 1000000) + ttl * 1000
+                        remaining = math.min(remaining, deadline - now)
+                    end
+                    if remaining > 0 then
+                        redis.call('SET', legacy .. ':body:' .. fp, '1', 'PX', remaining, 'NX')
+                    end
+                end
+            end
+        end
     end
+    redis.call('UNLINK', legacy)
 end
-if ttl ~= '0' and redis.call('EXISTS', marker) == 1 then return 'duplicate' end
+if redis.call('EXISTS', marker) == 1 then return 'duplicate' end
 if tonumber(redis.call('GET', rate) or '0') >= tonumber(daily) then return 'limited' end
 if redis.call('LLEN', queue) >= tonumber(capacity) then return 'full' end
 
-redis.call('HSET', meta, unpack(ARGV, 7))
+redis.call('HSET', meta, unpack(ARGV, 6))
 -- Keep zero-retention messages readable for immediate delivery only.
-redis.call('EXPIRE', meta, ttl == '0' and 1 or ttl)
+redis.call('EXPIRE', meta, ttl)
 redis.call('LPUSH', queue, id)
-if ttl ~= '0' then redis.call('SET', marker, '1', 'EX', ttl) end
+redis.call('SET', marker, '1', 'EX', ttl)
 if redis.call('INCR', rate) == 1 then redis.call('EXPIRE', rate, 86400) end
 redis.call('PUBLISH', channel, id)
 return 'queued'
@@ -183,7 +202,6 @@ pub async fn enqueue(
         .arg(limits.max_queue_depth)
         .arg(nc)
         .arg(&msg.message_id)
-        .arg(if delivery.is_none() { msg.fingerprint.as_str() } else { "" })
         .arg(&fields)
         .query_async(conn)
         .await?;
@@ -509,7 +527,6 @@ mod tests {
         let admit = |id: &str, kind: &str, ttl: &str| run(&[
             "EVAL", ENQUEUE, "5", &format!("dedup:a:in:{kind}"), "rate:a", "queue:a:in",
             &format!("meta:{id}"), "dedup:a:in", ttl, "100", "100", "notify", id,
-            if kind.starts_with("body:") { "fp" } else { "" },
             "fingerprint", "fp", "body", "yes",
         ]);
         let send = |id: &str| admit(id, "id:one", "1");
@@ -527,28 +544,52 @@ mod tests {
         assert_eq!(send("m3"), "queued");
 
         for kind in ["id:zero", "body:fp"] {
-            assert_eq!(admit(&format!("{kind}-1"), kind, "0"), "queued");
+            run(&["DEL", "queue:a:in", "rate:a"]);
+            std::thread::scope(|scope| {
+                let first = scope.spawn(|| admit("left", kind, "0"));
+                let mut results = [admit("right", kind, "0"), first.join().unwrap()];
+                results.sort();
+                assert_eq!(results, ["duplicate", "queued"]);
+            });
+            assert_eq!(run(&["LLEN", "queue:a:in"]), "1");
+            assert_eq!(run(&["GET", "rate:a"]), "1");
+            std::thread::sleep(Duration::from_millis(1100));
             assert_eq!(run(&["EXISTS", &format!("dedup:a:in:{kind}")]), "0");
             assert_eq!(admit(&format!("{kind}-2"), kind, "0"), "queued");
             assert_eq!(run(&["HGET", &format!("meta:{kind}-2"), "body"]), "yes");
         }
 
+        // A persistent set alone cannot establish that a receipt is still current.
+        std::thread::sleep(Duration::from_millis(1100));
+        run(&["SADD", "dedup:a:in", "fp"]);
+        run(&["LPUSH", "queue:a:in", "expired"]);
+        // A longer former retention policy may leave metadata past today's cutoff.
+        let old_time = (now_nanos() - 30 * 86400 * 1_000_000_000u128).to_string();
+        run(&["HSET", "meta:stale", "fingerprint", "fp", "received_at", &old_time]);
+        run(&["EXPIRE", "meta:stale", "86400"]);
+        run(&["LPUSH", "queue:a:in", "stale"]);
+        assert_eq!(admit("fresh", "body:fp", "604800"), "queued");
+        assert_eq!(admit("fresh-copy", "body:fp", "604800"), "duplicate");
+        run(&["DEL", "dedup:a:in:body:fp", "dedup:a:in"]);
+
         // Recreate the persistent fingerprint set and queue left by the old writer.
         run(&["DEL", "queue:a:in", "rate:a"]);
         run(&["SADD", "dedup:a:in", "fp"]);
         run(&["HSET", "meta:old", "fingerprint", "fp", "body", "yes"]);
-        run(&["EXPIRE", "meta:old", "86400"]);
+        run(&["EXPIRE", "meta:old", "3600"]);
         run(&["LPUSH", "queue:a:in", "old"]);
         run(&["SET", "rate:a", "1", "EX", "86400"]);
         assert_eq!(admit("retry", "body:fp", "86400"), "duplicate");
         assert_eq!(run(&["LLEN", "queue:a:in"]), "1");
         assert_eq!(run(&["GET", "rate:a"]), "1");
-        assert!((1..=86400).contains(&run(&["TTL", "dedup:a:in"]).parse::<i64>().unwrap()));
+        assert_eq!(run(&["EXISTS", "dedup:a:in"]), "0");
+        let migrated = "dedup:a:in:body:fp";
+        assert!((1..=3600).contains(&run(&["TTL", migrated]).parse::<i64>().unwrap()));
         assert_eq!(admit("distinct", "id:new", "86400"), "queued");
-        run(&["EXPIRE", "dedup:a:in", "10"]);
+        run(&["EXPIRE", migrated, "10"]);
         assert_eq!(admit("retry2", "body:fp", "86400"), "duplicate");
-        assert!((1..=10).contains(&run(&["TTL", "dedup:a:in"]).parse::<i64>().unwrap()));
-        run(&["EXPIRE", "dedup:a:in", "0"]);
+        assert!((1..=10).contains(&run(&["TTL", migrated]).parse::<i64>().unwrap()));
+        run(&["EXPIRE", migrated, "0"]);
         assert_eq!(admit("again", "body:fp", "86400"), "queued");
         drop(_server);
         std::fs::remove_file(socket).unwrap();
