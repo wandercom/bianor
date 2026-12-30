@@ -10,7 +10,6 @@ Returns once ``codex queue`` has; it never waits for the session. Exit 0 exactly
 when that run exited 0; 1 otherwise (reason on stderr); 2 on bad options.
 """
 import argparse
-import os
 import shutil
 import subprocess
 import sys
@@ -20,14 +19,14 @@ TIMEOUT = 25
 
 
 def diagnose(message):
-    # Buffered stderr can retry a failed write at shutdown and force exit 120.
     if sys.stderr is None:
         return
     try:
-        line = "codex-queue: %s\n" % message
-        os.write(2, line.encode(sys.stderr.encoding, sys.stderr.errors))
+        sys.stderr.write("codex-queue: %s\n" % message)
+        sys.stderr.flush()
     except OSError:
-        pass
+        # Prevent a shutdown flush from retrying the failed write and exiting 120.
+        sys.stderr = None
 
 
 class Args(argparse.ArgumentParser):
