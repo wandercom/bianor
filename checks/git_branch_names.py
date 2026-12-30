@@ -1,0 +1,56 @@
+"""Check that carry preserves trailing Unicode whitespace in Git names."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+class GitBranchNames(unittest.TestCase):
+    def test_carry_pushes_only_to_exact_upstream(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            bare = home / "remote.git"
+            mail = home / "mail"
+            env = dict(HOME=str(home), PATH=os.environ["PATH"], PYTHONUTF8="1",
+                       GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                       GIT_ALLOW_PROTOCOL="file")
+
+            def run(cwd, *args):
+                result = subprocess.run(args, cwd=cwd, env=env, capture_output=True,
+                                        stdin=subprocess.DEVNULL, timeout=20)
+                self.assertEqual(result.returncode, 0, (args, result.stderr))
+                return result.stdout.decode().removesuffix("\n")
+
+            def commit(message):
+                run(mail, "git", "-c", "user.name=Fixture", "-c",
+                    "user.email=test@example.invalid", "commit", "--allow-empty", "-m", message)
+                return run(mail, "git", "rev-parse", "HEAD")
+
+            plain = "letters"
+            spaced = "letters\u00a0"
+            run(home, "git", "init", "--bare", bare)
+            run(home, "git", "clone", bare, mail)
+            run(mail, "git", "checkout", "-b", plain)
+            initial = commit("seed")
+            run(mail, "git", "push", "-u", "origin", plain)
+            run(mail, "git", "checkout", "-b", spaced)
+            run(mail, "git", "push", "-u", "origin", spaced)
+            tip = commit("local work")
+
+            cli = Path(__file__).resolve().parents[1] / "bin" / "bianor-wake"
+            wake = (sys.executable, "-B", cli, "--root", home / "root")
+            run(home, *wake, "node", "a")
+            for _ in range(2):
+                result = json.loads(run(home, *wake, "carry", "--mail", mail, "--git"))
+                self.assertIs(result["ok"], True)
+                self.assertEqual(run(bare, "git", "rev-parse", plain), initial)
+                self.assertEqual(run(bare, "git", "rev-parse", spaced), tip)
+                self.assertEqual(run(mail, "git", "symbolic-ref", "--short", "HEAD"), spaced)
+                self.assertEqual(run(mail, "git", "rev-list", "--count", "@{u}..HEAD"), "0")
+
+
+if __name__ == "__main__":
+    unittest.main()
