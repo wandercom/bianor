@@ -169,6 +169,8 @@ pub enum IngestAuth {
     Hmac { key: String, header: String },
 }
 
+/// Encode JSON for `ingest_auth:<customer_id>` as standard Base64 of the
+/// 12-byte nonce followed by AES-256-GCM ciphertext and authentication tag.
 pub fn encode_ingest_auth(
     auth: &IngestAuth,
     encryption_key: &[u8; 32],
@@ -335,6 +337,7 @@ impl CustomerConfig {
     }
 }
 
+/// Serialize non-secret settings as plain JSON for `config:<customer_id>`.
 pub fn encode_customer_config(config: &CustomerConfig) -> Result<String, HeraldError> {
     let json = serde_json::to_string(config)
         .map_err(|e| HeraldError::Internal(format!("serialize config: {e}")))?;

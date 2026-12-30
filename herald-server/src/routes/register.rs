@@ -100,7 +100,11 @@ pub async fn register(
         if !is_owner(&headers, &current) {
             return Ok((
                 StatusCode::CONFLICT,
-                Json(json!({"error": {"code": "customer_id_taken", "message": "customer_id is taken"}})),
+                Json(json!({"error": {
+                    "type": "invalid_request",
+                    "code": "customer_id_taken",
+                    "message": "customer_id is taken"
+                }})),
             ));
         }
         Some(auth::lookup_account(&mut conn, &current).await?)
@@ -343,5 +347,228 @@ mod tests {
     fn test_client_ip_none_when_missing() {
         let h = HeaderMap::new();
         assert!(client_ip(&h).is_none());
+    }
+}
+
+#[cfg(test)]
+mod registration_http {
+    use super::*;
+    use crate::config::Config;
+    use axum::{routing::post, Router};
+    use serde_json::Value;
+    use std::process::{Child, Command};
+    use std::time::Duration;
+
+    struct Server {
+        redis: Child,
+        socket: String,
+        conn: redis::aio::MultiplexedConnection,
+        url: String,
+        client: reqwest::Client,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.task.abort();
+            let _ = self.redis.kill();
+            let _ = self.redis.wait();
+            let _ = std::fs::remove_file(&self.socket);
+        }
+    }
+
+    impl Server {
+        async fn start(secret: Option<&str>, fail_publish: bool) -> Self {
+            let socket = format!("/tmp/register-{}.sock", uuid::Uuid::new_v4());
+            let mut command = Command::new("redis-server");
+            command.args([
+                "--loglevel",
+                "warning",
+                "--port",
+                "0",
+                "--unixsocket",
+                &socket,
+                "--save",
+                "",
+                "--appendonly",
+                "no",
+            ]);
+            if fail_publish {
+                // Fail the final settings write after the claim and account writes.
+                command.args(["--rename-command", "MSET", ""]);
+            }
+            let mut redis = command.spawn().unwrap();
+            let redis_url = format!("redis+unix://{socket}");
+            let client = redis::Client::open(redis_url.as_str()).unwrap();
+            let connection = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(conn) = client.get_multiplexed_async_connection().await {
+                        break conn;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            let conn = connection.unwrap_or_else(|_| {
+                let _ = redis.kill();
+                let _ = redis.wait();
+                panic!("private Redis failed to start")
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listen_addr = listener.local_addr().unwrap().to_string();
+            let url = format!("http://{listen_addr}/register");
+            let app = Router::new()
+                .route("/register", post(register))
+                .with_state(AppState {
+                    redis: conn.clone(),
+                    config: Config {
+                        redis_url,
+                        listen_addr,
+                        service_encryption_key: [42; 32],
+                        register_secret: secret.map(str::to_owned),
+                        stripe_api_key: None,
+                        stripe_webhook_secret: None,
+                        base_url: String::new(),
+                    },
+                });
+            let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self {
+                redis,
+                socket,
+                conn,
+                url,
+                task,
+                client: reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(5))
+                    .build()
+                    .unwrap(),
+            }
+        }
+
+        fn request(&self, days: u32) -> reqwest::RequestBuilder {
+            self.client.post(&self.url).json(&json!({
+                "customer_id": "sample-agent",
+                "ingest_auth": {"type": "bearer", "secret": format!("sample-{days}")},
+                "config": {"retention_days": days}
+            }))
+        }
+
+        async fn check_settings(&mut self, days: u32) {
+            let auth = auth::load_ingest_auth(&mut self.conn, "sample-agent", &[42; 32])
+                .await
+                .unwrap();
+            assert!(
+                matches!(auth, Some(IngestAuth::Bearer {secret}) if secret == format!("sample-{days}"))
+            );
+            let config = auth::load_customer_config(&mut self.conn, "sample-agent")
+                .await
+                .unwrap();
+            assert_eq!(config.retention_days, Some(days));
+        }
+    }
+
+    async fn response(request: reqwest::RequestBuilder, expected: StatusCode) -> Value {
+        let result = request.send().await.unwrap();
+        assert_eq!(result.status(), expected);
+        let body: Value = result.json().await.unwrap();
+        if expected != StatusCode::CREATED {
+            let text = body.to_string();
+            assert!(!text.contains("api_key") && !text.contains("hrl_sk_"));
+        }
+        body
+    }
+
+    #[tokio::test]
+    async fn registration_http_owner_and_conflict() {
+        let mut server = Server::start(None, false).await;
+        let created = response(server.request(2), StatusCode::CREATED).await;
+        let key = created["api_key"].as_str().unwrap();
+        assert!(key.starts_with("hrl_sk_"));
+        assert_eq!(created["customer_id"], "sample-agent");
+        assert_eq!(created["object"], "account");
+        assert!(created["created"].is_number());
+        server.check_settings(2).await;
+        for request in [server.request(3), server.request(3).bearer_auth("wrong")] {
+            let denied = response(request, StatusCode::CONFLICT).await;
+            server.check_settings(2).await;
+            assert_eq!(denied["error"]["code"], "customer_id_taken");
+            assert_eq!(denied["error"]["type"], "invalid_request");
+        }
+        let updated = response(server.request(4).bearer_auth(key), StatusCode::OK).await;
+        assert_eq!(updated["created"], created["created"]);
+        server.check_settings(4).await;
+    }
+
+    #[tokio::test]
+    async fn registration_http_secret_before_claim_or_update() {
+        let mut server = Server::start(Some("sample-secret"), false).await;
+        response(server.request(1), StatusCode::UNAUTHORIZED).await;
+        response(
+            server.request(1).bearer_auth("wrong"),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+        let created = response(
+            server.request(2).bearer_auth("sample-secret"),
+            StatusCode::CREATED,
+        )
+        .await;
+        let owner = || {
+            server
+                .request(3)
+                .bearer_auth(created["api_key"].as_str().unwrap())
+        };
+        response(owner(), StatusCode::UNAUTHORIZED).await;
+        response(
+            owner().header("x-register-secret", "wrong"),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+        let update = owner().header("x-register-secret", "sample-secret");
+        server.check_settings(2).await;
+        response(update, StatusCode::OK).await;
+        server.check_settings(3).await;
+    }
+
+    #[tokio::test]
+    async fn registration_http_concurrent_claim() {
+        let mut server = Server::start(None, false).await;
+        let (a, b) = tokio::join!(server.request(2).send(), server.request(3).send());
+        let mut results = [(a.unwrap(), 2), (b.unwrap(), 3)];
+        results.sort_by_key(|(r, _)| r.status().as_u16());
+        let [(winner, days), (loser, _)] = results;
+        assert_eq!(winner.status(), StatusCode::CREATED);
+        assert_eq!(loser.status(), StatusCode::CONFLICT);
+        let denial = loser.text().await.unwrap();
+        assert!(!denial.contains("api_key") && !denial.contains("hrl_sk_"));
+        let body = winner.json::<Value>().await.unwrap();
+        let key: String = server
+            .conn
+            .get("customer_apikey:sample-agent")
+            .await
+            .unwrap();
+        assert!(body["api_key"] == key);
+        let accounts: Vec<String> = server.conn.keys("apikey:*").await.unwrap();
+        assert_eq!(accounts.len(), 1);
+        server.check_settings(days).await;
+    }
+
+    #[tokio::test]
+    async fn registration_http_rollback() {
+        let mut server = Server::start(None, true).await;
+        response(server.request(2), StatusCode::INTERNAL_SERVER_ERROR).await;
+        for pattern in ["customer_apikey:*", "apikey:*", "ingest_auth:*", "config:*"] {
+            let keys: Vec<String> = server.conn.keys(pattern).await.unwrap();
+            assert!(keys.is_empty(), "unexpected records for {pattern}");
+        }
+        response(
+            server
+                .client
+                .post(&server.url)
+                .json(&json!({"customer_id":"sample-agent"})),
+            StatusCode::CREATED,
+        )
+        .await;
     }
 }
