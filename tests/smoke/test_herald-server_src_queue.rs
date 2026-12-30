@@ -172,8 +172,8 @@ fn legacy_retry_is_checked_before_charging() {
     let source = source_text();
     let script = source.split_once("const ENQUEUE: &str = r#\"").unwrap().1;
     let before_charge = script.split_once("redis.call('INCR', rate)").unwrap().0;
-    assert!(before_charge.contains("redis.call('GET', alias) == 'legacy'"));
-    assert!(before_charge.contains("redis.call('PTTL', alias)"));
+    assert!(before_charge.contains("redis.call('EXISTS', marker) == 1"));
+    assert!(!before_charge.contains("KEYS[6]"));
 }
 
 #[test]
@@ -183,7 +183,7 @@ fn undated_set_expires_once_and_blocks_retries_before_charge() {
     let before_charge = script.split_once("redis.call('INCR', rate)").unwrap().0;
     let migration = before_charge.split_once("redis.call('TTL', legacy) == -1").unwrap().1;
     let (_, admission) = migration.split_once("redis.call('EXPIRE', legacy, ttl)").unwrap();
-    assert!(admission.contains("redis.call('SISMEMBER', legacy, fingerprint)"));
+    assert!(admission.contains("marker == legacy .. ':body:' .. fingerprint and redis.call('SISMEMBER', legacy, fingerprint)"));
     assert_eq!(before_charge.matches("redis.call('EXPIRE', legacy").count(), 1);
     assert!(!before_charge.contains("SMEMBERS"));
     assert!(!before_charge.contains("SSCAN"));

@@ -77,9 +77,6 @@ pub async fn ingest_webhook(
 
     // Encrypt headers (always service key — headers may contain auth tokens)
     let headers_json = serialize_headers(&headers);
-    // The old JSON map retained only the last printable value per name.
-    let stored = stored_delivery_digest(headers_json.as_bytes());
-    let legacy_alias = (stored != delivery).then_some(stored.as_deref());
     let encrypted_headers =
         crypto::encrypt(&state.config.service_encryption_key, headers_json.as_bytes())?;
     let headers_b64 =
@@ -104,7 +101,6 @@ pub async fn ingest_webhook(
         &customer_id,
         &msg,
         delivery.as_deref(),
-        legacy_alias,
         started,
         &state.config.service_encryption_key,
         retention_secs,
@@ -226,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_header_retains_both_retry_identities() {
+    fn first_header_value_wins_even_when_storage_keeps_the_last() {
         let mut headers = HeaderMap::new();
         headers.append("webhook-id", "first".parse().unwrap());
         headers.append("webhook-id", "last".parse().unwrap());
