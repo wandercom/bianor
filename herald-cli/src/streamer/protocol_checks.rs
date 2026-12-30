@@ -26,7 +26,11 @@ pub(super) fn observe(msg: &QueueMessage, result: &Result<handler::HandlerResult
     let _ = OBSERVED.try_with(|observed| {
         let outcome = match result {
             Ok(hr) if hr.success => Outcome::Success,
-            Ok(_) => Outcome::Nonzero,
+            Ok(hr) => {
+                // A timeout also returns success=false, but has empty stdout.
+                assert_eq!(hr.stdout, "handler-ran");
+                Outcome::Nonzero
+            }
             Err(CliError::Handler(reason)) if reason.starts_with("failed to spawn") => {
                 Outcome::SpawnError
             }
@@ -172,17 +176,21 @@ async fn malformed_json_then_two_deliveries_and_clean_close() {
 
 #[tokio::test]
 async fn nonzero_exit_and_spawn_error_follow_both_failure_policies() {
-    for (command, outcome) in [
-        ("/usr/bin/false", Outcome::Nonzero),
-        ("/dev/null/missing-handler", Outcome::SpawnError),
-    ] {
+    for outcome in [Outcome::Nonzero, Outcome::SpawnError] {
         for (policy, disposition) in [
             (FailureAction::Nack, "requeue"),
             (FailureAction::NackPermanent, "dlq"),
         ] {
             let expected = json!({"type":"nack","message_id":"failed","disposition":disposition});
+            let fixture = if outcome == Outcome::Nonzero {
+                let mut fixture = handler("/bin/sh", policy);
+                fixture.args = vec!["-c".into(), "printf handler-ran; exit 1".into()];
+                fixture
+            } else {
+                handler("/dev/null/missing-handler", policy)
+            };
             session(
-                handler(command, policy),
+                fixture,
                 json!({"type":"auth_ok"}),
                 &[("failed", 9, outcome, expected)],
             )
