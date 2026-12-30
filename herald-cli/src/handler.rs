@@ -430,6 +430,54 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn returning_from_sigterm_must_not_resume_handler_or_hook_work() {
+        let script = r#"
+            open STDOUT, '>', $ARGV[0] or die $!;
+            $| = 1;
+            $SIG{TERM} = sub { return };
+            print "ready";
+            sleep 3;
+            select undef, undef, undef, 0.010;
+            print " late";
+        "#;
+        let marker = |kind: &str| {
+            std::env::temp_dir().join(format!("caught-term-{kind}-{}", std::process::id()))
+        };
+        let paths = [marker("handler"), marker("hook")];
+        assert!(paths.iter().all(|path| !path.exists()));
+        let handler: Handler = serde_json::from_value(serde_json::json!({
+            "command": "perl",
+            "args": ["-e", script, paths[0]],
+            "timeout": "1s"
+        }))
+        .unwrap();
+        let hook = HookConfig {
+            command: "perl".into(),
+            args: vec![
+                "-e".into(),
+                script.into(),
+                paths[1].to_string_lossy().into_owned(),
+            ],
+            stdin: HookStdinMode::None,
+        };
+        let msg = test_msg();
+        let (result, hook_result) = tokio::join!(
+            run_handler(&handler, &msg),
+            run_hook_with_timeout(&hook, "", "", Duration::from_secs(1))
+        );
+        let traces = paths.map(|path| {
+            let trace = std::fs::read_to_string(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            trace
+        });
+        let result = result.unwrap();
+        assert!(!result.success && !result.permanent_failure);
+        assert!(matches!(hook_result, Err(CliError::Hook(msg)) if msg.contains("timed out")));
+        assert_eq!(traces, ["ready", "ready"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn timeout_prevents_late_writes_across_retries() {
         check_late_writes("1.5").await;
     }
