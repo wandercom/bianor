@@ -42,7 +42,9 @@ def peek_node(root):
     """
     try:
         with open(os.path.join(root, "state.json"), encoding="utf-8") as handle:
-            name = json.load(handle).get("node")
+            # Decode directly to leave stack space for the duplicate check.
+            decoder = json.JSONDecoder(object_pairs_hook=_unique_fields)
+            name = decoder.decode(handle.read()).get("node")
     except (OSError, ValueError, AttributeError, RecursionError):
         return None
     return name if isinstance(name, str) else None
