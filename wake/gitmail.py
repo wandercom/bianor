@@ -132,16 +132,18 @@ class Git:
         if not same:
             raise GitError("pull", "%s is not the top of a Git working copy" % self.top)
         code, branch = self._run("pull", ["symbolic-ref", "--short", "-q", "HEAD"], None)
-        branch = branch.strip()
+        # Unicode whitespace can be part of a ref. Remove only Git's output delimiter.
+        branch = branch.removesuffix("\n")
         if code != 0 or not branch:
             raise GitError("pull", "the working copy is not on a branch")
         found = []
         for key in ("remote", "merge"):
             code, value = self._run("pull", ["config", "--get", "branch.%s.%s" % (branch, key)],
                                     None)
-            if code != 0 or not value.strip():
+            value = value.removesuffix("\n")
+            if code != 0 or not value.strip(" \t\n\r\v\f"):
                 raise GitError("pull", "branch %s has no upstream" % branch)
-            found.append(value.strip())
+            found.append(value)
         self._remote, self._ref = found
 
     def _end_merge(self, step):
