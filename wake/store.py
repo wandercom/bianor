@@ -25,6 +25,15 @@ def _empty():
     return {"bots": {}, "requests": [], "events": []}
 
 
+def _unique_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError("duplicate state field %r" % key)
+        fields[key] = value
+    return fields
+
+
 def peek_node(root):
     """The node name of ``root``, or ``None``; creates nothing and takes no lock.
 
@@ -75,7 +84,7 @@ class Store:
     def _load(self):
         try:
             with open(self._state, encoding="utf-8") as handle:
-                data = json.load(handle)
+                data = json.load(handle, object_pairs_hook=_unique_fields)
         except FileNotFoundError:
             return _empty()
         except (OSError, ValueError) as exc:
