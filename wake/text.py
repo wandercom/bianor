@@ -82,7 +82,7 @@ def render(req, bot, now, program, root):
     """
     left = 0
     if req["ack_by"]:
-        left = max(0, int((clock.parse(req["ack_by"]) - now).total_seconds()))
+        left = max(0, clock.whole_seconds(now, clock.parse(req["ack_by"])))
     lines = [
         HEADER,
         "Request: %s" % req["id"],

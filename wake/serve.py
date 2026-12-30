@@ -1,5 +1,6 @@
 """``serve``: run ``tick`` every few seconds until stopped; the loop ``carry`` shares."""
 import codecs
+import io
 import json
 import os
 import signal
@@ -13,16 +14,34 @@ MAX_EVERY = 86400.0
 SLICE = 0.2  # longest sleep between looks at the stop flag
 
 
-def _line(stream, encoder, obj):
+def _line(out, obj):
     line = json.dumps(obj) + "\n"
-    if encoder is not None:
-        line = encoder.encode(line)
+    stream = out
     try:
+        # With -u the text wrapper can report success even when a nonblocking
+        # FileIO writes only a prefix or returns None. Check its byte count.
+        raw = getattr(out, "buffer", None)
+        if isinstance(raw, io.FileIO) and not os.get_blocking(raw.fileno()):
+            # Let the existing wrapper emit any initial BOM just once, even
+            # when other CLI commands share stdout before or after serve.
+            out.write("")
+            out.flush()
+            encoder = codecs.getincrementalencoder(out.encoding)(out.errors)
+            encoder.encode("")
+            line = encoder.encode(line)
+            stream = raw
         if stream.write(line) != len(line):
             raise BrokenPipeError("incomplete report")
         stream.flush()  # a reader must see the line while serve keeps running
     except BlockingIOError as exc:
         raise BrokenPipeError("blocked report") from exc
+
+
+def discard_stdout(out):
+    if out is sys.stdout:
+        # Python retries buffered output at shutdown, overriding exit 1 on failure.
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), out.fileno())
 
 
 def serve(store, every, out, program):
@@ -52,12 +71,6 @@ def loop(every, out, step):
     thread it interrupts, and it does not raise, so a step is never cut inside
     a transaction); the loop sleeps in short slices and looks at it.
     """
-    # With -u, TextIOWrapper can hide a raw short write. Check the bytes
-    # directly, keeping one encoder for the stream so a BOM appears only once.
-    stream = getattr(out, "buffer", out)
-    encoder = None
-    if stream is not out:
-        encoder = codecs.getincrementalencoder(out.encoding)(out.errors)
     code = []
 
     def on_signal(signum, _frame):
@@ -70,12 +83,9 @@ def loop(every, out, step):
         try:
             line = step(lambda: bool(code))
             if line is not None:
-                _line(stream, encoder, line)
+                _line(out, line)
         except BrokenPipeError:
-            if out is sys.stdout:
-                # Python retries buffered output at shutdown, overriding exit 1 on failure.
-                with open(os.devnull, "wb") as sink:
-                    os.dup2(sink.fileno(), out.fileno())
+            discard_stdout(out)
             return 1  # the report could not be written
         except Exception as exc:  # never a traceback, never stop the loop
             sys.stderr.write(json.dumps(errors.shown(exc)) + "\n")

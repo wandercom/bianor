@@ -1,4 +1,4 @@
-"""Check serve's exit status after a real pipe stops accepting reports."""
+"""Check serve and carry exit statuses when a pipe stops accepting reports."""
 import json
 import os
 from pathlib import Path
@@ -12,6 +12,25 @@ REPO = Path(__file__).resolve().parents[1]
 
 
 class ServeClosedOutput(unittest.TestCase):
+    def test_one_shot_carry_closed_reader(self):
+        program = Path(__file__).resolve().parents[1] / "bin" / "bianor-wake"
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as mail:
+            cli = [sys.executable, "-B", str(program), "--root", root]
+            subprocess.run(cli + ["node", "alpha"], capture_output=True, check=True, timeout=10)
+            carry = cli + ["carry", "--mail", mail]
+            reader, writer = os.pipe()
+            os.close(reader)
+            with os.fdopen(writer, "wb") as pipe:
+                result = subprocess.run(carry, stdout=pipe, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(result.stderr, b"")
+
+            retry = subprocess.run(carry, capture_output=True, timeout=10)
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertEqual(json.loads(retry.stdout), {
+                "ok": True, "written": [], "taken": [], "refused": [], "unwritten": []
+            })
+
     def test_closed_reader_after_delivery(self):
         self.check_delivery(full=False)
 
@@ -63,6 +82,42 @@ sys.exit(loop(0, sys.stdout, step))
             capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, '{"number": 1}\n{"number": 2}\n'.encode("utf-8-sig"))
+
+    def test_cli_reuses_stdout_across_serve(self):
+        self.check_shared_stdout(blocking=True)
+
+    def test_cli_reuses_nonblocking_stdout_across_serve(self):
+        self.check_shared_stdout(blocking=False)
+
+    def check_shared_stdout(self, blocking):
+        result = subprocess.run(
+            [sys.executable, "-B", "-u", "-c", """
+import os, signal, sys, tempfile
+from wake.cli import main
+
+os.set_blocking(sys.stdout.fileno(), sys.argv[1] == "blocking")
+with tempfile.TemporaryDirectory() as root:
+    def run(*args):
+        status = main(["--root", root, *args])
+        if status:
+            raise SystemExit(status)
+
+    run("register", "a", "--wake", "command", "--argv", '["/usr/bin/true"]')
+    for _ in range(2):
+        run("send", "--from", "b", "--to", "a", "--subject", "hello", "--body", "world")
+    signal.signal(signal.SIGALRM, lambda *_: signal.raise_signal(signal.SIGTERM))
+    signal.alarm(2)
+    run("serve")
+    run("tick")
+""", "blocking" if blocking else "nonblocking"], cwd=REPO,
+            env=dict(os.environ, PYTHONIOENCODING="utf-8-sig"),
+            capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.decode("utf-8-sig").splitlines()
+        self.assertEqual(len(lines), 5)
+        reports = [json.loads(line) for line in lines]
+        self.assertEqual(len(reports[3]["attempts"]), 1)
+        self.assertEqual(reports[4]["attempts"], [])
 
     def check_delivery(self, full, buffered=False):
         program = REPO / "bin" / "bianor-wake"

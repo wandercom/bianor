@@ -20,6 +20,7 @@ import tempfile
 from contextlib import contextmanager
 
 from .errors import StoreError
+from .text import is_node
 
 
 def _empty():
@@ -70,7 +71,7 @@ def peek_node(root):
     if not _has_state_shape(data):
         return None
     name = data.get("node")
-    return name if isinstance(name, str) else None
+    return name if is_node(name) else None
 
 
 class Store:
@@ -114,7 +115,7 @@ class Store:
                 data = decoder.decode(handle.read())
         except FileNotFoundError:
             return _empty()
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             raise StoreError("cannot read %s: %s" % (self._state, exc))
         if not _has_state_shape(data):
             raise StoreError("%s is not a bianor-wake state file" % self._state)
