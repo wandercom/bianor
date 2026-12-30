@@ -10,9 +10,12 @@ Returns once ``codex queue`` has; it never waits for the session. Exit 0 exactly
 when that run exited 0; 1 otherwise (reason on stderr); 2 on bad options.
 """
 import argparse
+import os
 import shutil
+import signal
 import subprocess
 import sys
+import time
 import unicodedata
 
 TIMEOUT = 25
@@ -35,9 +38,302 @@ class Args(argparse.ArgumentParser):
         sys.exit(2)
 
 
-def run(argv):
-    return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, timeout=TIMEOUT)
+def process_ids(parent=None):
+    import ctypes
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    size = 2048
+    while True:
+        pids = (ctypes.c_int * size)()
+        if parent is None:
+            count = libproc.proc_listallpids(pids, ctypes.sizeof(pids))
+            if count <= 0:
+                raise OSError("cannot list processes")
+        else:
+            count = libproc.proc_listchildpids(parent, pids, ctypes.sizeof(pids))
+            if count <= 0:
+                return []
+        if count < size:
+            return pids[:count]
+        size *= 2
+
+
+def pipe_owner(reader):
+    # Darwin pipe_fdinfo ends with the two handles and a status word.
+    # Retain our copy of the EOF-only stdin so its handle cannot be reused.
+    import ctypes
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    info = (ctypes.c_uint64 * 23)()
+    handle = os.fstat(reader).st_ino
+
+    def matches(pid, fd=0):
+        size = libproc.proc_pidfdinfo(pid, fd, 6, info, ctypes.sizeof(info))
+        return size == ctypes.sizeof(info) and info[20] == handle
+
+    if not handle or not matches(os.getpid(), reader):
+        raise OSError("cannot identify queue pipe")
+    # Keep a second reference across exec. A worker can redirect all three
+    # standard streams while the fork monitor is descheduled.
+    return lambda pid: matches(pid, reader) or matches(pid)
+
+
+def enable_subreaper():
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    enabled = ctypes.c_int()
+    if (libc.prctl(36, 1, 0, 0, 0) != 0 or  # PR_SET_CHILD_SUBREAPER
+            libc.prctl(37, ctypes.byref(enabled), 0, 0, 0) != 0 or
+            not enabled.value):
+        raise OSError("cannot adopt queue workers")
+    children = "/proc/thread-self/children"
+    with open(children) as handle:
+        handle.read()
+    return children
+
+
+def reap_workers(children, limit):
+    # Only signal our own children. Killing and reaping each generation
+    # brings even double-forked, new-session workers under the subreaper.
+    while time.monotonic() < limit:
+        try:
+            while os.waitpid(-1, os.WNOHANG)[0]:
+                pass
+        except ChildProcessError:
+            return
+        with open(children) as handle:
+            for pid in map(int, handle.read().split()):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        time.sleep(.01)
+
+
+def birth_identity(pid):
+    import ctypes
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    # PROC_PIDUNIQIDENTIFIERINFO: UUID, unique ID, original parent's
+    # unique ID. The latter survives reparenting to launchd and exec.
+    info = (ctypes.c_uint64 * 7)()
+    if libproc.proc_pidinfo(pid, 17, 0, info, 56) == 56:
+        return info[2], info[3]
+    return None, None
+
+
+def observe(root):
+    # Run outside the adapter so suspending it cannot suspend fork collection.
+    import select
+    # A group cancellation must leave the observer alive until pipe EOF.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    events = select.kqueue()
+    known = set()
+    uid, _ = birth_identity(root)
+    if not uid:
+        return
+    known.add(uid)
+    events.control([select.kevent(0, filter=select.KQ_FILTER_READ,
+                                  flags=select.KQ_EV_ADD)], 0)
+
+    def watch(pid):
+        try:
+            events.control([select.kevent(pid, filter=select.KQ_FILTER_PROC,
+                            flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_FORK)], 0)
+        except OSError:
+            pass  # Already exited. Its birth identity is still useful.
+
+    def record(parent):
+        for pid in process_ids(parent):
+            if pid <= 0:
+                continue
+            uid, origin = birth_identity(pid)
+            if uid and origin in known and uid not in known:
+                known.add(uid)
+                watch(pid)
+                record(pid)
+
+    events.control([select.kevent(root, filter=select.KQ_FILTER_PROC,
+                                  flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_FORK)], 0)
+    print(uid, flush=True)  # The adapter holds the exec gate until this point.
+    while True:
+        for event in events.control(None, 32):
+            if event.filter == select.KQ_FILTER_READ:
+                print(*known)
+                return
+            if event.fflags & select.KQ_NOTE_FORK:
+                record(event.ident)
+
+
+def track_forks(root, marker, deadline):
+    import ctypes
+    import select
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    script = "import runpy, sys; runpy.run_path(sys.argv[1])['observe'](int(sys.argv[2]))"
+    observer = subprocess.Popen(
+        [sys.executable, "-I", "-S", "-c", script, __file__, str(root)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        remaining = max(0, deadline - time.monotonic())
+        if not select.select([observer.stdout], [], [], remaining)[0]:
+            raise subprocess.TimeoutExpired(observer.args, TIMEOUT)
+        ready = observer.stdout.readline()
+        if not ready:
+            raise OSError("cannot observe queue forks")
+        root_id = int(ready)
+    except BaseException:
+        observer.kill()
+        observer.communicate()
+        raise
+
+    def finish():
+        try:
+            data, _ = observer.communicate(timeout=.5)
+        except subprocess.TimeoutExpired:
+            observer.kill()
+            observer.communicate()
+            data = b""
+        known = {root_id, *map(int, data.split())}
+
+        # A double fork can complete between two observations. Only check
+        # new orphans whose original parent was born after this invocation.
+        # KERN_PROCARGS2 retains the exec environment across fork/setsid
+        # even when the worker closes every descriptor.
+        token = b"\0WAKE_QUEUE_INVOCATION=" + marker.encode("ascii") + b"\0"
+        libc = ctypes.CDLL(None)
+        capacity = os.sysconf("SC_ARG_MAX")
+
+        def tagged_orphan(pid):
+            info = (ctypes.c_uint32 * 16)()
+            if (libproc.proc_pidinfo(pid, 13, 0, info, 64) != 64 or
+                    info[1] != 1 or info[9] != os.geteuid()):
+                return False
+            mib = (ctypes.c_int * 3)(1, 49, pid)
+            data = ctypes.create_string_buffer(capacity)
+            size = ctypes.c_size_t(capacity)
+            return (libc.sysctl(mib, 3, data, ctypes.byref(size), None, 0) == 0
+                    and token in data.raw[:size.value])
+
+        def belongs(pid):
+            uid, origin = birth_identity(pid)
+            if not uid:
+                return False
+            if uid in known or origin in known:
+                return True
+            if root_id and origin > root_id and tagged_orphan(pid):
+                return birth_identity(pid)[0] == uid
+            return False
+        return belongs
+    return finish
+
+
+def stop_session(proc, children, matches, finish, shared_session):
+    limit = time.monotonic() + 1
+    try:
+        if shared_session:
+            # The runner owns this group, which includes the adapter itself.
+            proc.kill()
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        if not children:
+            session = os.getpid() if shared_session else proc.pid
+            belongs = finish() if finish else lambda pid: False
+            while time.monotonic() < limit:
+                found = False
+                for pid in process_ids():
+                    if pid <= 0 or pid in (proc.pid, os.getpid()):
+                        continue
+                    try:
+                        if matches(pid) or belongs(pid) or os.getsid(pid) == session:
+                            os.kill(pid, signal.SIGKILL)
+                            found = True
+                    except (ProcessLookupError, PermissionError):
+                        continue
+                if not found:
+                    break
+                time.sleep(.01)
+    finally:
+        proc.wait(timeout=max(.01, limit - time.monotonic()))
+    if children:
+        reap_workers(children, limit)
+
+
+# Popen must return a child PID before the queue can perform any work.
+# A closed gate means cancellation, including during Popen itself.
+START = """
+import os, sys
+gate = int(sys.argv[1])
+if os.read(gate, 1) != b'1':
+    sys.exit(1)
+os.close(gate)
+os.execvp(sys.argv[2], sys.argv[2:])
+"""
+
+
+def run(argv, deadline):
+    proc = finish = children = matches = None
+    cancelled = waiting = False
+
+    def terminate(signum, frame):
+        nonlocal cancelled
+        if not cancelled:
+            cancelled = True
+            if waiting:
+                raise SystemExit(128 + signum)
+
+    def check_start():
+        if cancelled:
+            raise SystemExit(128 + signal.SIGTERM)
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(argv, TIMEOUT)
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        check_start()
+        reader, writer = os.pipe()
+        os.close(writer)
+        with os.fdopen(reader, "rb") as source:
+            env = None
+            if sys.platform == "linux":
+                children = enable_subreaper()
+            elif sys.platform == "darwin":
+                matches = pipe_owner(source.fileno())
+                marker = os.urandom(24).hex()
+                env = dict(os.environ, WAKE_QUEUE_INVOCATION=marker)
+            else:
+                raise OSError("cannot track queue workers on this platform")
+            gate, release = os.pipe()
+            try:
+                check_start()
+                # The runner starts us as a session leader. Keep its killpg
+                # effective even if SIGSTOP prevents our own timeout cleanup.
+                # Standalone callers may share a group with unrelated jobs.
+                shared_session = os.getsid(0) == os.getpid()
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", "-S", "-c", START, str(gate), *argv],
+                    stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    start_new_session=not shared_session, env=env,
+                    pass_fds=(gate, reader) if matches else (gate,))
+                check_start()
+                if matches:
+                    finish = track_forks(proc.pid, marker, deadline)
+                waiting = True
+                check_start()
+                os.write(release, b"1")
+                out, err = proc.communicate(timeout=deadline - time.monotonic())
+                return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+            finally:
+                waiting = False
+                os.close(release)
+                os.close(gate)
+                if proc is not None and proc.returncode is None:
+                    stop_session(proc, children, matches, finish, shared_session)
+                elif finish:
+                    finish()
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        if cancelled:
+            os.kill(os.getpid(), signal.SIGTERM)
 
 
 def main():
@@ -58,12 +354,14 @@ def main():
     if not shutil.which("codex"):
         diagnose("codex is not on PATH")
         return 1
+    # Both commands must finish before the runner's outer timeout.
+    deadline = time.monotonic() + TIMEOUT
     try:
-        if run(["codex", "queue", "--help"]).returncode != 0:
+        if run(["codex", "queue", "--help"], deadline).returncode != 0:
             diagnose("this Codex has no queue command; "
                      "no message was submitted")
             return 1
-        done = run(["codex", "queue", "--thread", opts.thread, "--message", text])
+        done = run(["codex", "queue", "--thread", opts.thread, "--message", text], deadline)
     except subprocess.TimeoutExpired:
         diagnose("codex timed out")
         return 1
