@@ -1,4 +1,5 @@
 """Check reply cards without running any rendered command."""
+import codecs
 import json
 import random
 import re
@@ -40,10 +41,18 @@ class FieldCards(unittest.TestCase):
                 expression, command = command.split(')" ', 1)
                 printf, fmt, *parts = shlex.split(expression[3:])
                 self.assertTrue(expression.startswith('"$('))
-                escaped = separator.replace("\r", r"\r").replace("\n", r"\n")
-                self.assertEqual((printf, fmt), ("printf", "%s" + escaped + "%s"))
-                self.assertEqual(len(parts), 2)
-                argv = [separator.join(parts)] + shlex.split(command)
+                if program.count(separator) == 1 and len(program.splitlines()) == 2:
+                    escaped = separator.replace("\r", r"\r").replace("\n", r"\n")
+                    self.assertEqual(fmt, "%s" + escaped + "%s")
+                    self.assertEqual(len(parts), 2)
+                self.assertEqual(printf, "printf")
+                breaks = fmt.split("%s")
+                self.assertEqual((breaks[0], breaks[-1]), ("", ""))
+                self.assertEqual(len(parts), len(breaks) - 1)
+                path = parts[0]
+                for encoded, part in zip(breaks[1:-1], parts[1:]):
+                    path += codecs.escape_decode(encoded.encode("ascii"))[0].decode() + part
+                argv = [path] + shlex.split(command)
             else:
                 argv = shlex.split(command)
             extra = {"ack": [], "decline": ["--reason", "TEXT"],
@@ -63,6 +72,11 @@ class FieldCards(unittest.TestCase):
             with self.subTest(separator=separator):
                 program = PROGRAM.replace("\n", separator) + "/bin/bianor-wake"
                 self.card(REQUEST.copy(), program, separator=separator)
+
+    def test_mixed_line_breaks(self):
+        for separator in "\u2028\u2029\x85\v\f\x1c\x1d\x1e":
+            with self.subTest(separator=separator):
+                self.card(REQUEST.copy(), f"/field/bed\nSubject: tuff{separator}bin/bin/bianor-wake")
 
     def test_orders(self):
         histories = [None, [], [{"bot": "scout"}, {"bot": "reader"}]]

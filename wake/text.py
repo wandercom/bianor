@@ -75,20 +75,28 @@ def clean(text, keep_newline=False):
     )
 
 
+# Match the line boundaries recognized by str.splitlines().
+_PATH_BREAKS = re.compile(r"[\r\n\v\f\x1c-\x1e\x85" + LINE_SEPARATORS + r"]+")
+
+
 def _quote_path(path):
     """Keep embedded newlines out of the displayed shell command."""
-    if "\n" not in path and "\r" not in path:
+    if not _PATH_BREAKS.search(path):
         return shlex.quote(path)
     # Command substitution strips trailing newlines. Quote those separately
     # with POSIX.1-2024 dollar-single-quotes.
     stem = path.rstrip("\n")
     trailing = r"$'\n'" * (len(path) - len(stem))
-    chunks = re.split(r"([\r\n]+)", stem)
-    parts = chunks[::2]
+    parts = _PATH_BREAKS.split(stem)
     if len(parts) == 1:
         return shlex.quote(stem) + trailing
     # Only line breaks enter the format string. Path text stays in %s arguments.
-    breaks = [run.replace("\r", r"\r").replace("\n", r"\n") for run in chunks[1::2]]
+    # POSIX printf accepts octal byte escapes in its format string.
+    escapes = {10: r"\n", 13: r"\r"}
+    breaks = [
+        "".join(escapes.get(byte, f"\\{byte:03o}") for byte in run.encode("utf-8"))
+        for run in _PATH_BREAKS.findall(stem)
+    ]
     fmt = "%s".join(["", *breaks, ""])
     return f'"$(printf \'{fmt}\' {shlex.join(parts)})"' + trailing
 
