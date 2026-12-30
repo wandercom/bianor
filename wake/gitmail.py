@@ -103,7 +103,8 @@ class Git:
                 raise GitError(step, "git %s timed out after %d seconds" % (args[0], GIT_SECONDS))
             if accept is None or proc.returncode in accept:
                 out.seek(0)
-                return proc.returncode, out.read().decode("utf-8", "replace")
+                # Ref and upstream bytes must round-trip through subprocess argv.
+                return proc.returncode, os.fsdecode(out.read())
             reason = _reason(err, out)
             status = ("killed by signal %d" % -proc.returncode if proc.returncode < 0
                       else "exit status %d" % proc.returncode)

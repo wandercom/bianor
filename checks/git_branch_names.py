@@ -15,6 +15,9 @@ class GitBranchNames(unittest.TestCase):
     def test_branch_and_tag_share_name(self):
         self.check_upstream("手紙", collision=True)
 
+    def test_non_utf8_branch_and_tag_share_name(self):
+        self.check_upstream(os.fsdecode(b"mail-\xff"), collision=True)
+
     def check_upstream(self, branch, collision=False):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory).resolve()
@@ -24,11 +27,16 @@ class GitBranchNames(unittest.TestCase):
                        GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                        GIT_ALLOW_PROTOCOL="file")
 
+            lossy = os.fsencode(branch).decode("utf-8", "replace")
+            if lossy != branch and sys.platform == "darwin":
+                # macOS filenames cannot store arbitrary ref bytes.
+                env["GIT_DEFAULT_REF_FORMAT"] = "reftable"
+
             def run(cwd, *args):
                 result = subprocess.run(args, cwd=cwd, env=env, capture_output=True,
                                         stdin=subprocess.DEVNULL, timeout=20)
                 self.assertEqual(result.returncode, 0, (args, result.stderr))
-                return result.stdout.decode().removesuffix("\n")
+                return os.fsdecode(result.stdout).removesuffix("\n")
 
             def commit(message):
                 run(mail, "git", "-c", "user.name=Fixture", "-c",
@@ -46,6 +54,8 @@ class GitBranchNames(unittest.TestCase):
             if collision:
                 run(mail, "git", "tag", branch)
                 run(mail, "git", "branch", "--track", "heads/" + branch, "origin/" + plain)
+            if lossy != branch:
+                run(mail, "git", "branch", "--track", lossy, "origin/" + plain)
             tip = commit("local work")
 
             cli = Path(__file__).resolve().parents[1] / "bin" / "bianor-wake"
