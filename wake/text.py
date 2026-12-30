@@ -1,4 +1,5 @@
 """Names, text cleaning and the block a model reads."""
+import os
 import re
 import shlex
 import unicodedata
@@ -75,6 +76,26 @@ def clean(text, keep_newline=False):
     )
 
 
+# Match the line boundaries recognized by str.splitlines().
+_PATH_BREAKS = re.compile(r"[\r\n\v\f\x1c-\x1e\x85" + LINE_SEPARATORS + r"]+")
+
+
+def _quote_path(path):
+    """Keep embedded newlines out of the displayed shell command."""
+    if not _PATH_BREAKS.search(path):
+        return shlex.quote(path)
+    parts = _PATH_BREAKS.split(path)
+    # Only line breaks enter the format string. Path text stays in %s arguments.
+    # POSIX printf accepts octal byte escapes in its format string.
+    escapes = {10: r"\n", 13: r"\r"}
+    breaks = [
+        "".join(escapes.get(byte, f"\\{byte:03o}") for byte in os.fsencode(run))
+        for run in _PATH_BREAKS.findall(path)
+    ]
+    fmt = "%s".join(["", *breaks, ""])
+    return f'"$(printf \'{fmt}\' {shlex.join(parts)})"'
+
+
 def render(req, bot, now, program, root):
     """The text a woken bot receives for ``req``, addressed to ``bot``.
 
@@ -90,17 +111,25 @@ def render(req, bot, now, program, root):
         "Subject: %s" % req["subject"],
         "Acknowledge within: %d seconds" % left,
     ]
-    earlier = [h["bot"] for h in req["holders"][:-1]]
+    earlier = [h["bot"] for h in req.get("holders", [])[:-1]]
     if earlier:
         lines.append("Handed on from: %s" % ", ".join(earlier))
     body = req["body"]
     if not body.endswith("\n"):
         body += "\n"
     rid = req["id"]
-    prefix = f"{shlex.quote(program)} --root {shlex.quote(root)}"
+    suffix = ""
+    if program.endswith("\n") or root.endswith("\n"):
+        # Command substitution strips trailing LFs. Protect both paths with
+        # a sentinel, then remove it inside a subshell local to each reply.
+        paths = f"{_quote_path(program + '_')} {_quote_path(root + '_')}"
+        prefix = f'(set -- {paths}; "${{1%_}}" --root "${{2%_}}"'
+        suffix = ")"
+    else:
+        prefix = f"{_quote_path(program)} --root {_quote_path(root)}"
     last = (
-        f"To take this request run `{prefix} ack {rid} --bot {bot}`; to refuse it run "
-        f"`{prefix} decline {rid} --bot {bot} --reason TEXT`; when finished run "
-        f"`{prefix} done {rid} --bot {bot} --result TEXT`."
+        f"To take this request run `{prefix} ack {rid} --bot {bot}{suffix}`; to refuse it run "
+        f"`{prefix} decline {rid} --bot {bot} --reason TEXT{suffix}`; when finished run "
+        f"`{prefix} done {rid} --bot {bot} --result TEXT{suffix}`."
     )
     return "\n".join(lines) + "\n\n" + body + last + "\n"
