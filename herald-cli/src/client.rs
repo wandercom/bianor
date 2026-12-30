@@ -44,6 +44,19 @@ struct NackBody {
     disposition: &'static str,
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "object", rename_all = "snake_case")]
+enum Confirmation {
+    AckResult {
+        message_id: String,
+        acknowledged: bool,
+    },
+    NackResult {
+        message_id: String,
+        disposition: String,
+    },
+}
+
 impl HeraldClient {
     pub fn new(base_url: &str, api_key: &str) -> Self {
         let http = reqwest::Client::builder()
@@ -113,7 +126,19 @@ impl HeraldClient {
             return Err(CliError::Http(format!("ack failed: {body}")));
         }
 
-        Ok(())
+        let confirmation = resp
+            .json::<Confirmation>()
+            .await
+            .map_err(|e| CliError::Http(format!("invalid ack confirmation: {e}")))?;
+        match confirmation {
+            Confirmation::AckResult {
+                message_id: id,
+                acknowledged: true,
+            } if id == message_id => Ok(()),
+            _ => Err(CliError::Http(format!(
+                "ack not confirmed for {message_id}"
+            ))),
+        }
     }
 
     /// Negative-acknowledge a message. `permanent: true` routes to the DLQ;
@@ -147,7 +172,19 @@ impl HeraldClient {
             return Err(CliError::Http(format!("nack failed: {body}")));
         }
 
-        Ok(())
+        let confirmation = resp
+            .json::<Confirmation>()
+            .await
+            .map_err(|e| CliError::Http(format!("invalid nack confirmation: {e}")))?;
+        match confirmation {
+            Confirmation::NackResult {
+                message_id: id,
+                disposition,
+            } if id == message_id && disposition == body.disposition => Ok(()),
+            _ => Err(CliError::Http(format!(
+                "nack not confirmed for {message_id}"
+            ))),
+        }
     }
 
     pub fn base_url(&self) -> &str {
@@ -156,5 +193,106 @@ impl HeraldClient {
 
     pub fn api_key(&self) -> &str {
         &self.api_key
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    async fn check_confirmation(permanent: Option<bool>, body: &str, expected: bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = HeraldClient::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            "test",
+        );
+        let operation = async {
+            match permanent {
+                None => client.ack("demo", "msg_01").await,
+                Some(value) => client.nack("demo", "msg_01", value).await,
+            }
+        };
+        let mut requests = 0;
+        let server = async {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                requests += 1;
+                assert_eq!(requests, 1, "operation was repeated");
+                let mut reader = BufReader::new(socket);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).await.unwrap();
+                let size = if body == "{" { 101 } else { body.len() };
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n{body}");
+                reader
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        };
+        let result = tokio::select! {
+            result = operation => result,
+            _ = server => unreachable!(),
+        };
+        assert_eq!(requests, 1);
+        assert_eq!(result.is_ok(), expected, "{body:?}: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn ack_requires_positive_confirmation_for_requested_message() {
+        check_confirmation(
+            None,
+            r#"{"object":"ack_result","message_id":"msg_01","acknowledged":true}"#,
+            true,
+        )
+        .await;
+        check_confirmation(
+            None,
+            r#"{"object":"ack_result","message_id":"msg_01","acknowledged":false}"#,
+            false,
+        )
+        .await;
+        check_confirmation(
+            None,
+            r#"{"object":"ack_result","message_id":"msg_02","acknowledged":true}"#,
+            false,
+        )
+        .await;
+        check_confirmation(
+            None,
+            r#"{"object":"nack_result","message_id":"msg_01","disposition":"dlq"}"#,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rejects_truncated_and_empty_confirmations() {
+        for operation in [None, Some(true)] {
+            check_confirmation(operation, "{", false).await;
+            check_confirmation(operation, "", false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn nack_requires_requested_disposition() {
+        let requeue = r#"{"object":"nack_result","message_id":"msg_01","disposition":"requeue"}"#;
+        let dlq = r#"{"object":"nack_result","message_id":"msg_01","disposition":"dlq"}"#;
+        check_confirmation(Some(true), requeue, false).await;
+        check_confirmation(Some(false), dlq, false).await;
+        check_confirmation(Some(true), dlq, true).await;
+        check_confirmation(Some(false), requeue, true).await;
     }
 }
