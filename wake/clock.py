@@ -21,6 +21,14 @@ class _PreciseTime(datetime):
     """Keep digits beyond datetime precision for ordering parsed timestamps."""
     __slots__ = ("tail",)
 
+    def __add__(self, delta):
+        result = super().__add__(delta)
+        if result is not NotImplemented and delta == timedelta(0):
+            result.tail = getattr(self, "tail", "")
+        return result
+
+    __radd__ = __add__
+
     def astimezone(self, tz=None):
         result = super().astimezone(tz)
         result.tail = getattr(self, "tail", "")
