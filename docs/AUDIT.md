@@ -30,6 +30,8 @@ Each reader gets the least that does its job.
   what, and why for words. If the line can't be written, nothing is shown. `feed` and `count` aren't listed.
 - **An admin is an account on the machine,** taken from the system and named in the settings. It can't be typed.
 - **A look for something that isn't there** is recorded too.
+- **Free text counts as words,** wherever someone typed it: an answer, a reason for a "no", or who to tell when
+  nobody takes a request. A list says that there are words and leaves them out.
 - **Nothing here can approve, answer or resend a message.** It is a record, not another place for questions.
 
 ## Settings

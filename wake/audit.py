@@ -29,8 +29,8 @@ from .errors import StoreError, UsageError
 
 SETTINGS_SCHEMA = "bianor-audit/1"
 _KEYS = {"schema", "roots", "admins", "readers", "looks", "runs_as"}
-# The detail of these events is what a bot, or the program that wakes it, wrote.
-_WORDS = ("declined", "done", "wake-attempt-failed", "wake-failed")
+# Bianor writes the detail of these itself. Any other detail can hold someone's words.
+_PLAIN = ("handed-on", "delivered", "timed-out", "carried", "late-answer")
 KINDS = ("sent", "handed-on", "delivered", "acknowledged", "declined", "done", "timed-out",
          "unclaimed", "wake-attempt-failed", "wake-failed", "carried", "late-answer",
          "envelope-taken", "envelope-refused", "envelope-unwritten")
@@ -38,6 +38,7 @@ KINDS = ("sent", "handed-on", "delivered", "acknowledged", "declined", "done", "
 _SENDER_DECIDES = ("sent", "handed-on", "timed-out", "unclaimed")
 # These happen where the bot is and reach the sender's root later.
 _ANSWERS = ("acknowledged", "declined", "done")
+_STATES = lifecycle.OPEN_STATES + (lifecycle.DONE, lifecycle.UNCLAIMED)
 _TALLY = {"sent": "asked", "handed-on": "asked", "acknowledged": "took", "done": "done",
           "declined": "said_no", "timed-out": "ran_out", "wake-failed": "ran_out"}
 
@@ -125,8 +126,23 @@ def _check(data):
             if not isinstance(value, str):
                 raise ValueError("%r is not text" % type(value).__name__)
 
+    def lists(*values):
+        for value in values:
+            if not isinstance(value, list) or not value:
+                raise ValueError("a list is missing or empty")
+
+    if not (isinstance(data["bots"], dict) and isinstance(data["requests"], list)
+            and isinstance(data["events"], list)):
+        raise ValueError("bots, requests or events has the wrong shape")
     texts(*data["bots"].keys())
+    known = set()
     for req in data["requests"]:
+        lists(req["to"], req["holders"])
+        if req["state"] not in _STATES:
+            raise ValueError("a request has an unknown state")
+        if req["id"] in known:
+            raise ValueError("two requests have one id")
+        known.add(req["id"])
         texts(req["id"], req["from"], req["subject"], req["body"], req["state"], *req["to"])
         texts(lifecycle.holder(req), *(turn["bot"] for turn in req["holders"]))
         clock.parse(req["created"])
@@ -139,6 +155,10 @@ def _check(data):
     for event in data["events"]:
         texts(event["kind"], *(event[k] for k in ("request", "bot", "detail") if event[k] is not None))
         clock.parse(event["at"])
+        if event["kind"] not in KINDS:
+            raise ValueError("an event has an unknown kind")
+        if event["request"] is not None and event["request"] not in known:
+            raise ValueError("an event names a request that is not there")
 
 
 def account():
@@ -187,17 +207,27 @@ class Record:
             times = [e["at"] for e in data["events"]]
             self.begins[place] = min(map(clock.parse, times)) if times else None
             self.events += [self._event(place, n, e) for n, e in enumerate(data["events"], 1)]
-        answered = {(e["thread"], e["kind"], e["bot"], e["place"]) for e in self.events}
+        self._number_turns()
+        answered = {(e["thread"], e["turn"], e["kind"], e["bot"], e["place"]) for e in self.events}
         for e in self.events:
             home = e["bot"].rpartition("@")[2] if e["bot"] else None
             if e["kind"] in _SENDER_DECIDES:
                 e["repeat"] = e["message"] != e["thread"] and e["thread"] in self.messages
             else:
                 e["repeat"] = (e["kind"] in _ANSWERS and home != e["place"]
-                               and (e["thread"], e["kind"], e["bot"], home) in answered)
+                               and (e["thread"], e["turn"], e["kind"], e["bot"], home) in answered)
         self.events.sort(key=lambda e: (clock.parse(e["at"]), e["place"], e["n"]))
         for e in self.events:
             self.happened.setdefault(e["thread"], []).append(e)
+
+    def _number_turns(self):
+        """Which turn of its thread each event belongs to, so that two turns stay two."""
+        now = {}
+        for e in self.events:  # still in the order each root wrote them
+            mid = e["message"]
+            if mid and e["kind"] == "handed-on" and not self.messages[mid]["turn"]:
+                now[mid] = now.get(mid, 1) + 1
+            e["turn"] = mid and (self.messages[mid]["turn"] or now.get(mid, 1))
 
     def _event(self, place, n, event):
         rid, kind = event["request"] and "%s/%s" % (place, event["request"]), event["kind"]
@@ -247,8 +277,8 @@ class Record:
     def steps(self, thread):
         """What happened in one thread, in order. A bot's own words are left out and marked."""
         return [{"at": e["at"], "message": e["message"], "kind": e["kind"], "bot": e["bot"],
-                 "repeat": e["repeat"], "has_words": e["kind"] in _WORDS,
-                 "detail": None if e["kind"] in _WORDS else e["detail"]}
+                 "repeat": e["repeat"], "has_words": _has_words(e),
+                 "detail": None if _has_words(e) else e["detail"]}
                 for e in self.happened.get(thread, [])]
 
     def bots(self, now, since=None):
@@ -277,6 +307,10 @@ class Record:
 
 def full_name(bot, place):
     return bot if "@" in bot else "%s@%s" % (bot, place)
+
+
+def _has_words(event):
+    return event["detail"] is not None and event["kind"] not in _PLAIN
 
 
 def feed_row(event):
@@ -411,7 +445,7 @@ def _admin(given, found, who):
             record.row(about, now), body=message["req"]["body"], answers=[
                 {"at": e["at"], "kind": e["kind"], "bot": e["bot"], "words": e["detail"]}
                 for e in record.happened[message["thread"]]
-                if e["message"] == about and e["kind"] in _WORDS])
+                if e["message"] == about and _has_words(e)])
     note_look(found["looks"], who, given.command, about, why)
     if given.command == "looks":
         answer = {"looks": looks(found["looks"])}

@@ -186,13 +186,49 @@ class Audit(Across):
         for damage in (lambda d: d["events"][0].pop("kind"), lambda d: d["events"][0].update(at="soon"),
                        lambda d: d.update(events=7), lambda d: d.update(bots=[]),
                        lambda d: d["requests"][0].update(holders=[]),
-                       lambda d: d["requests"][0].update(origin="b")):
+                       lambda d: d["requests"][0].update(origin="b"),
+                       lambda d: d["requests"][0].update(to="X@b"),
+                       lambda d: d["requests"][0].update(state="finished"),
+                       lambda d: d["requests"].append(d["requests"][0]),
+                       lambda d: d["events"][-1].update(kind="dnoe"),
+                       lambda d: d["events"][-1].update(request="r-gone")):
             bad = json.loads(json.dumps(good))
             damage(bad)
             state.write_text(json.dumps(bad))
             self.assertIsNone(self.shown("count", "done", *window))
             self.audit("feed", *window, code=1)
             self.assertEqual(self.audit("bots", code=1), "")
+
+    def test_the_person_to_tell_is_words(self):
+        """Catch the free text of --escalate in a list, where no reason was given."""
+        rid = self.issue(to="Y")
+        self.ok("a", *action("decline", rid, "Y"))
+        for output in (self.audit("thread", "a/" + rid), self.audit("export")):
+            self.assertNotIn("Pat", output)
+        last = self.shown("thread", "a/" + rid)["steps"][-1]
+        self.assertEqual((last["kind"], last["has_words"], last["detail"]), ("unclaimed", True, None))
+        shown = self.shown("words", "a/" + rid, "--why", "Who was told?")
+        self.assertIn("Pat", shown["answers"][-1]["words"])
+
+    def test_the_same_bot_asked_twice(self):
+        """Catch a second no lost because the first one looks the same."""
+        rid = self.issue(to="X@b,X@b")
+        for _turn in range(2):
+            for node in "aab":
+                self.now[node] += 5
+                self.raw(node, "carry", "--mail", self.mail)
+            copy = self.ok("b", "status")["open"][0]["id"]
+            self.ok("b", *action("decline", copy, "X"))
+            self.raw("b", "carry", "--mail", self.mail)
+        self.raw("a", "carry", "--mail", self.mail)
+        self.assertEqual(self.status("a", rid)["state"], "unclaimed")
+        window = (at(5).isoformat(), at(60).isoformat())
+        self.assertEqual(self.shown("count", "declined", *window), 2)
+        state = self.root("b") / "state.json"
+        data = json.loads(state.read_text())
+        data["events"] = [e for e in data["events"] if (e["request"], e["kind"]) != (copy, "declined")]
+        state.write_text(json.dumps(data))
+        self.assertEqual(self.shown("count", "declined", *window), 2)
 
     def test_a_private_word_does_not_change_the_stream(self):
         rid = self.issue(to="Y")
