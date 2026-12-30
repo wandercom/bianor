@@ -2,7 +2,6 @@
 import re
 import shlex
 import unicodedata
-from datetime import timedelta
 
 from . import clock
 from .errors import UsageError
@@ -83,14 +82,7 @@ def render(req, bot, now, program, root):
     """
     left = 0
     if req["ack_by"]:
-        deadline, deadline_tail = clock.order_key(clock.parse(req["ack_by"]))
-        _, now_tail = clock.order_key(now)
-        remaining = deadline - now
-        # Subtraction drops sub-microsecond digits. Borrow only at a whole second.
-        left = remaining // timedelta(seconds=1)
-        if remaining.microseconds == 0 and deadline_tail < now_tail:
-            left -= 1
-        left = max(0, left)
+        left = max(0, clock.whole_seconds(now, clock.parse(req["ack_by"])))
     lines = [
         HEADER,
         "Request: %s" % req["id"],

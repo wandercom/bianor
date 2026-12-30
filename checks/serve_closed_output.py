@@ -1,4 +1,4 @@
-"""Check serve's exit status after a real pipe loses its reader."""
+"""Check serve and carry exit statuses after a real pipe loses its reader."""
 import json
 import os
 from pathlib import Path
@@ -9,6 +9,25 @@ import unittest
 
 
 class ServeClosedOutput(unittest.TestCase):
+    def test_one_shot_carry_closed_reader(self):
+        program = Path(__file__).resolve().parents[1] / "bin" / "bianor-wake"
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as mail:
+            cli = [sys.executable, "-B", str(program), "--root", root]
+            subprocess.run(cli + ["node", "alpha"], capture_output=True, check=True, timeout=10)
+            carry = cli + ["carry", "--mail", mail]
+            reader, writer = os.pipe()
+            os.close(reader)
+            with os.fdopen(writer, "wb") as pipe:
+                result = subprocess.run(carry, stdout=pipe, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(result.stderr, b"")
+
+            retry = subprocess.run(carry, capture_output=True, timeout=10)
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertEqual(json.loads(retry.stdout), {
+                "ok": True, "written": [], "taken": [], "refused": [], "unwritten": []
+            })
+
     def test_closed_reader_after_delivery(self):
         program = Path(__file__).resolve().parents[1] / "bin" / "bianor-wake"
         with tempfile.TemporaryDirectory() as root:

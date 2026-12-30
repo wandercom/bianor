@@ -21,10 +21,39 @@ class _PreciseTime(datetime):
     """Keep digits beyond datetime precision for ordering parsed timestamps."""
     __slots__ = ("tail",)
 
+    def astimezone(self, tz=None):
+        result = super().astimezone(tz)
+        result.tail = getattr(self, "tail", "")
+        return result
+
+    def replace(self, *args, **kwargs):
+        result = super().replace(*args, **kwargs)
+        # Datetime equality alone can ignore changes to the timezone or fold.
+        if result.tzinfo is self.tzinfo and result.fold == self.fold and result == self:
+            result.tail = getattr(self, "tail", "")
+        return result
+
+    def __copy__(self):
+        return self.replace()
+
+    def __deepcopy__(self, memo):
+        # Parsed timestamps use immutable UTC and a string tail.
+        return self.__copy__()
+
 
 def order_key(moment):
     """Compare UTC datetimes, breaking ties by their remaining decimal digits."""
     return moment, getattr(moment, "tail", "")
+
+
+def whole_seconds(start, end):
+    """Round the interval down to whole seconds, including sub-microsecond digits."""
+    delta = end - start
+    seconds = delta // timedelta(seconds=1)
+    # Only an exact second at datetime precision can lose a second to the tail.
+    if delta.microseconds == 0 and order_key(end)[1] < order_key(start)[1]:
+        seconds -= 1
+    return seconds
 
 
 def parse(text):

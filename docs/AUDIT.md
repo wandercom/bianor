@@ -82,7 +82,8 @@ can change it.
   machine's guess at something only the sender's machine decides, such as a time that ran out. Until the sender's
   machine has decided, the step isn't in a count.
 - Without the sender's root in the settings, a thread is made up from the copies that are there, and the latest speaks
-  for it.
+  for it. A copy's `timed-out` and `unclaimed` steps still appear with `repeat: true`. For both outcomes,
+  only the sender's steps count.
 - A step on another machine shows once its root is readable here. Ask again for the last day or so to catch up.
 
 `bianor-audit count KIND START END` prints one number, for a program that measures over time. It prints `null` when
