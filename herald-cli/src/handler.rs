@@ -48,7 +48,7 @@ async fn wait_for_output(mut child: Child, limit: Duration) -> std::io::Result<O
         if let Some(pid) = child.id() {
             // Include signal delivery in the grace budget. A child ignoring TERM
             // can still do work while a cooperative child finishes cleanup.
-            const TERM_GRACE: Duration = Duration::from_millis(50);
+            const TERM_GRACE: Duration = Duration::from_millis(15);
             let terminate = async {
                 let status = Command::new("/bin/kill")
                     .arg("-TERM")
@@ -344,6 +344,12 @@ mod tests {
     #[tokio::test]
     async fn timeout_stops_writes_inside_previous_grace_period() {
         check_late_writes("1.1").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_stops_writes_twenty_ms_after_deadline() {
+        check_late_writes("1.020").await;
     }
 
     #[cfg(unix)]
