@@ -112,6 +112,13 @@ pub async fn depth(
     Ok(depth)
 }
 
+// Overlapping zero-retention requests share a unique token until one commits.
+// Expiration only cleans up abandoned attempts. No token survives admission.
+const BEGIN_ADMISSION: &str = r#"
+redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', 86400)
+return redis.call('GET', KEYS[1])
+"#;
+
 // Redis runs the entire admission decision without interleaving other requests.
 // A retry neither refreshes the marker nor consumes another daily slot.
 const ENQUEUE: &str = r#"
@@ -143,21 +150,15 @@ elseif redis.call('EXISTS', legacy) == 1 then
             end
         end
     end
-    -- ACK deleted the original timestamps. Bound these undated fingerprints
-    -- to one retention window from migration, without refreshing on retries.
-    while redis.call('SCARD', legacy) > 0 do
-        for _, fp in ipairs(redis.call('SPOP', legacy, 256)) do
-            redis.call('SET', legacy .. ':body:' .. fp, '1', 'EX', ttl, 'NX')
-        end
-    end
+    -- ACK removes metadata. Membership alone cannot prove a live receipt.
+    redis.call('UNLINK', legacy)
 end
 local first_field = 6
 if ttl == 0 then
-    -- Only reject requests that observed an earlier generation before a
-    -- competing admission. A subsequent request observes the new generation.
     first_field = 7
-    local current = redis.call('GET', marker .. ':generation')
-    if current and current ~= ARGV[6] then return 'duplicate' end
+    -- Only the current group of contenders can commit. A consumed token
+    -- stays invalid even if a later group has already come and gone.
+    if redis.call('GET', marker .. ':generation') ~= ARGV[6] then return 'duplicate' end
 elseif redis.call('EXISTS', marker) == 1 then
     return 'duplicate'
 end
@@ -169,7 +170,7 @@ redis.call('HSET', meta, unpack(ARGV, first_field))
 redis.call('EXPIRE', meta, math.max(1, ttl))
 redis.call('LPUSH', queue, id)
 if ttl == 0 then
-    redis.call('SET', marker .. ':generation', id, 'EX', 1)
+    redis.call('DEL', marker .. ':generation')
 else
     redis.call('SET', marker, '1', 'EX', ttl)
 end
@@ -209,8 +210,14 @@ pub async fn enqueue(
     ];
 
     let generation = if retention_secs == 0 {
-        let current: Option<String> = conn.get(format!("{dk}:generation")).await?;
-        Some(current.unwrap_or_default())
+        let token: String = redis::cmd("EVAL")
+            .arg(BEGIN_ADMISSION)
+            .arg(1)
+            .arg(format!("{dk}:generation"))
+            .arg(uuid::Uuid::new_v4().to_string())
+            .query_async(conn)
+            .await?;
+        Some(token)
     } else {
         None
     };
@@ -563,8 +570,16 @@ mod tests {
             args.extend(["fingerprint", "fp", "body", "yes"]);
             run(&args)
         };
-        let snapshot = |kind: &str| run(&["GET", &format!("dedup:a:in:{kind}:generation")]);
-        let admit = |id: &str, kind: &str, ttl: &str| submit(id, kind, ttl, &snapshot(kind));
+        let snapshot = |kind: &str| {
+            run(&[
+                "EVAL", BEGIN_ADMISSION, "1", &format!("dedup:a:in:{kind}:generation"),
+                &uuid::Uuid::new_v4().to_string(),
+            ])
+        };
+        let admit = |id: &str, kind: &str, ttl: &str| {
+            let token = if ttl == "0" { snapshot(kind) } else { String::new() };
+            submit(id, kind, ttl, &token)
+        };
         let send = |id: &str| admit(id, "id:one", "1");
         std::thread::scope(|scope| {
             let first = scope.spawn(|| send("m1"));
@@ -584,6 +599,24 @@ mod tests {
             assert_eq!(run(&["EXISTS", &format!("dedup:a:in:{kind}")]), "0");
             assert_eq!(admit("next", kind, "0"), "queued");
         }
+
+        // A stalled contender must not become a new delivery after one second.
+        let kind = "id:delayed";
+        run(&["DEL", "queue:a:in", "rate:a"]);
+        let early = snapshot(kind);
+        let delayed = snapshot(kind);
+        assert!(!early.is_empty());
+        assert_eq!(early, delayed);
+        assert_eq!(submit("early", kind, "0", &early), "queued");
+        std::thread::sleep(Duration::from_millis(1150));
+        assert_eq!(submit("delayed", kind, "0", &delayed), "duplicate");
+        assert_eq!(run(&["LLEN", "queue:a:in"]), "1");
+        assert_eq!(run(&["GET", "rate:a"]), "1");
+        assert_eq!(run(&["EXISTS", "dedup:a:in:id:delayed:generation"]), "0");
+        let later = snapshot(kind);
+        assert_ne!(later, delayed);
+        assert_eq!(submit("stale", kind, "0", &delayed), "duplicate");
+        assert_eq!(submit("later", kind, "0", &later), "queued");
 
         for kind in ["id:zero", "body:fp"] {
             run(&["DEL", "queue:a:in", "rate:a"]);
@@ -640,9 +673,15 @@ mod tests {
         run(&["DEL", "queue:a:in", migrated]);
         run(&["SADD", "dedup:a:in", "fp"]);
         run(&["SET", "rate:a", "1", "EX", "86400"]);
+        // The old receipt may be years old. Only a new admission can start a window.
+        assert_eq!(admit("after-legacy-ack", "body:fp", "604800"), "queued");
+        assert_eq!(run(&["GET", "rate:a"]), "2");
+        assert_eq!(run(&["EXISTS", "dedup:a:in"]), "0");
+        assert_eq!(run(&["RPOP", "queue:a:in"]), "after-legacy-ack");
+        run(&["DEL", "meta:after-legacy-ack"]);
         assert_eq!(admit("ack-retry", "body:fp", "604800"), "duplicate");
         assert_eq!(run(&["LLEN", "queue:a:in"]), "0");
-        assert_eq!(run(&["GET", "rate:a"]), "1");
+        assert_eq!(run(&["GET", "rate:a"]), "2");
         assert!((1..=604800).contains(&run(&["TTL", migrated]).parse::<i64>().unwrap()));
         run(&["EXPIRE", migrated, "0"]);
         assert_eq!(admit("ack-again", "body:fp", "604800"), "queued");
