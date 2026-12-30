@@ -157,6 +157,5 @@ class MultilineLayout(ArchiveCase):
         self.start_archive("fold\nshelf")
         self.instructions = self.reply_instructions(self.add_request())
 
-    @unittest.expectedFailure
     def test_multiline_root_layout(self):
         self.assertEqual(len(self.instructions.split("\n")), 1)
