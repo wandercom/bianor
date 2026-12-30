@@ -13,8 +13,17 @@ SLICE = 0.2  # longest sleep between looks at the stop flag
 
 
 def _line(out, obj):
-    out.write(json.dumps(obj) + "\n")
-    out.flush()  # a reader on a pipe must see the line while serve keeps running
+    line = json.dumps(obj) + "\n"
+    # With -u, TextIOWrapper can report success even when the raw write returned None.
+    stream = getattr(out, "buffer", out)
+    if stream is not out:
+        line = line.encode(out.encoding, out.errors)
+    try:
+        if stream.write(line) != len(line):
+            raise BrokenPipeError("incomplete report")
+        stream.flush()  # a reader must see the line while serve keeps running
+    except BlockingIOError as exc:
+        raise BrokenPipeError("blocked report") from exc
 
 
 def serve(store, every, out, program):
@@ -62,7 +71,7 @@ def loop(every, out, step):
                 # Python retries buffered output at shutdown, overriding exit 1 on failure.
                 with open(os.devnull, "wb") as sink:
                     os.dup2(sink.fileno(), out.fileno())
-            return 1  # nobody reads our output any more
+            return 1  # the report could not be written
         except Exception as exc:  # never a traceback, never stop the loop
             sys.stderr.write(json.dumps(errors.shown(exc)) + "\n")
             sys.stderr.flush()
