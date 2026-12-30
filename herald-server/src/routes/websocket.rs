@@ -49,24 +49,21 @@ enum ClientMessage {
 #[serde(rename_all = "snake_case")]
 enum ServerMessage {
     AuthOk,
-    AuthError {
-        reason: String,
-    },
-    Message {
-        message_id: String,
-        body: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        headers: Option<serde_json::Value>,
-        /// Unix integer seconds since epoch.
-        received_at: i64,
-        deliver_count: u32,
-    },
-    AckOk {
-        message_id: String,
-    },
-    Error {
-        reason: String,
-    },
+    AuthError { reason: String },
+    Message(Delivery),
+    AckOk { message_id: String },
+    Error { reason: String },
+}
+
+#[derive(Debug, Serialize)]
+struct Delivery {
+    message_id: String,
+    body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    headers: Option<serde_json::Value>,
+    /// Unix integer seconds since epoch.
+    received_at: i64,
+    deliver_count: u32,
 }
 
 /// WS /endpoints/:endpoint_name/stream — WebSocket streaming endpoint
@@ -158,29 +155,11 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, endpoint_name: St
                     } else {
                         None
                     };
-                    let Some(body_b64) = encode_body(
-                        &state.config.service_encryption_key, &msg.encryption, &msg.body,
-                        stored_body.as_deref(),
+                    let Some(server_msg) = delivery_frame(
+                        &state.config.service_encryption_key, &msg, stored_body.as_deref(),
+                        account.tier.limits().headers_included,
                     ) else {
                         continue;
-                    };
-
-                    let headers = if account.tier.limits().headers_included {
-                        msg.headers.as_ref()
-                            .and_then(|h| base64::engine::general_purpose::STANDARD.decode(h).ok())
-                            .and_then(|encrypted| crypto::decrypt(&state.config.service_encryption_key, &encrypted).ok())
-                            .and_then(|decrypted| String::from_utf8(decrypted).ok())
-                            .and_then(|json_str| serde_json::from_str(&json_str).ok())
-                    } else {
-                        None
-                    };
-
-                    let server_msg = ServerMessage::Message {
-                        message_id: crypto::wire_message_id(&msg.message_id),
-                        body: body_b64,
-                        headers,
-                        received_at: queue::nanos_to_seconds(msg.received_at),
-                        deliver_count: msg.deliver_count,
                     };
 
                     if send_json(&mut socket, &server_msg).await.is_err() {
@@ -324,6 +303,38 @@ async fn handle_client_message(
     }
 }
 
+fn delivery_frame(
+    key: &[u8; 32],
+    msg: &queue::Message,
+    stored_body: Option<&str>,
+    include_headers: bool,
+) -> Option<ServerMessage> {
+    if msg.encryption == "none" && crypto::fingerprint(&msg.body) != msg.fingerprint {
+        tracing::error!(message_id = %msg.message_id, "plaintext WebSocket body fingerprint mismatch");
+        return None;
+    }
+    let body_b64 = encode_body(key, &msg.encryption, &msg.body, stored_body)?;
+
+    let headers = if include_headers {
+        msg.headers
+            .as_ref()
+            .and_then(|h| base64::engine::general_purpose::STANDARD.decode(h).ok())
+            .and_then(|encrypted| crypto::decrypt(key, &encrypted).ok())
+            .and_then(|decrypted| String::from_utf8(decrypted).ok())
+            .and_then(|json_str| serde_json::from_str(&json_str).ok())
+    } else {
+        None
+    };
+
+    Some(ServerMessage::Message(Delivery {
+        message_id: crypto::wire_message_id(&msg.message_id),
+        body: body_b64,
+        headers,
+        received_at: queue::nanos_to_seconds(msg.received_at),
+        deliver_count: msg.deliver_count,
+    }))
+}
+
 fn encode_body(
     key: &[u8; 32],
     encryption: &str,
@@ -350,6 +361,30 @@ fn encode_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plaintext_delivery_checks_the_original_fingerprint() {
+        let mut msg = queue::Message {
+            message_id: "sample".into(),
+            fingerprint: crypto::fingerprint(b"hello"),
+            endpoint: "sample".into(),
+            headers: None,
+            body: b"hello".to_vec(),
+            encryption: "none".into(),
+            key_version: None,
+            received_at: 0,
+            deliver_count: 1,
+        };
+        let frame = delivery_frame(&[7; 32], &msg, None, false).unwrap();
+        let json = serde_json::to_value(frame).unwrap();
+        assert_eq!(json["type"], "message");
+        assert_eq!(json["body"], "aGVsbG8=");
+
+        msg.body = base64::engine::general_purpose::STANDARD
+            .decode("aGVsbG4=")
+            .unwrap();
+        assert!(delivery_frame(&[7; 32], &msg, None, false).is_none());
+    }
 
     #[test]
     fn malformed_plaintext_is_not_delivered_as_empty() {
