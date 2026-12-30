@@ -36,8 +36,11 @@ def wait(store, bot, timeout, out, program):
                         and lifecycle.holder(req) == bot):
                     blocks.append(text.render(req, bot, now, program, store.root))
                     data["events"].extend(lifecycle.mark_delivered(req, now))
+            # Serialize before commit so an encoding error rolls back the batch.
+            if blocks:
+                payload = "\n".join(blocks).encode("utf-8")
         if blocks:
-            out.write("\n".join(blocks).encode("utf-8"))
+            out.write(payload)
             out.flush()
             return 0
         if deadline is not None:
