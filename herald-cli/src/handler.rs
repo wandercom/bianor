@@ -52,10 +52,10 @@ async fn wait_for_output(mut child: Child, limit: Duration) -> std::io::Result<O
                 .status()
                 .await;
             if matches!(term, Ok(status) if status.success()) {
-                // The execution budget is exhausted. Allow one scheduler turn
-                // for TERM to take effect without granting another timed run.
-                tokio::task::yield_now().await;
-                if child.try_wait()?.is_some() {
+                // A clean exit during the grace period is still a timeout.
+                const TERM_GRACE: Duration = Duration::from_millis(250);
+                if let Ok(status) = timeout(TERM_GRACE, child.wait()).await {
+                    status?;
                     return Ok(None);
                 }
             }
@@ -294,6 +294,38 @@ mod tests {
             encryption: "service".into(),
             key_version: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_allows_sigterm_cleanup_before_retry() {
+        let marker = std::env::temp_dir().join(format!("term-cleanup-{}", std::process::id()));
+        assert!(!marker.exists());
+        let script = r#"
+            open STDOUT, '>', $ARGV[0] or die $!;
+            $| = 1;
+            $SIG{TERM} = sub {
+                print "TERM ";
+                select undef, undef, undef, 0.010;
+                print "clean";
+                exit 0;
+            };
+            print "ready ";
+            sleep 3;
+            print "late";
+        "#;
+        let handler: Handler = serde_json::from_value(serde_json::json!({
+            "command": "perl",
+            "args": ["-e", script, marker],
+            "timeout": "1s"
+        }))
+        .unwrap();
+        let result = run_handler(&handler, &test_msg()).await.unwrap();
+        let trace = std::fs::read_to_string(&marker).unwrap();
+        std::fs::remove_file(marker).unwrap();
+        assert_eq!(trace, "ready TERM clean");
+        assert!(!result.success);
+        assert!(!result.permanent_failure);
     }
 
     #[cfg(unix)]
