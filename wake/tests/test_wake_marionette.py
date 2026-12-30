@@ -20,6 +20,9 @@ def request(number, body):
 
 class Marionette(unittest.TestCase):
     def setUp(self):
+        audit_time = patch.object(audit.clock, "now", return_value=NOW)
+        audit_time.start()
+        self.addCleanup(audit_time.stop)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         base = Path(temp.name)
@@ -50,8 +53,8 @@ class Marionette(unittest.TestCase):
         self.assertTrue(result["ok"])
         return result
 
-    def check_history(self, retain):
-        req, events = request(0, "")
+    def check_history(self, retain, body):
+        req, events = request(0, body)
         mid = "box/r-0000000000"
         self.assertEqual([e["kind"] for e in events], ["sent"])
         self.write([(req, events)])
@@ -63,13 +66,17 @@ class Marionette(unittest.TestCase):
             self.assertEqual(summary["threads"], rows)
         words = self.read("words", mid, "--why", "cue", missing=not retain)
         if words is not None:
-            self.assertEqual((words["message"], words["body"], words["answers"]), (mid, "", []))
+            self.assertEqual((words["message"], words["body"], words["answers"]), (mid, body, []))
 
     def test_retained_sent_event(self):
-        self.check_history(True)
+        for body in ("", "Écho\n  café  "):
+            with self.subTest(body=body):
+                self.check_history(True, body)
 
     def test_removed_sent_event(self):
-        self.check_history(False)
+        for body in ("", "Écho\n  café  "):
+            with self.subTest(body=body):
+                self.check_history(False, body)
 
     def test_reopen_after_isolated_updates(self):
         for seed in range(10):
