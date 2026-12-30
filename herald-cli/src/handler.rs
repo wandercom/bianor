@@ -17,31 +17,96 @@ pub struct HandlerResult {
     pub permanent_failure: bool,
 }
 
+// An explicitly ignored TERM cannot trigger cleanup. Waiting out the grace
+// period in that case only lets the child continue its original work.
+// If the disposition is unavailable, allow the normal cleanup interval.
+#[cfg(target_os = "linux")]
+fn ignores_term(pid: u32) -> bool {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return false;
+    };
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("SigIgn:"))
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        .is_some_and(|mask| mask & (1 << 14) != 0)
+}
+
+#[cfg(target_os = "macos")]
+fn ignores_term(pid: u32) -> bool {
+    extern "C" {
+        fn sysctl(
+            name: *mut i32,
+            count: u32,
+            old: *mut std::ffi::c_void,
+            len: *mut usize,
+            new: *mut std::ffi::c_void,
+            new_len: usize,
+        ) -> i32;
+    }
+    // Darwin's 64-bit sys/sysctl.h ABI: CTL_KERN, KERN_PROC, KERN_PROC_PID.
+    // Only interpret kp_proc.p_sigignore for the known kinfo_proc layout.
+    const IGNORE_OFFSET: usize = 232;
+    let mut mib = [1, 14, 1, pid as i32];
+    let mut info = [0u32; 648 / 4];
+    let mut len = std::mem::size_of_val(&info);
+    // SAFETY: both buffers are live for the call, with lengths in MIB
+    // elements and output bytes respectively. A null new value is read-only.
+    let rc = unsafe {
+        sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            info.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    rc == 0 && len == std::mem::size_of_val(&info) && info[IGNORE_OFFSET / 4] & (1 << 14) != 0
+}
+
+#[cfg(unix)]
+fn request_termination(pid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    // SAFETY: the caller still owns the unreaped child. Only address its
+    // positive PID, never a process group. SIGTERM is 15 on Unix.
+    let pid = pid as i32;
+    pid > 0 && unsafe { kill(pid, 15) == 0 }
+}
+
 // Keep ownership across the timeout so we can signal and reap the direct child.
 // Drain both pipes concurrently to avoid blocking a child with large output.
-async fn wait_for_output(mut child: Child, limit: Duration) -> std::io::Result<Option<Output>> {
+async fn wait_for_output(
+    mut child: Child,
+    input: &str,
+    limit: Duration,
+) -> std::io::Result<Option<Output>> {
+    let deadline = Instant::now() + limit;
+    let stdin = child.stdin.take();
     let mut out = child.stdout.take().expect("stdout is piped");
     let mut err = child.stderr.take().expect("stderr is piped");
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    // Reserve cleanup time inside the timeout. Starting grace at the deadline
-    // lets a child that ignores TERM keep working past its allotted time.
-    let deadline = Instant::now() + limit;
-    #[cfg(unix)]
-    let terminate_at = deadline - Duration::from_millis(25).min(limit / 10);
-    #[cfg(not(unix))]
-    let terminate_at = deadline;
-    let result = timeout_at(terminate_at, async {
+    let result = timeout_at(deadline, async {
         tokio::try_join!(
             child.wait(),
             out.read_to_end(&mut stdout),
-            err.read_to_end(&mut stderr)
+            err.read_to_end(&mut stderr),
+            async move {
+                if let Some(mut stdin) = stdin {
+                    // Children may exit successfully without consuming all input.
+                    let _ = stdin.write_all(input.as_bytes()).await;
+                }
+                Ok::<_, std::io::Error>(())
+            }
         )
     })
     .await;
 
     if let Ok(result) = result {
-        let (status, _, _) = result?;
+        let (status, _, _, _) = result?;
         return Ok(Some(Output {
             status,
             stdout,
@@ -53,19 +118,16 @@ async fn wait_for_output(mut child: Child, limit: Duration) -> std::io::Result<O
     if child.try_wait()?.is_none() {
         #[cfg(unix)]
         if let Some(pid) = child.id() {
-            let terminate = async {
-                let status = Command::new("/bin/kill")
-                    .arg("-TERM")
-                    .arg(pid.to_string())
-                    .kill_on_drop(true)
-                    .status()
-                    .await?;
-                if status.success() {
-                    child.wait().await?;
-                }
-                Ok::<_, std::io::Error>(status.success())
-            };
-            if matches!(timeout_at(deadline, terminate).await, Ok(Ok(true))) {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let ignored = ignores_term(pid);
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let ignored = false;
+
+            const GRACE: Duration = Duration::from_millis(25);
+            if request_termination(pid)
+                && !ignored
+                && matches!(tokio::time::timeout(GRACE, child.wait()).await, Ok(Ok(_)))
+            {
                 // Even a clean exit after SIGTERM is a timeout.
                 return Ok(None);
             }
@@ -131,23 +193,11 @@ pub async fn run_handler(handler: &Handler, msg: &QueueMessage) -> Result<Handle
         "spawning handler"
     );
 
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .map_err(|e| CliError::Handler(format!("failed to spawn '{}': {e}", handler.command)))?;
 
-    // Write stdin
-    if handler.stdin != StdinMode::None {
-        if let Some(mut stdin) = child.stdin.take() {
-            let content = stdin_content.clone();
-            tokio::spawn(async move {
-                let _ = stdin.write_all(content.as_bytes()).await;
-                let _ = stdin.shutdown().await;
-            });
-        }
-    }
-
-    // Wait for exit with timeout
-    let result = wait_for_output(child, timeout_dur).await;
+    let result = wait_for_output(child, &stdin_content, timeout_dur).await;
 
     match result {
         Ok(Some(output)) => {
@@ -235,21 +285,11 @@ async fn run_hook_with_timeout(
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped()).kill_on_drop(true);
 
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .map_err(|e| CliError::Hook(format!("failed to spawn '{}': {e}", hook.command)))?;
 
-    if hook.stdin != HookStdinMode::None {
-        if let Some(mut stdin) = child.stdin.take() {
-            let content = stdin_content;
-            tokio::spawn(async move {
-                let _ = stdin.write_all(content.as_bytes()).await;
-                let _ = stdin.shutdown().await;
-            });
-        }
-    }
-
-    let result = wait_for_output(child, hook_timeout).await;
+    let result = wait_for_output(child, &stdin_content, hook_timeout).await;
 
     match result {
         Ok(Some(output)) if output.status.success() => Ok(()),
@@ -304,6 +344,57 @@ mod tests {
             encryption: "service".into(),
             key_version: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn handler_gets_full_timeout_before_sigterm() {
+        let handler: Handler = serde_json::from_value(serde_json::json!({
+            "command": "perl",
+            "args": ["-e", "sleep 3"],
+            "timeout": "1s"
+        }))
+        .unwrap();
+        let start = Instant::now();
+        let result = run_handler(&handler, &test_msg()).await.unwrap();
+        assert!(!result.success);
+        assert!(start.elapsed() >= Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unread_input_does_not_delay_handler_or_hook_timeout() {
+        let marker = std::env::temp_dir().join(format!("unread-{}", std::process::id()));
+        assert!(!marker.exists());
+        let hook = HookConfig {
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"sleep 2; echo late >> "$1""#.into(),
+                "unread".into(),
+                marker.to_string_lossy().into_owned(),
+            ],
+            stdin: HookStdinMode::Body,
+        };
+        let handler: Handler = serde_json::from_value(serde_json::json!({
+            "command": hook.command,
+            "args": hook.args,
+            "timeout": "1s"
+        }))
+        .unwrap();
+        let body = "a".repeat(4 * 1024 * 1024);
+        let mut msg = test_msg();
+        msg.body = base64::engine::general_purpose::STANDARD.encode(&body);
+        let (result, hook_result) = tokio::join!(
+            run_handler(&handler, &msg),
+            run_hook_with_timeout(&hook, &body, "", Duration::from_secs(1))
+        );
+        let result = result.unwrap();
+        assert!(!result.success);
+        assert!(!result.permanent_failure);
+        assert!(matches!(hook_result, Err(CliError::Hook(msg)) if msg.contains("timed out")));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!marker.exists());
     }
 
     #[cfg(unix)]
