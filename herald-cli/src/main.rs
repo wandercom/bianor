@@ -51,7 +51,10 @@ async fn main() {
         )
         .init();
 
-    let cli = Cli::parse();
+    dispatch(Cli::parse()).await;
+}
+
+async fn dispatch(cli: Cli) {
     let config_path = cli.config.unwrap_or_else(Config::default_path);
 
     match cli.command {
@@ -153,5 +156,51 @@ mod tests {
     fn accepts_one_handler() {
         let config = fixture("handlers:\n  example:\n    command: echo\n");
         assert_eq!(validate_handlers(&config), Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+    use std::process::{Command, Output};
+
+    #[tokio::test]
+    async fn check_command() {
+        // Run the command in a child so process::exit cannot terminate the test suite.
+        if let Some(path) = std::env::var_os("HERALD_TEST_CHECK_PATH") {
+            let cli = Cli::parse_from(["herald-cli", "--config", path.to_str().unwrap(), "check"]);
+            dispatch(cli).await;
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("herald-check-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        let check = |handlers: &str| -> Output {
+            let yaml = format!("server: http://localhost.invalid\napi_key: fixture\n{handlers}");
+            std::fs::write(&path, yaml).unwrap();
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "command_tests::check_command", "--nocapture"])
+                .env("HERALD_TEST_CHECK_PATH", &path)
+                .output()
+                .unwrap()
+        };
+        let empty = check("handlers: {}\n");
+        let omitted = check("");
+        let valid = check("handlers:\n  example:\n    command: echo\n");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+
+        for output in [empty, omitted] {
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("No handlers configured"), "{output:?}");
+            assert!(!stderr.contains("Config valid"));
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("Config valid"));
+        }
+        assert_eq!(valid.status.code(), Some(0), "{valid:?}");
+        let stdout = String::from_utf8_lossy(&valid.stdout);
+        assert!(stdout.contains("Config valid"), "{valid:?}");
+        assert!(stdout.contains("Handlers: 1"), "{valid:?}");
     }
 }
