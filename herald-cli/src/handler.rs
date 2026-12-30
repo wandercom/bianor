@@ -4,7 +4,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
-use tokio::time::timeout;
+use tokio::time::{timeout_at, Instant};
 
 use crate::client::QueueMessage;
 use crate::config::{parse_duration, FailureAction, Handler, HookConfig, HookStdinMode, StdinMode};
@@ -24,7 +24,14 @@ async fn wait_for_output(mut child: Child, limit: Duration) -> std::io::Result<O
     let mut err = child.stderr.take().expect("stderr is piped");
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let result = timeout(limit, async {
+    // Reserve cleanup time inside the timeout. Starting grace at the deadline
+    // lets a child that ignores TERM keep working past its allotted time.
+    let deadline = Instant::now() + limit;
+    #[cfg(unix)]
+    let terminate_at = deadline - Duration::from_millis(25).min(limit / 10);
+    #[cfg(not(unix))]
+    let terminate_at = deadline;
+    let result = timeout_at(terminate_at, async {
         tokio::try_join!(
             child.wait(),
             out.read_to_end(&mut stdout),
@@ -46,9 +53,6 @@ async fn wait_for_output(mut child: Child, limit: Duration) -> std::io::Result<O
     if child.try_wait()?.is_none() {
         #[cfg(unix)]
         if let Some(pid) = child.id() {
-            // Include signal delivery in the grace budget. A child ignoring TERM
-            // can still do work while a cooperative child finishes cleanup.
-            const TERM_GRACE: Duration = Duration::from_millis(15);
             let terminate = async {
                 let status = Command::new("/bin/kill")
                     .arg("-TERM")
@@ -61,7 +65,7 @@ async fn wait_for_output(mut child: Child, limit: Duration) -> std::io::Result<O
                 }
                 Ok::<_, std::io::Error>(status.success())
             };
-            if matches!(timeout(TERM_GRACE, terminate).await, Ok(Ok(true))) {
+            if matches!(timeout_at(deadline, terminate).await, Ok(Ok(true))) {
                 // Even a clean exit after SIGTERM is a timeout.
                 return Ok(None);
             }
@@ -344,6 +348,12 @@ mod tests {
     #[tokio::test]
     async fn timeout_stops_writes_inside_previous_grace_period() {
         check_late_writes("1.1").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_stops_writes_four_ms_after_deadline() {
+        check_late_writes("1.004").await;
     }
 
     #[cfg(unix)]
