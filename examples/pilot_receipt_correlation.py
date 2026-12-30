@@ -19,10 +19,12 @@ PILOT = {
 
 def instant(value: Any) -> datetime:
     if not isinstance(value, str) or not re.fullmatch(
-        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z", value
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z", value, re.ASCII
     ):
         raise ValueError("invalid supplied observation timestamp")
-    return datetime.fromisoformat(value)
+    # Python 3.9's fromisoformat rejects Z and some fractional widths.
+    fmt = "%Y-%m-%dT%H:%M:%S.%f%z" if "." in value else "%Y-%m-%dT%H:%M:%S%z"
+    return datetime.strptime(value, fmt)
 
 
 def correlate(value: Any) -> dict:
@@ -86,7 +88,11 @@ def main() -> int:
         text = sys.stdin.read(32001)
         if len(text) > 32000:
             raise ValueError("oversize fixture")
-        result = correlate(json.loads(text, object_pairs_hook=unique))
+        try:
+            value = json.loads(text, object_pairs_hook=unique)
+        except RecursionError as exc:
+            raise ValueError("fixture nesting too deep") from exc
+        result = correlate(value)
     except (ValueError, TypeError, KeyError, IndexError):
         print(json.dumps({"status": "refused", "authority": "none", "effects": 0}))
         return 1

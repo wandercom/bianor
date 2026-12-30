@@ -210,18 +210,20 @@ class Record:
                 self.messages[mid]["copy"] = mid != lead
         for place, data in states.items():
             times = [e["at"] for e in data["events"]]
-            self.begins[place] = min(map(clock.parse, times)) if times else None
+            self.begins[place] = min(map(clock.parse, times), key=clock.order_key) if times else None
             self.events += [self._event(place, n, e) for n, e in enumerate(data["events"], 1)]
         self._number_turns()
         answered = {(e["thread"], e["turn"], e["kind"], e["bot"], e["place"]) for e in self.events}
         for e in self.events:
             home = e["bot"].rpartition("@")[2] if e["bot"] else None
             if e["kind"] in _SENDER_DECIDES:
-                e["repeat"] = e["message"] != e["thread"] and e["thread"] in self.messages
+                e["repeat"] = (e["message"] != e["thread"]
+                               and (e["kind"] in ("timed-out", "unclaimed")
+                                    or e["thread"] in self.messages))
             else:
                 e["repeat"] = (e["kind"] in _ANSWERS and home != e["place"]
                                and (e["thread"], e["turn"], e["kind"], e["bot"], home) in answered)
-        self.events.sort(key=lambda e: (clock.parse(e["at"]), e["place"], e["n"]))
+        self.events.sort(key=lambda e: (clock.order_key(clock.parse(e["at"])), e["place"], e["n"]))
         for e in self.events:
             self.happened.setdefault(e["thread"], []).append(e)
 
@@ -263,7 +265,7 @@ class Record:
                 "holder": None if req["state"] == lifecycle.UNCLAIMED
                 else full_name(lifecycle.holder(req), place),
                 "sent_at": req["created"],
-                "late": waiting and now > clock.parse(req["ack_by"])}
+                "late": waiting and clock.order_key(now) > clock.order_key(clock.parse(req["ack_by"]))}
 
     def rows(self, now, since=None, bot=None):
         """One row for each thread, newest first; with ``bot``, those it sent or was given."""
@@ -275,9 +277,10 @@ class Record:
             given = {full_name(h["bot"], self.messages[m]["place"])
                      for m in self.members[message["thread"]] for h in self.messages[m]["req"]["holders"]}
             if ((bot is None or bot == row["from"] or bot in given)
-                    and (since is None or clock.parse(row["sent_at"]) >= since)):
+                    and _since(row["sent_at"], since)):
                 found.append(row)
-        return sorted(found, key=lambda r: (clock.parse(r["sent_at"]), r["message"]), reverse=True)
+        return sorted(found, key=lambda r: (clock.order_key(clock.parse(r["sent_at"])), r["message"]),
+                      reverse=True)
 
     def steps(self, thread):
         """What happened in one thread, in order. A bot's own words are left out and marked."""
@@ -302,12 +305,17 @@ class Record:
                 of(row["holder"])["open"] += 1
         for e in self.events:
             if (e["bot"] and e["kind"] in _TALLY and not e["repeat"]
-                    and (since is None or clock.parse(e["at"]) >= since)):
+                    and _since(e["at"], since)):
                 of(e["bot"])[_TALLY[e["kind"]]] += 1
         return [dict(bot=name, **counts) for name, counts in sorted(tally.items())]
 
     def between(self, start, end):
-        return [e for e in self.events if start <= clock.parse(e["at"]) < end]
+        low, high = clock.order_key(start), clock.order_key(end)
+        return [e for e in self.events if low <= clock.order_key(clock.parse(e["at"])) < high]
+
+
+def _since(timestamp, since):
+    return since is None or clock.order_key(clock.parse(timestamp)) >= clock.order_key(since)
 
 
 def full_name(bot, place):
@@ -326,7 +334,7 @@ def feed_row(event):
 
 def count(record, kind, start, end):
     """How often ``kind`` happened, or ``None`` when some root's record starts too late to say."""
-    if any(begins is None or begins > start for begins in record.begins.values()):
+    if any(begins is None or clock.order_key(begins) > clock.order_key(start) for begins in record.begins.values()):
         return None
     return sum(1 for e in record.between(start, end) if e["kind"] == kind and not e["repeat"])
 
@@ -449,7 +457,7 @@ def _admin(given, found, who):
         answer = {"ok": False, "reason": "unknown-message"} if message is None else dict(
             record.row(about, now), body=message["req"]["body"], answers=[
                 {"at": e["at"], "kind": e["kind"], "bot": e["bot"], "words": e["detail"]}
-                for e in record.happened[message["thread"]]
+                for e in record.happened.get(message["thread"], [])
                 if e["message"] == about and _has_words(e)])
     note_look(found["looks"], who, given.command, about, why)
     if given.command == "looks":
@@ -471,7 +479,7 @@ def main(argv=None, out=None, err=None):
                                   "who": who or account()}) + "\n")
             return 3
         if program:
-            if given.start >= given.end:
+            if clock.order_key(given.start) >= clock.order_key(given.end):
                 raise UsageError("the first time must be before the second")
             try:
                 record = Record(found["roots"])

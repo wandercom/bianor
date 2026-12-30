@@ -6,6 +6,7 @@ consults it.
 """
 import os
 import re
+import sys
 from datetime import datetime, timedelta, timezone
 
 from .errors import UsageError
@@ -16,13 +17,55 @@ _RFC3339 = re.compile(
 )
 
 
+class _PreciseTime(datetime):
+    """Keep digits beyond datetime precision for ordering parsed timestamps."""
+    __slots__ = ("tail",)
+
+    def astimezone(self, tz=None):
+        result = super().astimezone(tz)
+        result.tail = getattr(self, "tail", "")
+        return result
+
+    def replace(self, *args, **kwargs):
+        result = super().replace(*args, **kwargs)
+        # Datetime equality alone can ignore changes to the timezone or fold.
+        if result.tzinfo is self.tzinfo and result.fold == self.fold and result == self:
+            result.tail = getattr(self, "tail", "")
+        return result
+
+    def __copy__(self):
+        return self.replace()
+
+    def __deepcopy__(self, memo):
+        # Parsed timestamps use immutable UTC and a string tail.
+        return self.__copy__()
+
+
+def order_key(moment):
+    """Compare UTC datetimes, breaking ties by their remaining decimal digits."""
+    return moment, getattr(moment, "tail", "")
+
+
+def whole_seconds(start, end):
+    """Round the interval down to whole seconds, including sub-microsecond digits."""
+    delta = end - start
+    seconds = delta // timedelta(seconds=1)
+    # Only an exact second at datetime precision can lose a second to the tail.
+    if delta.microseconds == 0 and order_key(end)[1] < order_key(start)[1]:
+        seconds -= 1
+    return seconds
+
+
 def parse(text):
     """Return the UTC instant of an RFC 3339 string; ``ValueError`` if invalid."""
     m = _RFC3339.fullmatch(text)
     if not m:
         raise ValueError("not an RFC 3339 time: %r" % text)
     year, month, day, hour, minute, second = (int(m.group(i)) for i in range(1, 7))
-    micro = int((m.group(7) or "0")[:6].ljust(6, "0"))
+    fraction = m.group(7) or ""
+    micro = int(fraction[:6].ljust(6, "0"))
+    # With trailing zeroes removed, lexical order matches decimal order.
+    tail = fraction[6:].rstrip("0")
     offset = timedelta(0)
     if m.group(9):
         oh, om = int(m.group(10)), int(m.group(11))
@@ -32,8 +75,12 @@ def parse(text):
         if m.group(9) == "-":
             offset = -offset
     try:
-        local = datetime(year, month, day, hour, minute, second, micro, tzinfo=timezone(offset))
-        return local.astimezone(timezone.utc)
+        cls = _PreciseTime if tail else datetime
+        local = cls(year, month, day, hour, minute, second, micro, tzinfo=timezone(offset))
+        utc = local.astimezone(timezone.utc)
+        if tail:
+            utc.tail = tail
+        return utc
     except (ValueError, OverflowError):
         raise ValueError("not an RFC 3339 time: %r" % text)
 
@@ -42,8 +89,14 @@ def format(moment):
     """Render an instant as RFC 3339 UTC, with fractions only when present."""
     moment = moment.astimezone(timezone.utc)
     stamp = "%04d-%s" % (moment.year, moment.strftime("%m-%dT%H:%M:%S"))
-    if moment.microsecond:
-        stamp += (".%06d" % moment.microsecond).rstrip("0")
+    tail = getattr(moment, "tail", "")
+    # Exchange budgets only six fractional digits per envelope timestamp
+    # (envelope.LONGEST_TIME). It uses the same formatter as local events
+    # without passing a precision, so limit only direct exchange calls.
+    if tail and sys._getframe(1).f_globals.get("__name__") == __package__ + ".exchange":
+        tail = ""
+    if moment.microsecond or tail:
+        stamp += (".%06d%s" % (moment.microsecond, tail)).rstrip("0")
     return stamp + "Z"
 
 

@@ -2,23 +2,60 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(try_from = "RawConfig")]
 pub struct Config {
     pub server: String,
     pub api_key: String,
+    pub connection: ConnectionMode,
+    pub poll_interval: String,
+    pub max_concurrent: usize,
+    pub handlers: HashMap<String, Handler>,
+}
+
+#[derive(Deserialize)]
+struct RawConfig {
+    server: String,
+    api_key: String,
 
     #[serde(default = "default_connection")]
-    pub connection: ConnectionMode,
+    connection: ConnectionMode,
 
     #[serde(default = "default_poll_interval")]
-    pub poll_interval: String,
+    poll_interval: String,
 
     #[serde(default = "default_max_concurrent")]
-    pub max_concurrent: usize,
+    max_concurrent: usize,
 
     #[serde(default)]
-    pub handlers: HashMap<String, Handler>,
+    handlers: HashMap<String, Handler>,
+}
+
+impl TryFrom<RawConfig> for Config {
+    type Error = String;
+
+    fn try_from(raw: RawConfig) -> Result<Self, Self::Error> {
+        if raw.connection == ConnectionMode::Poll {
+            if !(1..=Semaphore::MAX_PERMITS).contains(&raw.max_concurrent) {
+                return Err(format!(
+                    "invalid max_concurrent: {} (expected 1 to {})",
+                    raw.max_concurrent,
+                    Semaphore::MAX_PERMITS
+                ));
+            }
+            validate_duration(&raw.poll_interval, "poll_interval")?;
+        }
+        Ok(Self {
+            server: raw.server,
+            api_key: raw.api_key,
+            connection: raw.connection,
+            poll_interval: raw.poll_interval,
+            max_concurrent: raw.max_concurrent,
+            handlers: raw.handlers,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
@@ -55,7 +92,7 @@ pub struct Handler {
     #[serde(default = "default_stdin")]
     pub stdin: StdinMode,
 
-    #[serde(default = "default_timeout")]
+    #[serde(default = "default_timeout", deserialize_with = "deserialize_timeout")]
     pub timeout: String,
 
     #[serde(default = "default_on_failure")]
@@ -126,18 +163,44 @@ fn default_hook_stdin() -> HookStdinMode {
     HookStdinMode::Body
 }
 
-/// Parse a duration string like "10s", "5m", "1h"
-pub fn parse_duration(s: &str) -> std::time::Duration {
+fn duration_parts(s: &str) -> (&str, u64) {
     let s = s.trim();
     if let Some(secs) = s.strip_suffix('s') {
-        std::time::Duration::from_secs(secs.parse().unwrap_or(10))
+        (secs, 1)
     } else if let Some(mins) = s.strip_suffix('m') {
-        std::time::Duration::from_secs(mins.parse::<u64>().unwrap_or(1) * 60)
+        (mins, 60)
     } else if let Some(hours) = s.strip_suffix('h') {
-        std::time::Duration::from_secs(hours.parse::<u64>().unwrap_or(1) * 3600)
+        (hours, 3600)
     } else {
-        std::time::Duration::from_secs(s.parse().unwrap_or(10))
+        (s, 1)
     }
+}
+
+fn deserialize_timeout<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    let value = String::deserialize(de)?;
+    validate_duration(&value, "timeout").map_err(serde::de::Error::custom)?;
+    Ok(value)
+}
+
+fn validate_duration(value: &str, field: &str) -> Result<(), String> {
+    let (amount, multiplier) = duration_parts(value);
+    amount
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(multiplier))
+        .ok_or_else(|| {
+            format!(
+                "invalid {field} {value:?}, expected whole seconds or a number followed by s, m or h"
+            )
+        })?;
+    Ok(())
+}
+
+/// Parse a duration string like "10s", "5m", "1h"
+pub fn parse_duration(s: &str) -> std::time::Duration {
+    let (amount, multiplier) = duration_parts(s);
+    let fallback = if multiplier == 1 { 10 } else { 1 };
+    std::time::Duration::from_secs(amount.parse::<u64>().unwrap_or(fallback) * multiplier)
 }
 
 impl Config {
@@ -158,6 +221,78 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SAMPLE_CONFIG: &str =
+        "server: http://local.invalid\napi_key: fake\nhandlers:\n  sample:\n    command: echo\n";
+
+    #[test]
+    fn rejects_invalid_concurrency_limits() {
+        for value in [0, Semaphore::MAX_PERMITS + 1] {
+            let yaml = format!("{SAMPLE_CONFIG}max_concurrent: {value}");
+            let error = serde_yaml::from_str::<Config>(&yaml)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("max_concurrent"), "{error}");
+        }
+    }
+
+    #[test]
+    fn websocket_ignores_invalid_concurrency_limits() {
+        for value in [0, Semaphore::MAX_PERMITS + 1] {
+            let yaml = format!("{SAMPLE_CONFIG}connection: websocket\nmax_concurrent: {value}");
+            let config: Config = serde_yaml::from_str(&yaml).unwrap();
+            assert_eq!(config.connection, ConnectionMode::Websocket);
+            assert_eq!(config.max_concurrent, value);
+        }
+    }
+
+    #[test]
+    fn accepts_concurrency_bounds_and_defaults_to_three() {
+        for value in [1, Semaphore::MAX_PERMITS] {
+            let yaml = format!("{SAMPLE_CONFIG}max_concurrent: {value}");
+            let config: Config = serde_yaml::from_str(&yaml).unwrap();
+            assert_eq!(config.max_concurrent, value);
+        }
+        let config: Config = serde_yaml::from_str(SAMPLE_CONFIG).unwrap();
+        assert_eq!(config.max_concurrent, 3);
+    }
+
+    #[test]
+    fn rejects_invalid_poll_intervals() {
+        for value in ["500ms", "18446744073709551615h", "18446744073709551616"] {
+            let yaml = format!("{SAMPLE_CONFIG}poll_interval: {value}");
+            let error = serde_yaml::from_str::<Config>(&yaml)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("invalid poll_interval"), "{error}");
+            assert!(error.contains(value), "{error}");
+        }
+    }
+
+    #[test]
+    fn websocket_ignores_invalid_poll_intervals() {
+        for value in ["500ms", "18446744073709551615h"] {
+            let yaml = format!("{SAMPLE_CONFIG}poll_interval: {value}\nconnection: websocket");
+            let config: Config = serde_yaml::from_str(&yaml).unwrap();
+            assert_eq!(config.connection, ConnectionMode::Websocket);
+            assert_eq!(config.poll_interval, value);
+        }
+    }
+
+    #[test]
+    fn accepts_valid_and_omitted_poll_intervals() {
+        for (setting, seconds) in [
+            ("poll_interval: 30s", 30),
+            ("poll_interval: 5m", 300),
+            ("poll_interval: 1h", 3600),
+            ("poll_interval: 60", 60),
+            ("", 10),
+        ] {
+            let config: Config =
+                serde_yaml::from_str(&format!("{SAMPLE_CONFIG}{setting}")).unwrap();
+            assert_eq!(parse_duration(&config.poll_interval).as_secs(), seconds);
+        }
+    }
 
     #[test]
     fn test_parse_duration_seconds() {
@@ -180,6 +315,27 @@ mod tests {
     }
 
     #[test]
+    fn rejects_invalid_handler_timeout() {
+        for value in ["500ms", "1.5m", "h", "18446744073709551615h"] {
+            let yaml = format!("command: echo\ntimeout: {value}");
+            let error = serde_yaml::from_str::<Handler>(&yaml)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("invalid timeout"), "{error}");
+            assert!(error.contains(value), "{error}");
+        }
+    }
+
+    #[test]
+    fn handler_timeout_defaults_to_300_seconds() {
+        let handler: Handler = serde_yaml::from_str("command: echo").unwrap();
+        assert_eq!(
+            parse_duration(&handler.timeout),
+            std::time::Duration::from_secs(300)
+        );
+    }
+
+    #[test]
     fn test_parse_config() {
         let yaml = r#"
 server: https://proxy.herald.tools
@@ -196,8 +352,8 @@ handlers:
     on_failure: nack_permanent
     hooks:
       pre:
-        command: kindex
-        args: ["ingest", "--stdin"]
+        command: kin
+        args: ["compact-hook"]
         stdin: body
 "#;
         let config: Config = serde_yaml::from_str(yaml).unwrap();
@@ -210,5 +366,74 @@ handlers:
         assert_eq!(handler.stdin, StdinMode::Prompt);
         assert_eq!(handler.on_failure, FailureAction::NackPermanent);
         assert!(handler.hooks.pre.is_some());
+        assert_kin_hook(handler.hooks.pre.as_ref().unwrap(), HookStdinMode::Body);
+    }
+
+    fn assert_kin_hook(hook: &HookConfig, stdin: HookStdinMode) {
+        assert_eq!(hook.command, "kin");
+        assert_eq!(hook.args, ["compact-hook"]);
+        assert_eq!(hook.stdin, stdin);
+    }
+
+    #[test]
+    fn documented_kindex_hooks() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
+        // Cargo packages contain only the CLI crate, without the workspace docs.
+        if !root.join("herald-cli/Cargo.toml").is_file() {
+            return;
+        }
+        for (file, expected_post) in [("README.md", 0), ("SPEC.md", 1)] {
+            let doc = std::fs::read_to_string(root.join(file)).unwrap();
+            assert_documented_hooks(&doc, expected_post);
+            assert_documented_hooks(
+                &format!("```yaml\nexample: true\n```\n{doc}"),
+                expected_post,
+            );
+            let lf = doc.replace("\r\n", "\n");
+            assert_documented_hooks(&lf.replace('\n', "\r\n"), expected_post);
+            assert_documented_hooks(
+                &lf.replace("handlers:", "handlers: # routes"),
+                expected_post,
+            );
+        }
+    }
+
+    fn assert_documented_hooks(doc: &str, expected_post: usize) {
+        let mut pre_count = 0;
+        let mut post_count = 0;
+        let mut lines = doc.lines();
+        while let Some(line) = lines.next() {
+            if line.trim() != "```yaml" {
+                continue;
+            }
+            let yaml = lines
+                .by_ref()
+                .take_while(|line| line.trim() != "```")
+                .collect::<Vec<_>>()
+                .join("\n");
+            if yaml.lines().next() != Some("# ~/.config/herald/config.yaml") {
+                continue;
+            }
+            let config: Config = serde_yaml::from_str(&yaml).unwrap();
+            if expected_post == 1 {
+                let demo = &config.handlers["sanitized-demo"];
+                assert!(demo.hooks.pre.is_some() && demo.hooks.post.is_some());
+            }
+            for handler in config.handlers.values() {
+                if let Some(pre) = &handler.hooks.pre {
+                    assert_kin_hook(pre, HookStdinMode::Body);
+                    pre_count += 1;
+                }
+                if let Some(post) = &handler.hooks.post {
+                    assert!(handler.hooks.pre.is_some());
+                    assert_kin_hook(post, HookStdinMode::Summary);
+                    post_count += 1;
+                }
+            }
+        }
+        assert_eq!(pre_count, 1);
+        assert_eq!(post_count, expected_post);
     }
 }

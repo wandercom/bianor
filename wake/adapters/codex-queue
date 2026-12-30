@@ -21,9 +21,20 @@ import unicodedata
 TIMEOUT = 25
 
 
+def diagnose(message):
+    if sys.stderr is None:
+        return
+    try:
+        sys.stderr.write("codex-queue: %s\n" % message)
+        sys.stderr.flush()
+    except OSError:
+        # Prevent a shutdown flush from retrying the failed write and exiting 120.
+        sys.stderr = None
+
+
 class Args(argparse.ArgumentParser):
     def error(self, message):
-        sys.stderr.write("codex-queue: %s\n" % message)
+        diagnose(message)
         sys.exit(2)
 
 
@@ -60,7 +71,9 @@ def pipe_owner(reader):
 
     if not handle or not matches(os.getpid(), reader):
         raise OSError("cannot identify queue pipe")
-    return matches
+    # Keep a second reference across exec. A worker can redirect all three
+    # standard streams while the fork monitor is descheduled.
+    return lambda pid: matches(pid, reader) or matches(pid)
 
 
 def enable_subreaper():
@@ -233,7 +246,8 @@ def run(argv, deadline):
                 proc = subprocess.Popen(
                     [sys.executable, "-I", "-S", "-c", START, str(gate), *argv],
                     stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    start_new_session=True, pass_fds=(gate,))
+                    start_new_session=True,
+                    pass_fds=(gate, reader) if matches else (gate,))
                 check_start()
                 if matches:
                     finish = track_forks(proc.pid)
@@ -265,33 +279,33 @@ def main():
     try:
         raw = sys.stdin.buffer.read().decode("utf-8")
     except UnicodeDecodeError:
-        sys.stderr.write("codex-queue: stdin is not UTF-8\n")
+        diagnose("stdin is not UTF-8")
         return 1
     text = "".join(c for c in raw if c == "\n" or unicodedata.category(c) != "Cc").rstrip("\n")
     if not text.strip():
-        sys.stderr.write("codex-queue: nothing to queue (empty request)\n")
+        diagnose("nothing to queue (empty request)")
         return 1
     if not shutil.which("codex"):
-        sys.stderr.write("codex-queue: codex is not on PATH\n")
+        diagnose("codex is not on PATH")
         return 1
     # Both groups must finish before the runner's outer timeout.
     deadline = time.monotonic() + TIMEOUT
     try:
         if run(["codex", "queue", "--help"], deadline).returncode != 0:
-            sys.stderr.write("codex-queue: this Codex has no queue command; "
-                             "no message was submitted\n")
+            diagnose("this Codex has no queue command; "
+                     "no message was submitted")
             return 1
         done = run(["codex", "queue", "--thread", opts.thread, "--message", text], deadline)
     except subprocess.TimeoutExpired:
-        sys.stderr.write("codex-queue: codex timed out\n")
+        diagnose("codex timed out")
         return 1
     except OSError as exc:
-        sys.stderr.write("codex-queue: cannot run codex: %s\n" % exc)
+        diagnose("cannot run codex: %s" % exc)
         return 1
     if done.returncode != 0:
         err = done.stderr.decode("utf-8", "replace").strip().splitlines()
-        sys.stderr.write("codex-queue: codex queue failed (exit %d): %s\n"
-                         % (done.returncode, err[0] if err else "no output"))
+        diagnose("codex queue failed (exit %d): %s"
+                 % (done.returncode, err[0] if err else "no output"))
         return 1
     return 0
 

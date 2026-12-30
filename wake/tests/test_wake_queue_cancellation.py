@@ -12,14 +12,27 @@ from test_wake_serve import REPO, WakeCase
 
 ARGV = [str(REPO / "wake/adapters/codex-queue"), "--thread", "demo"]
 FAKE = """#!/usr/bin/env python3
-import fcntl, os, sys, time
+import fcntl, os, signal, sys, time
 from pathlib import Path
 
 if '--help' in sys.argv:
     sys.exit(0)
 mode = sys.argv[-1]
 home = Path(__file__).parent
-if mode == 'slow':
+if mode == 'paused':
+    os.kill(os.getppid(), signal.SIGSTOP)
+    time.sleep(.1)
+    if os.fork():
+        os.wait()
+        time.sleep(5)
+        sys.exit(0)
+    if os.fork():
+        os._exit(0)
+    os.setsid()
+    with open(os.devnull, 'r+') as sink:
+        for fd in range(3):
+            os.dup2(sink.fileno(), fd)
+elif mode == 'slow':
     if os.fork():
         time.sleep(29)
         sys.exit(0)
@@ -70,10 +83,14 @@ class Cancellation(WakeCase):
             proc.stdin.write(mode.encode())
             proc.stdin.close()
             deadline = time.monotonic() + 5
-            while not (self.home / "ready").exists():
-                self.assertIsNone(proc.poll())
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(.01)
+            try:
+                while not (self.home / "ready").exists():
+                    self.assertIsNone(proc.poll())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.01)
+            finally:
+                if mode == "paused":
+                    proc.send_signal(signal.SIGCONT)
             proc.terminate()
             status = proc.wait(timeout=5)
             with (self.home / "lock").open() as lock:
@@ -84,6 +101,9 @@ class Cancellation(WakeCase):
 
     def test_direct_orphan(self):
         self.cancel("direct")
+
+    def test_double_fork_while_monitor_paused(self):
+        self.cancel("paused")
 
     def test_intermediate_orphan(self):
         self.cancel("intermediate")

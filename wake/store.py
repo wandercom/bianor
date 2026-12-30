@@ -14,6 +14,7 @@ written to a temporary name in the same directory and renamed over the old one.
 """
 import fcntl
 import json
+import math
 import os
 import tempfile
 from contextlib import contextmanager
@@ -25,6 +26,34 @@ def _empty():
     return {"bots": {}, "requests": [], "events": []}
 
 
+def _unique_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError("duplicate state field %r" % key)
+        fields[key] = value
+    return fields
+
+
+def _finite_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite state number")
+    return value
+
+
+def _state_decoder():
+    return json.JSONDecoder(object_pairs_hook=_unique_fields,
+                            parse_float=_finite_float, parse_constant=_finite_float)
+
+
+def _has_state_shape(data):
+    return (isinstance(data, dict)
+            and isinstance(data.get("bots"), dict)
+            and isinstance(data.get("requests"), list)
+            and isinstance(data.get("events"), list))
+
+
 def peek_node(root):
     """The node name of ``root``, or ``None``; creates nothing and takes no lock.
 
@@ -33,9 +62,14 @@ def peek_node(root):
     """
     try:
         with open(os.path.join(root, "state.json"), encoding="utf-8") as handle:
-            name = json.load(handle).get("node")
-    except (OSError, ValueError, AttributeError, RecursionError):
+            # Decode directly to leave stack space for the duplicate check.
+            decoder = _state_decoder()
+            data = decoder.decode(handle.read())
+    except (OSError, ValueError, RecursionError):
         return None
+    if not _has_state_shape(data):
+        return None
+    name = data.get("node")
     return name if isinstance(name, str) else None
 
 
@@ -75,12 +109,14 @@ class Store:
     def _load(self):
         try:
             with open(self._state, encoding="utf-8") as handle:
-                data = json.load(handle)
+                # Decode directly to leave stack space for the duplicate check.
+                decoder = _state_decoder()
+                data = decoder.decode(handle.read())
         except FileNotFoundError:
             return _empty()
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             raise StoreError("cannot read %s: %s" % (self._state, exc))
-        if not isinstance(data, dict) or not {"bots", "requests", "events"} <= set(data):
+        if not _has_state_shape(data):
             raise StoreError("%s is not a bianor-wake state file" % self._state)
         return data
 
@@ -89,7 +125,7 @@ class Store:
         try:
             fd, tmp = tempfile.mkstemp(dir=self.root, prefix=".state-", suffix=".tmp")
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(data, handle)
+                json.dump(data, handle, allow_nan=False)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp, self._state)
@@ -99,7 +135,7 @@ class Store:
                 os.fsync(dir_fd)
             finally:
                 os.close(dir_fd)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise StoreError("cannot write %s: %s" % (self._state, exc))
         finally:
             if tmp:
