@@ -9,7 +9,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from wake import cli, envelope
+from wake import cli, clock, envelope, lifecycle
 
 
 def stamp(ticks):
@@ -24,6 +24,19 @@ class CarryDeadlinePrecision(unittest.TestCase):
             self.assertEqual(cli.main(["--root", str(self.root), *args]), 0)
             out.flush()
             return json.loads(out.buffer.getvalue())
+
+    def test_local_ack_window(self):
+        start = clock.parse("2030-01-01T11:59:59.0000002Z")
+        for tick in (1, 2, 3):
+            with self.subTest(tick=tick):
+                req, _ = lifecycle.new_request("r-0000000000", None, "pat", ["alto", "tenor"],
+                                               "score", "review", 1, None, start)
+                result, events = lifecycle.ack(req, "alto", clock.parse(stamp(tick)))
+                self.assertEqual(result["ok"], tick <= 2)
+                if tick > 2:
+                    self.assertEqual(req["ack_by"], "2030-01-01T12:00:01.0000003Z")
+                    self.assertEqual(req["holders"][1]["from"], stamp(tick))
+                    self.assertEqual([e["at"] for e in events], [stamp(tick)] * 2)
 
     def test_receipt_and_replay(self):
         for seed in range(10):
@@ -61,6 +74,9 @@ class CarryDeadlinePrecision(unittest.TestCase):
             req, = data["requests"]
             self.assertEqual(req["state"], "unclaimed" if late else "sent")
             self.assertEqual([e["kind"] for e in data["events"]], kinds)
+            if late:
+                self.assertEqual(req["holders"][0]["until"], stamp(now))
+                self.assertEqual([e["at"] for e in data["events"][-2:]], [stamp(now)] * 2)
             status = self.run_cli("status")
             self.assertEqual(status["needs_person"], [])
             self.assertEqual([r["id"] for r in status["open"]], [] if late else [req["id"]])
