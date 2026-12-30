@@ -4,24 +4,50 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(try_from = "RawConfig")]
 pub struct Config {
     pub server: String,
     pub api_key: String,
+    pub connection: ConnectionMode,
+    pub poll_interval: String,
+    pub max_concurrent: usize,
+    pub handlers: HashMap<String, Handler>,
+}
+
+#[derive(Deserialize)]
+struct RawConfig {
+    server: String,
+    api_key: String,
 
     #[serde(default = "default_connection")]
-    pub connection: ConnectionMode,
+    connection: ConnectionMode,
 
-    #[serde(
-        default = "default_poll_interval",
-        deserialize_with = "deserialize_poll_interval"
-    )]
-    pub poll_interval: String,
+    #[serde(default = "default_poll_interval")]
+    poll_interval: String,
 
     #[serde(default = "default_max_concurrent")]
-    pub max_concurrent: usize,
+    max_concurrent: usize,
 
     #[serde(default)]
-    pub handlers: HashMap<String, Handler>,
+    handlers: HashMap<String, Handler>,
+}
+
+impl TryFrom<RawConfig> for Config {
+    type Error = String;
+
+    fn try_from(raw: RawConfig) -> Result<Self, Self::Error> {
+        if raw.connection == ConnectionMode::Poll {
+            validate_duration(&raw.poll_interval, "poll_interval")?;
+        }
+        Ok(Self {
+            server: raw.server,
+            api_key: raw.api_key,
+            connection: raw.connection,
+            poll_interval: raw.poll_interval,
+            max_concurrent: raw.max_concurrent,
+            handlers: raw.handlers,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
@@ -142,30 +168,24 @@ fn duration_parts(s: &str) -> (&str, u64) {
     }
 }
 
-fn deserialize_poll_interval<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
-    deserialize_duration(de, "poll_interval")
-}
-
 fn deserialize_timeout<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
-    deserialize_duration(de, "timeout")
+    let value = String::deserialize(de)?;
+    validate_duration(&value, "timeout").map_err(serde::de::Error::custom)?;
+    Ok(value)
 }
 
-fn deserialize_duration<'de, D: serde::Deserializer<'de>>(
-    de: D,
-    field: &str,
-) -> Result<String, D::Error> {
-    let value = String::deserialize(de)?;
-    let (amount, multiplier) = duration_parts(&value);
+fn validate_duration(value: &str, field: &str) -> Result<(), String> {
+    let (amount, multiplier) = duration_parts(value);
     amount
         .parse::<u64>()
         .ok()
         .and_then(|n| n.checked_mul(multiplier))
         .ok_or_else(|| {
-            serde::de::Error::custom(format!(
+            format!(
                 "invalid {field} {value:?}, expected whole seconds or a number followed by s, m or h"
-            ))
+            )
         })?;
-    Ok(value)
+    Ok(())
 }
 
 /// Parse a duration string like "10s", "5m", "1h"
@@ -206,6 +226,16 @@ mod tests {
                 .to_string();
             assert!(error.contains("invalid poll_interval"), "{error}");
             assert!(error.contains(value), "{error}");
+        }
+    }
+
+    #[test]
+    fn websocket_ignores_invalid_poll_intervals() {
+        for value in ["500ms", "18446744073709551615h"] {
+            let yaml = format!("{SAMPLE_CONFIG}poll_interval: {value}\nconnection: websocket");
+            let config: Config = serde_yaml::from_str(&yaml).unwrap();
+            assert_eq!(config.connection, ConnectionMode::Websocket);
+            assert_eq!(config.poll_interval, value);
         }
     }
 
