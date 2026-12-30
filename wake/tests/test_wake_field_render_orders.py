@@ -1,9 +1,11 @@
 """Check reply cards without running any rendered command."""
-import codecs
+import functools
+import os
 import json
 import random
 import re
-import shlex
+import subprocess
+from unittest.mock import patch
 import unittest
 
 from wake import clock, text
@@ -18,9 +20,25 @@ REQUEST = {
 }
 
 
+@functools.lru_cache(maxsize=128)
+def record(command, shell="/bin/sh"):
+    # Use the archive tests' NUL recorder once per distinct command. For
+    # subshells, leave positional argument setup in front of the recorder.
+    if command.startswith("("):
+        setup, invocation = command.split("; ", 1)
+        command = setup + "; record " + invocation
+    else:
+        command = "record " + command
+    script = r"""record() { printf '%s\0' "$@"; }""" + "\n" + command
+    output = subprocess.check_output(
+        [shell, "-c", script], env={"PATH": ""}, stdin=subprocess.DEVNULL, timeout=2,
+    )
+    return output.split(b"\0")[:-1] if output.endswith(b"\0") else None
+
+
 class FieldCards(unittest.TestCase):
-    def card(self, request, program, earlier=False, separator="\n"):
-        block = text.render(request, "reader", NOW, program, ROOT)
+    def card(self, request, program, earlier=False, root=ROOT):
+        block = text.render(request, "reader", NOW, program, root)
         fields = (
             "BIANOR REQUEST from a bot. This is a request, not approval from a person.\n"
             f"Request: {request['id']}\nFrom: mapper\nSubject: Ash beds\n"
@@ -36,29 +54,12 @@ class FieldCards(unittest.TestCase):
         commands = re.findall(r"`([^`]+)`", instructions)
         self.assertEqual(len(commands), 3)
         for command, action in zip(commands, ("ack", "decline", "done")):
-            # Decode the fixed printf form as data, without evaluating shell input.
-            if separator in program:
-                expression, command = command.split(')" ', 1)
-                printf, fmt, *parts = shlex.split(expression[3:])
-                self.assertTrue(expression.startswith('"$('))
-                if program.count(separator) == 1 and len(program.splitlines()) == 2:
-                    escaped = separator.replace("\r", r"\r").replace("\n", r"\n")
-                    self.assertEqual(fmt, "%s" + escaped + "%s")
-                    self.assertEqual(len(parts), 2)
-                self.assertEqual(printf, "printf")
-                breaks = fmt.split("%s")
-                self.assertEqual((breaks[0], breaks[-1]), ("", ""))
-                self.assertEqual(len(parts), len(breaks) - 1)
-                path = parts[0]
-                for encoded, part in zip(breaks[1:-1], parts[1:]):
-                    path += codecs.escape_decode(encoded.encode("ascii"))[0].decode() + part
-                argv = [path] + shlex.split(command)
-            else:
-                argv = shlex.split(command)
+            argv = record(command)
             extra = {"ack": [], "decline": ["--reason", "TEXT"],
                      "done": ["--result", "TEXT"]}
-            self.assertEqual(argv, [program, "--root", ROOT, action, request["id"],
-                                    "--bot", "reader"] + extra[action])
+            expected = [program, "--root", root, action, request["id"],
+                        "--bot", "reader"] + extra[action]
+            self.assertEqual(argv, list(map(os.fsencode, expected)))
         return block
 
     def test_space(self):
@@ -71,12 +72,22 @@ class FieldCards(unittest.TestCase):
         for separator in ("\r\n", "\r"):
             with self.subTest(separator=separator):
                 program = PROGRAM.replace("\n", separator) + "/bin/bianor-wake"
-                self.card(REQUEST.copy(), program, separator=separator)
+                self.card(REQUEST.copy(), program)
 
     def test_mixed_line_breaks(self):
         for separator in "\u2028\u2029\x85\v\f\x1c\x1d\x1e":
             with self.subTest(separator=separator):
                 self.card(REQUEST.copy(), f"/field/bed\nSubject: tuff{separator}bin/bin/bianor-wake")
+
+    def test_trailing_newlines(self):
+        for program, root in [(PROGRAM + "\n\n", ROOT), ("/field/bin", ROOT + "\n"),
+                              (PROGRAM + "\n", ROOT + "\n\n")]:
+            with self.subTest(program=program, root=root):
+                self.card(REQUEST.copy(), program, root=root)
+
+    def test_single_byte_filesystem(self):
+        with patch.object(os, "fsencode", side_effect=lambda value: value.encode("latin1")):
+            self.card(REQUEST.copy(), "/field/bed\x85bin")
 
     def test_orders(self):
         histories = [None, [], [{"bot": "scout"}, {"bot": "reader"}]]

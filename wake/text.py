@@ -1,4 +1,5 @@
 """Names, text cleaning and the block a model reads."""
+import os
 import re
 import shlex
 import unicodedata
@@ -83,22 +84,16 @@ def _quote_path(path):
     """Keep embedded newlines out of the displayed shell command."""
     if not _PATH_BREAKS.search(path):
         return shlex.quote(path)
-    # Command substitution strips trailing newlines. Quote those separately
-    # with POSIX.1-2024 dollar-single-quotes.
-    stem = path.rstrip("\n")
-    trailing = r"$'\n'" * (len(path) - len(stem))
-    parts = _PATH_BREAKS.split(stem)
-    if len(parts) == 1:
-        return shlex.quote(stem) + trailing
+    parts = _PATH_BREAKS.split(path)
     # Only line breaks enter the format string. Path text stays in %s arguments.
     # POSIX printf accepts octal byte escapes in its format string.
     escapes = {10: r"\n", 13: r"\r"}
     breaks = [
-        "".join(escapes.get(byte, f"\\{byte:03o}") for byte in run.encode("utf-8"))
-        for run in _PATH_BREAKS.findall(stem)
+        "".join(escapes.get(byte, f"\\{byte:03o}") for byte in os.fsencode(run))
+        for run in _PATH_BREAKS.findall(path)
     ]
     fmt = "%s".join(["", *breaks, ""])
-    return f'"$(printf \'{fmt}\' {shlex.join(parts)})"' + trailing
+    return f'"$(printf \'{fmt}\' {shlex.join(parts)})"'
 
 
 def render(req, bot, now, program, root):
@@ -123,10 +118,18 @@ def render(req, bot, now, program, root):
     if not body.endswith("\n"):
         body += "\n"
     rid = req["id"]
-    prefix = f"{_quote_path(program)} --root {_quote_path(root)}"
+    suffix = ""
+    if program.endswith("\n") or root.endswith("\n"):
+        # Command substitution strips trailing LFs. Protect both paths with
+        # a sentinel, then remove it inside a subshell local to each reply.
+        paths = f"{_quote_path(program + '_')} {_quote_path(root + '_')}"
+        prefix = f'(set -- {paths}; "${{1%_}}" --root "${{2%_}}"'
+        suffix = ")"
+    else:
+        prefix = f"{_quote_path(program)} --root {_quote_path(root)}"
     last = (
-        f"To take this request run `{prefix} ack {rid} --bot {bot}`; to refuse it run "
-        f"`{prefix} decline {rid} --bot {bot} --reason TEXT`; when finished run "
-        f"`{prefix} done {rid} --bot {bot} --result TEXT`."
+        f"To take this request run `{prefix} ack {rid} --bot {bot}{suffix}`; to refuse it run "
+        f"`{prefix} decline {rid} --bot {bot} --reason TEXT{suffix}`; when finished run "
+        f"`{prefix} done {rid} --bot {bot} --result TEXT{suffix}`."
     )
     return "\n".join(lines) + "\n\n" + body + last + "\n"
