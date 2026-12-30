@@ -102,6 +102,9 @@ async fn session(
                 )
                 .await;
                 assert_eq!(&receive(&mut peer).await, expected);
+                if expected["type"] == "ack" {
+                    send(&mut peer, json!({"type":"ack_ok","message_id":id})).await;
+                }
             }
             peer.close(None).await.unwrap();
         }
