@@ -82,11 +82,16 @@ def resolve(tmux, target):
                        "#{pane_input_off} #{pane_synchronized} #{session_name}")
     found = {}  # a pane of grouped sessions is listed once per session: one pane
     # Only LF separates records. Unicode line separators can be part of a session name.
+    if listing and not listing.endswith("\n"):
+        raise Refused("incomplete tmux list-panes output: missing final newline")
     records = listing.removesuffix("\n").split("\n") if listing else []
     for line in records:
         if not line:
             raise Refused("unexpected blank record in tmux list-panes")
-        pane, window, index, in_mode, dead, input_off, sync, session = line.split(" ", 7)
+        fields = line.split(" ", 7)
+        if len(fields) != 8:
+            raise Refused("incomplete tmux list-panes record: expected 8 fields")
+        pane, window, index, in_mode, dead, input_off, sync, session = fields
         if by_id and pane == target or named and (session, window, index) == named.groups():
             found.setdefault(pane, (in_mode, dead, input_off, sync))
     if len(found) != 1:
