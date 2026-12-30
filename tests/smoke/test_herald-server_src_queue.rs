@@ -148,3 +148,11 @@ fn contains_declaration(text: &str, sym: &str) -> bool {
         || text.contains(&format!("impl<{}> ", sym))
         || text.contains(&format!("impl {}<", sym))
 }
+
+#[test]
+fn zero_retention_does_not_order_requests_by_application_time() {
+    let source = source_text();
+    let admission = source.split_once("let generation = if retention_secs == 0").unwrap().1;
+    let admission = admission.split_once(".query_async(conn)").unwrap().0;
+    assert!(!admission.contains("msg.received_at"));
+}

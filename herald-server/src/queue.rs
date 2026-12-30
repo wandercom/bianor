@@ -112,13 +112,22 @@ pub async fn depth(
     Ok(depth)
 }
 
+// Read before authentication so a slow handler observes every intervening
+// zero-retention commit, independently of the clocks on either machine.
+pub async fn admission_sequence(
+    conn: &mut redis::aio::MultiplexedConnection,
+) -> Result<u64, HeraldError> {
+    let sequence: Option<u64> = conn.get("admission:sequence").await?;
+    Ok(sequence.unwrap_or_default())
+}
+
 // Overlapping zero-retention requests share a unique token until one commits.
 // Expiration only cleans up abandoned attempts. No token survives admission.
 const BEGIN_ADMISSION: &str = r#"
 -- A handler may have been awaiting authentication when the previous
 -- generation committed. Never give that handler a fresh token.
-local committed = redis.call('GET', KEYS[1] .. ':committed')
-if committed and tonumber(ARGV[2]) <= tonumber(committed) then return '' end
+local committed = redis.call('GET', KEYS[1] .. ':sequence')
+if committed and tonumber(ARGV[2]) < tonumber(committed) then return '' end
 redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', 86400)
 return redis.call('GET', KEYS[1])
 "#;
@@ -173,8 +182,19 @@ elseif redis.call('EXISTS', legacy) == 1 then
         end
     end
     if next(pending) then return 'migration:' .. cjson.encode(pending) end
-    -- ACK erased the receipt time and headers. Neither the fingerprint
-    -- nor the account-wide rate counter proves a remaining lifetime.
+    -- ACK erased the timestamp. Protect undated bodies only while their
+    -- original daily charge could still count, capped by current retention.
+    local grace = math.min(redis.call('PTTL', rate), ttl * 1000)
+    if grace > 0 then
+        local cursor = '0'
+        repeat
+            local batch = redis.call('SSCAN', legacy, cursor, 'COUNT', 256)
+            cursor = batch[1]
+            for _, fp in ipairs(batch[2]) do
+                redis.call('SET', legacy .. ':body:' .. fp, '1', 'PX', grace, 'NX')
+            end
+        until cursor == '0'
+    end
     redis.call('UNLINK', legacy)
 end
 if ttl == 0 then
@@ -193,10 +213,8 @@ redis.call('HSET', meta, unpack(ARGV, first_field))
 redis.call('EXPIRE', meta, math.max(1, ttl))
 redis.call('LPUSH', queue, id)
 if ttl == 0 then
-    -- This watermark only rejects requests already in flight. New requests
-    -- need not wait for cleanup. Times are Unix microseconds, exact in Lua.
-    local time = redis.call('TIME')
-    redis.call('SET', marker .. ':generation:committed', time[1] .. string.format('%06d', time[2]), 'EX', 86400)
+    local sequence = redis.call('INCR', 'admission:sequence')
+    redis.call('SET', marker .. ':generation:sequence', sequence, 'EX', 86400)
     redis.call('DEL', marker .. ':generation')
 else
     redis.call('SET', marker, '1', 'EX', ttl)
@@ -227,6 +245,7 @@ pub async fn enqueue(
     customer_id: &str,
     msg: &Message,
     delivery: Option<&str>,
+    started: u64,
     service_key: &[u8; 32],
     retention_secs: u64,
     limits: &TierLimits,
@@ -258,7 +277,7 @@ pub async fn enqueue(
             .arg(1)
             .arg(format!("{dk}:generation"))
             .arg(uuid::Uuid::new_v4().to_string())
-            .arg((msg.received_at / 1000).to_string())
+            .arg(started)
             .query_async(conn)
             .await?;
         if token.is_empty() {
@@ -631,13 +650,14 @@ mod tests {
             }
             result
         };
-        let snapshot_at = |kind: &str, started: u128| {
+        let sequence = || run(&["GET", "admission:sequence"]).parse::<u64>().unwrap_or_default();
+        let snapshot_at = |kind: &str, started: u64| {
             run(&[
                 "EVAL", BEGIN_ADMISSION, "1", &format!("dedup:a:in:{kind}:generation"),
-                &uuid::Uuid::new_v4().to_string(), &(started / 1000).to_string(),
+                &uuid::Uuid::new_v4().to_string(), &started.to_string(),
             ])
         };
-        let snapshot = |kind: &str| snapshot_at(kind, now_nanos());
+        let snapshot = |kind: &str| snapshot_at(kind, sequence());
         let admit = |id: &str, kind: &str, ttl: &str| {
             let token = if ttl == "0" { snapshot(kind) } else { String::new() };
             submit(id, kind, ttl, &token)
@@ -667,7 +687,7 @@ mod tests {
         for kind in ["id:late", "body:late"] {
             run(&["DEL", "queue:a:in", "rate:a"]);
             let first = snapshot(kind);
-            let started = now_nanos();
+            let started = sequence();
             assert_eq!(submit("winner", kind, "0", &first), "queued");
             let late = snapshot_at(kind, started);
             assert!(late.is_empty(), "a stale handler acquired a new token");
@@ -777,6 +797,17 @@ mod tests {
         assert!((1..=3600).contains(&run(&["TTL", &old_marker]).parse::<i64>().unwrap()));
         assert_eq!(admit("other-id", "id:other", "86400"), "queued");
 
+        // A legacy ACK deleted the receipt, but its daily charge is still live.
+        run(&["DEL", "queue:a:in", migrated]);
+        run(&["SADD", "dedup:a:in", "fp"]);
+        run(&["SET", "rate:a", "1", "EX", "60"]);
+        assert_eq!(admit("old-ack-copy", "body:fp", "30"), "duplicate");
+        assert_eq!(run(&["GET", "rate:a"]), "1");
+        assert_eq!(run(&["LLEN", "queue:a:in"]), "0");
+        assert!((1..=30).contains(&run(&["TTL", migrated]).parse::<i64>().unwrap()));
+        run(&["EXPIRE", migrated, "0"]);
+        assert_eq!(admit("old-ack-new", "body:fp", "30"), "queued");
+
         // An undated fingerprint cannot identify either of two new deliveries.
         run(&["DEL", "queue:a:in", migrated]);
         run(&["SADD", "dedup:a:in", "fp"]);
@@ -788,6 +819,10 @@ mod tests {
         assert_eq!(run(&["GET", "rate:a"]), "3");
         assert_eq!(run(&["LLEN", "queue:a:in"]), "2");
         assert_eq!(run(&["EXISTS", "dedup:a:in", "dedup:a:in:ack:fp"]), "0");
+
+        // ID-based requests migrated the undated body without consuming it.
+        assert!((1..=86400).contains(&run(&["TTL", migrated]).parse::<i64>().unwrap()));
+        run(&["DEL", migrated]);
 
         // No timestamp or metadata survives an old ACK. Migration must not
         // start another retention window even when the set has no list entries.

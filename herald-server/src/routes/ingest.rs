@@ -21,7 +21,6 @@ pub async fn ingest_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, HeraldError> {
-    // Include time spent awaiting authentication and configuration in overlap checks.
     let received_at = queue::now_nanos();
     // Validate path components — colons break Redis key structure
     if customer_id.contains(':') || endpoint_name.contains(':') {
@@ -31,6 +30,7 @@ pub async fn ingest_webhook(
     }
 
     let mut conn = state.redis.clone();
+    let started = queue::admission_sequence(&mut conn).await?;
     let endpoint = format!("{customer_id}/{endpoint_name}");
 
     // Check per-customer ingest auth (if configured)
@@ -101,6 +101,7 @@ pub async fn ingest_webhook(
         &customer_id,
         &msg,
         delivery.as_deref(),
+        started,
         &state.config.service_encryption_key,
         retention_secs,
         &limits,
