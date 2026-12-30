@@ -176,6 +176,41 @@ mod health_behavior {
     }
 
     #[tokio::test]
+    async fn health_handler_reports_disconnect() {
+        use axum::body::{to_bytes, Body};
+        use axum::handler::Handler;
+        use tokio::io::AsyncWriteExt;
+
+        // Acknowledge the two CLIENT SETINFO commands, then close the queue.
+        let (client, mut server) = tokio::io::duplex(4096);
+        server.write_all(b"+OK\r\n+OK\r\n").await.unwrap();
+        let (redis, driver) =
+            redis::aio::MultiplexedConnection::new(&redis::RedisConnectionInfo::default(), client)
+                .await
+                .unwrap();
+        drop(server);
+        tokio::spawn(driver);
+
+        let state = AppState {
+            redis,
+            config: Config {
+                redis_url: "redis://fake:secret@example.invalid".into(),
+                listen_addr: String::new(),
+                service_encryption_key: [0; 32],
+                register_secret: None,
+                stripe_api_key: None,
+                stripe_webhook_secret: None,
+                base_url: String::new(),
+            },
+        };
+        let request = http::Request::get("/health").body(Body::empty()).unwrap();
+        let response = get(health_check).call(request, state).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], b"unavailable");
+    }
+
+    #[tokio::test]
     async fn pong_returns_ok() {
         assert_eq!(
             queue_health(&mut FakeRedis::Connected).await,
