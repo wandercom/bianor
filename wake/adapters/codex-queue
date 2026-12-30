@@ -108,7 +108,7 @@ def reap_workers(children, limit):
         time.sleep(.01)
 
 
-def track_forks(root):
+def track_forks(root, marker):
     """Remember Darwin birth identities while intermediate parents still exist."""
     import ctypes
     import select
@@ -152,6 +152,7 @@ def track_forks(root):
 
     watch(root)
     uid, _ = identity(root)
+    root_id = uid
     if uid:
         known.add(uid)
         record(root)
@@ -163,9 +164,34 @@ def track_forks(root):
         thread.join(timeout=.2)
         events.close()
 
+        # A double fork can complete between two observations. Only check
+        # new orphans whose original parent was born after this invocation.
+        # KERN_PROCARGS2 retains the exec environment across fork/setsid
+        # even when the worker closes every descriptor.
+        token = b"\0WAKE_QUEUE_INVOCATION=" + marker.encode("ascii") + b"\0"
+        libc = ctypes.CDLL(None)
+        capacity = os.sysconf("SC_ARG_MAX")
+
+        def tagged_orphan(pid):
+            info = (ctypes.c_uint32 * 16)()
+            if (libproc.proc_pidinfo(pid, 13, 0, info, 64) != 64 or
+                    info[1] != 1 or info[9] != os.geteuid()):
+                return False
+            mib = (ctypes.c_int * 3)(1, 49, pid)
+            data = ctypes.create_string_buffer(capacity)
+            size = ctypes.c_size_t(capacity)
+            return (libc.sysctl(mib, 3, data, ctypes.byref(size), None, 0) == 0
+                    and token in data.raw[:size.value])
+
         def belongs(pid):
             uid, origin = identity(pid)
-            return bool(uid and (uid in known or origin in known))
+            if not uid:
+                return False
+            if uid in known or origin in known:
+                return True
+            if root_id and origin > root_id and tagged_orphan(pid):
+                return identity(pid)[0] == uid
+            return False
         return belongs
     return finish
 
@@ -234,10 +260,13 @@ def run(argv, deadline):
         reader, writer = os.pipe()
         os.close(writer)
         with os.fdopen(reader, "rb") as source:
+            env = None
             if sys.platform == "linux":
                 children = enable_subreaper()
             elif sys.platform == "darwin":
                 matches = pipe_owner(source.fileno())
+                marker = os.urandom(24).hex()
+                env = dict(os.environ, WAKE_QUEUE_INVOCATION=marker)
             else:
                 raise OSError("cannot track queue workers on this platform")
             gate, release = os.pipe()
@@ -246,11 +275,11 @@ def run(argv, deadline):
                 proc = subprocess.Popen(
                     [sys.executable, "-I", "-S", "-c", START, str(gate), *argv],
                     stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    start_new_session=True,
+                    start_new_session=True, env=env,
                     pass_fds=(gate, reader) if matches else (gate,))
                 check_start()
                 if matches:
-                    finish = track_forks(proc.pid)
+                    finish = track_forks(proc.pid, marker)
                 waiting = True
                 check_start()
                 os.write(release, b"1")

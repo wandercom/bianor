@@ -19,12 +19,13 @@ if '--help' in sys.argv:
     sys.exit(0)
 mode = sys.argv[-1]
 home = Path(__file__).parent
-if mode == 'paused':
-    os.kill(os.getppid(), signal.SIGSTOP)
+if mode in ('paused', 'paused-closed', 'paused-timeout'):
+    adapter = os.getppid()
+    os.kill(adapter, signal.SIGSTOP)
     time.sleep(.1)
     if os.fork():
         os.wait()
-        time.sleep(5)
+        time.sleep(29 if mode == 'paused-timeout' else 5)
         sys.exit(0)
     if os.fork():
         os._exit(0)
@@ -32,6 +33,11 @@ if mode == 'paused':
     with open(os.devnull, 'r+') as sink:
         for fd in range(3):
             os.dup2(sink.fileno(), fd)
+    if mode != 'paused':
+        os.closerange(3, os.sysconf('SC_OPEN_MAX'))
+    if mode == 'paused-timeout':
+        time.sleep(.2)
+        os.kill(adapter, signal.SIGCONT)
 elif mode == 'slow':
     if os.fork():
         time.sleep(29)
@@ -64,7 +70,7 @@ if mode != 'slow':
     lock = (home / 'lock').open('w')
     fcntl.flock(lock, fcntl.LOCK_EX)
     (home / 'ready').touch()
-    time.sleep(27 if mode == 'timeout-worker' else 2)
+    time.sleep(27 if mode in ('timeout-worker', 'paused-timeout') else 2)
 (home / 'sent').touch()
 """
 
@@ -89,7 +95,7 @@ class Cancellation(WakeCase):
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(.01)
             finally:
-                if mode == "paused":
+                if mode in ("paused", "paused-closed"):
                     proc.send_signal(signal.SIGCONT)
             proc.terminate()
             status = proc.wait(timeout=5)
@@ -104,6 +110,9 @@ class Cancellation(WakeCase):
 
     def test_double_fork_while_monitor_paused(self):
         self.cancel("paused")
+
+    def test_paused_monitor_without_inherited_descriptors(self):
+        self.cancel("paused-closed")
 
     def test_intermediate_orphan(self):
         self.cancel("intermediate")
@@ -125,8 +134,14 @@ class Cancellation(WakeCase):
         self.assertFalse((self.home / "sent").exists())
 
     def test_detached_timeout(self):
+        self.detached_timeout("detached-timeout")
+
+    def test_paused_monitor_timeout_without_inherited_descriptors(self):
+        self.detached_timeout("paused-timeout")
+
+    def detached_timeout(self, mode):
         with patch.dict(os.environ, self.options["env"], clear=True):
-            result = runner.run(ARGV, "detached-timeout", "demo", ARGV[0], str(self.home))
+            result = runner.run(ARGV, mode, "demo", ARGV[0], str(self.home))
         self.assertEqual(result, (False, "exit status 1: codex-queue: codex timed out"))
         self.assertTrue((self.home / "ready").exists())
         with (self.home / "lock").open() as lock:
