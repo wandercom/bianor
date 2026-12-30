@@ -47,6 +47,13 @@ def _state_decoder():
                             parse_float=_finite_float, parse_constant=_finite_float)
 
 
+def _has_state_shape(data):
+    return (isinstance(data, dict)
+            and isinstance(data.get("bots"), dict)
+            and isinstance(data.get("requests"), list)
+            and isinstance(data.get("events"), list))
+
+
 def peek_node(root):
     """The node name of ``root``, or ``None``; creates nothing and takes no lock.
 
@@ -57,9 +64,12 @@ def peek_node(root):
         with open(os.path.join(root, "state.json"), encoding="utf-8") as handle:
             # Decode directly to leave stack space for the duplicate check.
             decoder = _state_decoder()
-            name = decoder.decode(handle.read()).get("node")
-    except (OSError, ValueError, AttributeError, RecursionError):
+            data = decoder.decode(handle.read())
+    except (OSError, ValueError, RecursionError):
         return None
+    if not _has_state_shape(data):
+        return None
+    name = data.get("node")
     return name if isinstance(name, str) else None
 
 
@@ -106,10 +116,7 @@ class Store:
             return _empty()
         except (OSError, ValueError) as exc:
             raise StoreError("cannot read %s: %s" % (self._state, exc))
-        if (not isinstance(data, dict)
-                or not isinstance(data.get("bots"), dict)
-                or not isinstance(data.get("requests"), list)
-                or not isinstance(data.get("events"), list)):
+        if not _has_state_shape(data):
             raise StoreError("%s is not a bianor-wake state file" % self._state)
         return data
 
