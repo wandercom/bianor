@@ -141,7 +141,7 @@ class Git:
             code, value = self._run("pull", ["config", "--get", "branch.%s.%s" % (branch, key)],
                                     None)
             value = value.removesuffix("\n")
-            if code != 0 or not value:
+            if code != 0 or not value.strip(" \t\n\r\v\f"):
                 raise GitError("pull", "branch %s has no upstream" % branch)
             found.append(value)
         self._remote, self._ref = found
