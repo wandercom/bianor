@@ -150,7 +150,16 @@ elseif redis.call('EXISTS', legacy) == 1 then
             end
         end
     end
-    -- ACK removes metadata. Membership alone cannot prove a live receipt.
+    -- ACK erased receipt times. Protect undated retries for one window
+    -- from migration, without extending any existing marker.
+    local cursor = '0'
+    repeat
+        local members
+        cursor, members = unpack(redis.call('SSCAN', legacy, cursor, 'COUNT', 256))
+        for _, fp in ipairs(members) do
+            redis.call('SET', legacy .. ':body:' .. fp, '1', 'EX', ttl, 'NX')
+        end
+    until cursor == '0'
     redis.call('UNLINK', legacy)
 end
 local first_field = 6
@@ -673,7 +682,16 @@ mod tests {
         run(&["DEL", "queue:a:in", migrated]);
         run(&["SADD", "dedup:a:in", "fp"]);
         run(&["SET", "rate:a", "1", "EX", "86400"]);
-        // The old receipt may be years old. Only a new admission can start a window.
+        assert_eq!(admit("legacy-retry", "body:fp", "604800"), "duplicate");
+        assert_eq!(run(&["GET", "rate:a"]), "1");
+        assert_eq!(run(&["LLEN", "queue:a:in"]), "0");
+        assert_eq!(run(&["EXISTS", "meta:legacy-retry"]), "0");
+        assert_eq!(run(&["EXISTS", "dedup:a:in"]), "0");
+        assert!((1..=604800).contains(&run(&["TTL", migrated]).parse::<i64>().unwrap()));
+        run(&["EXPIRE", migrated, "10"]);
+        assert_eq!(admit("legacy-retry2", "body:fp", "604800"), "duplicate");
+        assert!((1..=10).contains(&run(&["TTL", migrated]).parse::<i64>().unwrap()));
+        run(&["EXPIRE", migrated, "0"]);
         assert_eq!(admit("after-legacy-ack", "body:fp", "604800"), "queued");
         assert_eq!(run(&["GET", "rate:a"]), "2");
         assert_eq!(run(&["EXISTS", "dedup:a:in"]), "0");
