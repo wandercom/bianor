@@ -228,3 +228,28 @@ async fn clean_close_reconnects_after_five_seconds() {
         result = timeout(Duration::from_secs(8), server) => result.expect("no reconnect"),
     }
 }
+
+#[tokio::test]
+async fn public_run_waits_before_reconnecting() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config: Config = serde_json::from_value(json!({
+        "server":format!("http://{}", listener.local_addr().unwrap()),
+        "api_key":KEY, "handlers":{"inbox":{"command":"/usr/bin/true"}}
+    }))
+    .unwrap();
+    let server = async {
+        let mut peer = authenticate(&listener, json!({"type":"auth_ok"})).await;
+        let started = std::time::Instant::now();
+        peer.close(None).await.unwrap();
+        let _next = authenticate(&listener, json!({"type":"auth_ok"})).await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(5),
+            "early retry after {elapsed:?}"
+        );
+    };
+    tokio::select! {
+        result = run(&config) => panic!("stream stopped: {result:?}"),
+        result = timeout(Duration::from_secs(8), server) => result.expect("no reconnect"),
+    }
+}
