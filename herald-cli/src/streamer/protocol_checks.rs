@@ -10,6 +10,12 @@ use tokio_tungstenite::{accept_async, WebSocketStream};
 type Peer = WebSocketStream<TcpStream>;
 const KEY: &str = "fictional-stream-key";
 
+// Server wire IDs for inbox, body "test", at 1234 seconds and one nanosecond later.
+const FIRST_WIRE_ID: &str =
+    "msg_aa617e97d59f27384b113eb877ff7b67b922e0152ba885b99f719ab781600cb8";
+const SECOND_WIRE_ID: &str =
+    "msg_d7c6517ff3cf35560e16e176ce296ed3e4f72a1be7651cf739b9413f1caeb012";
+
 // Handler templates don't expose deliver_count. Observe it only in the scoped stream.
 tokio::task_local! {
     static OBSERVED: RefCell<Vec<(QueueMessage, Outcome)>>;
@@ -164,6 +170,18 @@ async fn malformed_json_then_two_deliveries_and_clean_close() {
             Outcome::Success,
             json!({"type":"ack","message_id":"second"}),
         ),
+        (
+            FIRST_WIRE_ID,
+            1,
+            Outcome::Success,
+            json!({"type":"ack","message_id":FIRST_WIRE_ID}),
+        ),
+        (
+            SECOND_WIRE_ID,
+            2,
+            Outcome::Success,
+            json!({"type":"ack","message_id":SECOND_WIRE_ID}),
+        ),
     ];
     session(
         handler("/usr/bin/true", FailureAction::NackPermanent),
@@ -181,7 +199,13 @@ async fn nonzero_exit_and_spawn_error_follow_both_failure_policies() {
             (FailureAction::Nack, "requeue"),
             (FailureAction::NackPermanent, "dlq"),
         ] {
-            let deliveries = [("failed", 9), ("another-failure", 14)].map(|(id, count)| {
+            let deliveries = [
+                ("failed", 9),
+                ("another-failure", 14),
+                (FIRST_WIRE_ID, 1),
+                (SECOND_WIRE_ID, 2),
+            ]
+            .map(|(id, count)| {
                 let expected = json!({"type":"nack","message_id":id,"disposition":disposition});
                 (id, count, outcome, expected)
             });
