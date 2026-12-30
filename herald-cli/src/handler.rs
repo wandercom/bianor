@@ -52,8 +52,10 @@ async fn wait_for_output(mut child: Child, limit: Duration) -> std::io::Result<O
                 .status()
                 .await;
             if matches!(term, Ok(status) if status.success()) {
-                if let Ok(status) = timeout(Duration::from_secs(1), child.wait()).await {
-                    status?;
+                // The execution budget is exhausted. Allow one scheduler turn
+                // for TERM to take effect without granting another timed run.
+                tokio::task::yield_now().await;
+                if child.try_wait()?.is_some() {
                     return Ok(None);
                 }
             }
@@ -292,6 +294,31 @@ mod tests {
             encryption: "service".into(),
             key_version: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_prevents_late_writes_across_retries() {
+        let marker = std::env::temp_dir().join(format!("late-writes-{}", std::process::id()));
+        assert!(!marker.exists());
+        let handler: Handler = serde_json::from_value(serde_json::json!({
+            "command": "/bin/sh",
+            "args": ["-c", "trap '' TERM; sleep 1.5; echo late >> \"$1\"", "handler", marker],
+            "timeout": "1s"
+        }))
+        .unwrap();
+        let mut msg = test_msg();
+        let (first, second) =
+            tokio::join!(run_handler(&handler, &msg), run_handler(&handler, &msg));
+        msg.deliver_count += 1;
+        let retry = run_handler(&handler, &msg).await;
+        for result in [first, second, retry] {
+            let result = result.unwrap();
+            assert!(!result.success);
+            assert!(!result.permanent_failure);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!marker.exists(), "handler wrote during timeout cleanup");
     }
 
     #[cfg(unix)]
