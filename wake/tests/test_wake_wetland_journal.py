@@ -1,4 +1,5 @@
 """Offline audit checks for guesses made by a receiving root."""
+import io
 import json
 from pathlib import Path
 import random
@@ -24,17 +25,20 @@ class WetlandJournal(unittest.TestCase):
             root.mkdir()
         self.visible = ["pond"]
 
-    def start(self, size):
+    def start(self, size, turn=1):
+        self.turn = turn
         self.ids = range(size)
         # Model only the first strictly late observation of each local request.
         self.expired = {}
         for place in self.roots:
             data = dict(node=place, requests=[], events=[], bots={})
+            if place == "pond":
+                data["bots"]["frog"] = {"wake": "listener", "argv": None}
             for i in self.ids:
                 if place == "pond":
                     req, events = lifecycle.received(
                         f"c{i}", "reed@marsh", "frog", "Rain", "Check level", MIDNIGHT,
-                        dict(node="marsh", request=f"r{i}", turn=1), clock.parse(START))
+                        dict(node="marsh", request=f"r{i}", turn=turn), clock.parse(START))
                 else:
                     req, events = lifecycle.new_request(
                         f"r{i}", None, "reed", ["frog@pond"], "Rain", "Check level",
@@ -69,7 +73,8 @@ class WetlandJournal(unittest.TestCase):
                 complete.append((thread, mid, state, mid != lead))
                 if mid == lead:
                     compact.append((thread, mid, state))
-                history.append((thread, START, mid, "sent", "frog@pond", None))
+                arrival = "handed-on" if place == "pond" and self.turn > 1 else "sent"
+                history.append((thread, START, mid, arrival, "frog@pond", None))
                 if expired:
                     for kind in OUTCOMES:
                         bot = "frog@pond" if kind == "timed-out" else None
@@ -105,10 +110,27 @@ class WetlandJournal(unittest.TestCase):
             with self.subTest(view=view):
                 self.assertEqual(actual, expected)
 
+    def check_provisional_feed(self):
+        record = audit.Record({"pond": self.roots["pond"]})
+        output = io.StringIO()
+        audit._program(audit._parser().parse_args(["feed", START, END]), record, output)
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(
+            [(r["thread"], r["message"], r["at"], r["kind"], r["repeat"])
+             for r in rows if r["kind"] in OUTCOMES],
+            [("marsh/r0", "pond/c0", LATE, kind, True) for kind in OUTCOMES])
+
     def test_receiving_only(self):
         self.start(1)
         self.observe("pond", 0, LATE)
         self.check_record()
+        self.check_provisional_feed()
+
+    def test_receiving_only_after_handover(self):
+        self.start(1, turn=2)
+        self.observe("pond", 0, LATE)
+        self.check_record()
+        self.check_provisional_feed()
 
     def test_exact_deadline(self):
         self.start(1)
