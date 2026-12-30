@@ -4,7 +4,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
-use tokio::time::{timeout_at, Instant};
+use tokio::time::timeout;
 
 use crate::client::QueueMessage;
 use crate::config::{parse_duration, FailureAction, Handler, HookConfig, HookStdinMode, StdinMode};
@@ -83,13 +83,12 @@ async fn wait_for_output(
     input: &str,
     limit: Duration,
 ) -> std::io::Result<Option<Output>> {
-    let deadline = Instant::now() + limit;
     let stdin = child.stdin.take();
     let mut out = child.stdout.take().expect("stdout is piped");
     let mut err = child.stderr.take().expect("stderr is piped");
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let result = timeout_at(deadline, async {
+    let result = timeout(limit, async {
         tokio::try_join!(
             child.wait(),
             out.read_to_end(&mut stdout),
@@ -126,7 +125,7 @@ async fn wait_for_output(
             const GRACE: Duration = Duration::from_millis(25);
             if request_termination(pid)
                 && !ignored
-                && matches!(tokio::time::timeout(GRACE, child.wait()).await, Ok(Ok(_)))
+                && matches!(timeout(GRACE, child.wait()).await, Ok(Ok(_)))
             {
                 // Even a clean exit after SIGTERM is a timeout.
                 return Ok(None);
@@ -355,7 +354,7 @@ mod tests {
             "timeout": "1s"
         }))
         .unwrap();
-        let start = Instant::now();
+        let start = tokio::time::Instant::now();
         let result = run_handler(&handler, &test_msg()).await.unwrap();
         assert!(!result.success);
         assert!(start.elapsed() >= Duration::from_secs(1));
@@ -515,6 +514,19 @@ mod tests {
         assert!(matches!(result, Err(CliError::Hook(msg)) if msg.contains("timed out")));
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(!marker.exists(), "timed-out hook continued running");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quick_handler_accepts_maximum_timeout() {
+        let handler: Handler = serde_json::from_value(serde_json::json!({
+            "command": "/bin/cat",
+            "timeout": "18446744073709551615s"
+        }))
+        .unwrap();
+        let result = run_handler(&handler, &test_msg()).await.unwrap();
+        assert!(result.success);
+        assert_eq!(result.stdout, "hello world");
     }
 
     #[cfg(unix)]
