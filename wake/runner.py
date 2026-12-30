@@ -4,15 +4,12 @@ import os
 import signal
 import subprocess
 import tempfile
-from time import monotonic
 
 from . import text
 
 WAKE_TIMEOUT_SECONDS = 30
 REASON_CHARS = 200
 _STDERR_READ = 4096
-# Leave room to settle the 45-second claim even after a 30-second timeout.
-_STDERR_SCAN_SECONDS = 1
 
 
 def _first_line(handle):
@@ -21,20 +18,20 @@ def _first_line(handle):
     Stderr goes to a temporary file, not a pipe: the end of the stream must not
     decide when the command has finished (a background child may keep it open),
     and a chatty command cannot fill our memory.
-    If the scan budget expires, keep only the reason collected so far.
     """
     # Read only the bytes present at exit, without moving a background
     # writer's shared file offset or following its later output.
-    deadline = monotonic() + _STDERR_SCAN_SECONDS
     fd = handle.fileno()
     size = os.fstat(fd).st_size
     offset = 0
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     reason = ""
-    while offset < size and monotonic() < deadline:
+    while offset < size:
         chunk = os.pread(fd, min(_STDERR_READ, size - offset), offset)
         offset += len(chunk)
         raw = decoder.decode(chunk, final=offset == size or not chunk)
+        if not reason:
+            raw = raw.lstrip()
         for part in raw.splitlines(keepends=True):
             reason += text.clean(part)
             reason = reason.lstrip()
