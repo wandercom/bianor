@@ -23,23 +23,28 @@ if mode == 'slow':
         time.sleep(29)
         sys.exit(0)
     time.sleep(27)
-else:
-    if mode in ('intermediate', 'redirected', 'closed') and os.fork():
+elif mode != 'worker':
+    if mode in ('intermediate', 'redirected', 'closed', 'clean') and os.fork():
         os.wait()
         time.sleep(5)
         sys.exit(0)
     parent = os.getpid()
     if os.fork():
+        if mode == "clean":
+            os._exit(0)
         sys.exit(0)
     os.setsid()
     while os.getppid() == parent:
         time.sleep(.01)
-    if mode in ('redirected', 'closed'):
+    if mode in ('redirected', 'closed', 'clean'):
         with open(os.devnull, 'w') as sink:
             os.dup2(sink.fileno(), 1)
             os.dup2(sink.fileno(), 2)
-    if mode == 'closed':
+    if mode in ('closed', 'clean'):
         os.closerange(3, os.sysconf('SC_OPEN_MAX'))
+    if mode == 'clean':
+        os.execve(sys.executable, [sys.executable, __file__, 'worker'], {})
+if mode != 'slow':
     lock = (home / 'lock').open('w')
     fcntl.flock(lock, fcntl.LOCK_EX)
     (home / 'ready').touch()
@@ -85,6 +90,9 @@ class Cancellation(WakeCase):
 
     def test_orphan_without_inherited_descriptors(self):
         self.cancel("closed")
+
+    def test_orphan_with_empty_environment(self):
+        self.cancel("clean")
 
     def test_timeout(self):
         with patch.dict(os.environ, self.options["env"], clear=True):

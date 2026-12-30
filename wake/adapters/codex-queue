@@ -148,7 +148,69 @@ def orphan_matcher(marker):
     return matches
 
 
-def stop_session(proc, reader, writer, marker, existing):
+def track_forks(root):
+    """Remember Darwin birth identities while intermediate parents still exist."""
+    import ctypes
+    import select
+    import threading
+
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    known = set()
+    events = select.kqueue()
+    stopped = threading.Event()
+
+    def identity(pid):
+        # PROC_PIDUNIQIDENTIFIERINFO: UUID, unique ID, original parent's
+        # unique ID. The latter survives reparenting to launchd and exec.
+        info = (ctypes.c_uint64 * 7)()
+        if libproc.proc_pidinfo(pid, 17, 0, info, 56) == 56:
+            return info[2], info[3]
+        return None, None
+
+    def watch(pid):
+        try:
+            events.control([select.kevent(pid, filter=select.KQ_FILTER_PROC,
+                            flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_FORK)], 0)
+        except OSError:
+            pass  # Already exited. Its birth identity is still useful.
+
+    def record(parent):
+        for pid in process_ids(parent):
+            if pid <= 0:
+                continue
+            uid, origin = identity(pid)
+            if uid and origin in known and uid not in known:
+                known.add(uid)
+                watch(pid)
+                record(pid)
+
+    def monitor():
+        while not stopped.is_set():
+            for event in events.control(None, 32, .05):
+                if event.fflags & select.KQ_NOTE_FORK:
+                    record(event.ident)
+
+    watch(root)
+    uid, _ = identity(root)
+    if uid:
+        known.add(uid)
+        record(root)
+    thread = threading.Thread(target=monitor, daemon=True)
+    thread.start()
+
+    def finish():
+        stopped.set()
+        thread.join()
+        events.close()
+
+        def belongs(pid):
+            uid, origin = identity(pid)
+            return bool(uid and (uid in known or origin in known))
+        return belongs
+    return finish
+
+
+def stop_session(proc, reader, writer, marker, existing, belongs):
     # Keep the leader unreaped to reserve its session ID during cleanup.
     try:
         matches = pipe_owner(proc, reader, writer)
@@ -171,7 +233,7 @@ def stop_session(proc, reader, writer, marker, existing):
                     if pid in detached:
                         # Wait for lock release without signalling a reused PID.
                         found = True
-                    elif (matches(pid) or os.getsid(pid) == proc.pid
+                    elif (belongs(pid) or matches(pid) or os.getsid(pid) == proc.pid
                           or (pid in orphans and inherited(pid))):
                         os.kill(pid, signal.SIGKILL)
                         found = True
@@ -187,6 +249,8 @@ def stop_session(proc, reader, writer, marker, existing):
 def run(argv, deadline):
     reader = writer = None
     proc = None
+    finish = None
+    belongs = lambda pid: False
     cancelled = False
     waiting = False
 
@@ -207,6 +271,11 @@ def run(argv, deadline):
         existing = set(process_ids())
         token = os.urandom(16).hex()
         marker = "WAKE_QUEUE_INVOCATION=" + token
+        if sys.platform == "linux" and "--message" in argv:
+            # Adopt orphaned submission workers in this single-purpose adapter.
+            import ctypes
+            if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0:  # PR_SET_CHILD_SUBREAPER
+                belongs = lambda pid: pid in process_ids(os.getpid())
         reader, writer = os.pipe()
         try:
             proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -215,6 +284,8 @@ def run(argv, deadline):
                                     env=dict(os.environ, WAKE_QUEUE_INVOCATION=token))
         finally:
             os.close(writer)
+        if sys.platform == "darwin":
+            finish = track_forks(proc.pid)
         waiting = True
         if cancelled:
             raise SystemExit(128 + signal.SIGTERM)
@@ -223,8 +294,10 @@ def run(argv, deadline):
     finally:
         # Keep a second cancellation from interrupting cleanup.
         waiting = False
+        if finish:
+            belongs = finish()
         if proc is not None and proc.returncode is None:
-            stop_session(proc, reader, writer, marker, existing)
+            stop_session(proc, reader, writer, marker, existing, belongs)
         if reader is not None:
             os.close(reader)
         signal.signal(signal.SIGTERM, previous)
