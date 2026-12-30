@@ -46,7 +46,7 @@ struct NackBody {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "object", rename_all = "snake_case")]
+#[serde(tag = "object", rename_all = "snake_case", deny_unknown_fields)]
 enum Confirmation {
     AckResult {
         message_id: String,
@@ -293,6 +293,22 @@ mod tests {
         check_confirmation(
             None,
             r#"{"object":"nack_result","message_id":"msg_01","disposition":"dlq"}"#,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rejects_mixed_ack_and_nack_confirmations() {
+        check_confirmation(
+            None,
+            r#"{"object":"ack_result","message_id":"msg_01","acknowledged":true,"disposition":"requeue"}"#,
+            false,
+        )
+        .await;
+        check_confirmation(
+            Some(true),
+            r#"{"object":"nack_result","message_id":"msg_01","disposition":"dlq","acknowledged":true}"#,
             false,
         )
         .await;
