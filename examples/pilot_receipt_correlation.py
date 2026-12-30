@@ -8,7 +8,7 @@ import sys
 from datetime import datetime
 from typing import Any
 
-from validate_pr_envelope import digest, identifier, unique, validate
+from validate_pr_envelope import decode_fixture, digest, identifier, validate
 
 PILOT = {
     "project": "wander-factory",
@@ -86,7 +86,7 @@ def main() -> int:
         text = sys.stdin.read(32001)
         if len(text) > 32000:
             raise ValueError("oversize fixture")
-        result = correlate(json.loads(text, object_pairs_hook=unique))
+        result = correlate(decode_fixture(text))
     except (ValueError, TypeError, KeyError, IndexError):
         print(json.dumps({"status": "refused", "authority": "none", "effects": 0}))
         return 1
