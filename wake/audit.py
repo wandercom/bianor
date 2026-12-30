@@ -455,7 +455,7 @@ def _admin(given, found, who):
         answer = {"ok": False, "reason": "unknown-message"} if message is None else dict(
             record.row(about, now), body=message["req"]["body"], answers=[
                 {"at": e["at"], "kind": e["kind"], "bot": e["bot"], "words": e["detail"]}
-                for e in record.happened.get(message["thread"], [])
+                for e in record.happened[message["thread"]]
                 if e["message"] == about and _has_words(e)])
     note_look(found["looks"], who, given.command, about, why)
     if given.command == "looks":
