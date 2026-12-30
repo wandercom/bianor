@@ -217,7 +217,9 @@ class Record:
         for e in self.events:
             home = e["bot"].rpartition("@")[2] if e["bot"] else None
             if e["kind"] in _SENDER_DECIDES:
-                e["repeat"] = e["message"] != e["thread"] and e["thread"] in self.messages
+                e["repeat"] = (e["message"] != e["thread"]
+                               and (e["kind"] in ("timed-out", "unclaimed")
+                                    or e["thread"] in self.messages))
             else:
                 e["repeat"] = (e["kind"] in _ANSWERS and home != e["place"]
                                and (e["thread"], e["turn"], e["kind"], e["bot"], home) in answered)
