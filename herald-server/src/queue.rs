@@ -115,19 +115,26 @@ pub async fn depth(
 // Redis runs the entire admission decision without interleaving other requests.
 // A retry neither refreshes the marker nor consumes another daily slot.
 const ENQUEUE: &str = r#"
-local marker, rate, queue, meta = unpack(KEYS)
+local marker, rate, queue, meta, legacy = unpack(KEYS)
 local ttl, daily, capacity, channel, id = unpack(ARGV, 1, 5)
--- EXPIRE 0 deletes both keys immediately, leaving an unreadable queue entry.
-if ttl == '0' then ttl = '1' end
-if redis.call('EXISTS', marker) == 1 then return 'duplicate' end
+local legacy_fp = ARGV[6]
+-- Old sets have no per-member timestamps. Bound their lifetime once, without
+-- adding new entries or extending the window on retries.
+if legacy_fp ~= '' then
+    if redis.call('TTL', legacy) == -1 then redis.call('EXPIRE', legacy, ttl) end
+    if ttl ~= '0' and redis.call('SISMEMBER', legacy, legacy_fp) == 1 then
+        return 'duplicate'
+    end
+end
+if ttl ~= '0' and redis.call('EXISTS', marker) == 1 then return 'duplicate' end
 if tonumber(redis.call('GET', rate) or '0') >= tonumber(daily) then return 'limited' end
 if redis.call('LLEN', queue) >= tonumber(capacity) then return 'full' end
 
-redis.call('HSET', meta, unpack(ARGV, 6))
-redis.call('EXPIRE', meta, ttl)
+redis.call('HSET', meta, unpack(ARGV, 7))
+-- Keep zero-retention messages readable for immediate delivery only.
+redis.call('EXPIRE', meta, ttl == '0' and 1 or ttl)
 redis.call('LPUSH', queue, id)
-redis.call('SET', marker, '1')
-redis.call('EXPIRE', marker, ttl)
+if ttl ~= '0' then redis.call('SET', marker, '1', 'EX', ttl) end
 if redis.call('INCR', rate) == 1 then redis.call('EXPIRE', rate, 86400) end
 redis.call('PUBLISH', channel, id)
 return 'queued'
@@ -165,16 +172,18 @@ pub async fn enqueue(
 
     let result: String = redis::cmd("EVAL")
         .arg(ENQUEUE)
-        .arg(4)
+        .arg(5)
         .arg(dk)
         .arg(rate_key(customer_id))
         .arg(qk)
         .arg(mk)
+        .arg(format!("dedup:{customer_id}:{}", msg.endpoint))
         .arg(retention_secs)
         .arg(limits.max_messages_per_day)
         .arg(limits.max_queue_depth)
         .arg(nc)
         .arg(&msg.message_id)
+        .arg(if delivery.is_none() { msg.fingerprint.as_str() } else { "" })
         .arg(&fields)
         .query_async(conn)
         .await?;
@@ -466,7 +475,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zero_retention_admits_one_copy_until_expiry() {
+    fn admission_respects_retention_and_legacy_fingerprints() {
         use std::process::{Child, Command};
 
         struct Server(Child);
@@ -497,10 +506,13 @@ mod tests {
             assert!(output.status.success());
             String::from_utf8(output.stdout).unwrap().trim().to_owned()
         };
-        let send = |id: &str| run(&[
-            "EVAL", ENQUEUE, "4", "dedup:a:in:id:one", "rate:a", "queue:a:in",
-            &format!("meta:{id}"), "0", "100", "100", "notify", id, "body", "yes",
+        let admit = |id: &str, kind: &str, ttl: &str| run(&[
+            "EVAL", ENQUEUE, "5", &format!("dedup:a:in:{kind}"), "rate:a", "queue:a:in",
+            &format!("meta:{id}"), "dedup:a:in", ttl, "100", "100", "notify", id,
+            if kind.starts_with("body:") { "fp" } else { "" },
+            "fingerprint", "fp", "body", "yes",
         ]);
+        let send = |id: &str| admit(id, "id:one", "1");
         std::thread::scope(|scope| {
             let first = scope.spawn(|| send("m1"));
             let mut results = [send("m2"), first.join().unwrap()];
@@ -513,6 +525,31 @@ mod tests {
         assert_eq!(run(&["HGET", &format!("meta:{id}"), "body"]), "yes");
         std::thread::sleep(Duration::from_millis(1100));
         assert_eq!(send("m3"), "queued");
+
+        for kind in ["id:zero", "body:fp"] {
+            assert_eq!(admit(&format!("{kind}-1"), kind, "0"), "queued");
+            assert_eq!(run(&["EXISTS", &format!("dedup:a:in:{kind}")]), "0");
+            assert_eq!(admit(&format!("{kind}-2"), kind, "0"), "queued");
+            assert_eq!(run(&["HGET", &format!("meta:{kind}-2"), "body"]), "yes");
+        }
+
+        // Recreate the persistent fingerprint set and queue left by the old writer.
+        run(&["DEL", "queue:a:in", "rate:a"]);
+        run(&["SADD", "dedup:a:in", "fp"]);
+        run(&["HSET", "meta:old", "fingerprint", "fp", "body", "yes"]);
+        run(&["EXPIRE", "meta:old", "86400"]);
+        run(&["LPUSH", "queue:a:in", "old"]);
+        run(&["SET", "rate:a", "1", "EX", "86400"]);
+        assert_eq!(admit("retry", "body:fp", "86400"), "duplicate");
+        assert_eq!(run(&["LLEN", "queue:a:in"]), "1");
+        assert_eq!(run(&["GET", "rate:a"]), "1");
+        assert!((1..=86400).contains(&run(&["TTL", "dedup:a:in"]).parse::<i64>().unwrap()));
+        assert_eq!(admit("distinct", "id:new", "86400"), "queued");
+        run(&["EXPIRE", "dedup:a:in", "10"]);
+        assert_eq!(admit("retry2", "body:fp", "86400"), "duplicate");
+        assert!((1..=10).contains(&run(&["TTL", "dedup:a:in"]).parse::<i64>().unwrap()));
+        run(&["EXPIRE", "dedup:a:in", "0"]);
+        assert_eq!(admit("again", "body:fp", "86400"), "queued");
         drop(_server);
         std::fs::remove_file(socket).unwrap();
         std::fs::remove_dir(dir).unwrap();
