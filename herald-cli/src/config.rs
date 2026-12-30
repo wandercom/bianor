@@ -11,7 +11,10 @@ pub struct Config {
     #[serde(default = "default_connection")]
     pub connection: ConnectionMode,
 
-    #[serde(default = "default_poll_interval")]
+    #[serde(
+        default = "default_poll_interval",
+        deserialize_with = "deserialize_poll_interval"
+    )]
     pub poll_interval: String,
 
     #[serde(default = "default_max_concurrent")]
@@ -139,19 +142,30 @@ fn duration_parts(s: &str) -> (&str, u64) {
     }
 }
 
+fn deserialize_poll_interval<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    deserialize_duration(de, "poll_interval")
+}
+
 fn deserialize_timeout<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
-    let timeout = String::deserialize(de)?;
-    let (amount, multiplier) = duration_parts(&timeout);
+    deserialize_duration(de, "timeout")
+}
+
+fn deserialize_duration<'de, D: serde::Deserializer<'de>>(
+    de: D,
+    field: &str,
+) -> Result<String, D::Error> {
+    let value = String::deserialize(de)?;
+    let (amount, multiplier) = duration_parts(&value);
     amount
         .parse::<u64>()
         .ok()
         .and_then(|n| n.checked_mul(multiplier))
         .ok_or_else(|| {
             serde::de::Error::custom(format!(
-                "invalid timeout {timeout:?}, expected whole seconds or a number followed by s, m or h"
+                "invalid {field} {value:?}, expected whole seconds or a number followed by s, m or h"
             ))
         })?;
-    Ok(timeout)
+    Ok(value)
 }
 
 /// Parse a duration string like "10s", "5m", "1h"
@@ -179,6 +193,36 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SAMPLE_CONFIG: &str =
+        "server: http://local.invalid\napi_key: fake\nhandlers:\n  sample:\n    command: echo\n";
+
+    #[test]
+    fn rejects_invalid_poll_intervals() {
+        for value in ["500ms", "18446744073709551615h", "18446744073709551616"] {
+            let yaml = format!("{SAMPLE_CONFIG}poll_interval: {value}");
+            let error = serde_yaml::from_str::<Config>(&yaml)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("invalid poll_interval"), "{error}");
+            assert!(error.contains(value), "{error}");
+        }
+    }
+
+    #[test]
+    fn accepts_valid_and_omitted_poll_intervals() {
+        for (setting, seconds) in [
+            ("poll_interval: 30s", 30),
+            ("poll_interval: 5m", 300),
+            ("poll_interval: 1h", 3600),
+            ("poll_interval: 60", 60),
+            ("", 10),
+        ] {
+            let config: Config =
+                serde_yaml::from_str(&format!("{SAMPLE_CONFIG}{setting}")).unwrap();
+            assert_eq!(parse_duration(&config.poll_interval).as_secs(), seconds);
+        }
+    }
 
     #[test]
     fn test_parse_duration_seconds() {
