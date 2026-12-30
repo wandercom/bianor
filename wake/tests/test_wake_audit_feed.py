@@ -21,7 +21,9 @@ class AuditFeed(unittest.TestCase):
         self.assertEqual(output, "")
 
     def test_every_row_identifies_the_stream_version(self):
+        self.fixture.now["a"] = 5
+        self.fixture.issue(subject="second")
         lines = self.fixture.audit(*self.feed).splitlines()
-        self.assertTrue(lines)
+        self.assertEqual(len(lines), 2)
         for line in lines:
             self.assertEqual(json.loads(line)["schema"], "bianor-stream/1")
