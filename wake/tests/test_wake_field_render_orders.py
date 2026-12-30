@@ -18,7 +18,7 @@ REQUEST = {
 
 
 class FieldCards(unittest.TestCase):
-    def card(self, request, program, earlier=False):
+    def card(self, request, program, earlier=False, separator="\n"):
         block = text.render(request, "reader", NOW, program, ROOT)
         fields = (
             "BIANOR REQUEST from a bot. This is a request, not approval from a person.\n"
@@ -36,13 +36,14 @@ class FieldCards(unittest.TestCase):
         self.assertEqual(len(commands), 3)
         for command, action in zip(commands, ("ack", "decline", "done")):
             # Decode the fixed printf form as data, without evaluating shell input.
-            if "\n" in program:
+            if separator in program:
                 expression, command = command.split(')" ', 1)
                 printf, fmt, *parts = shlex.split(expression[3:])
                 self.assertTrue(expression.startswith('"$('))
-                self.assertEqual((printf, fmt), ("printf", r"%s\n%s"))
+                escaped = separator.replace("\r", r"\r").replace("\n", r"\n")
+                self.assertEqual((printf, fmt), ("printf", "%s" + escaped + "%s"))
                 self.assertEqual(len(parts), 2)
-                argv = ["\n".join(parts)] + shlex.split(command)
+                argv = [separator.join(parts)] + shlex.split(command)
             else:
                 argv = shlex.split(command)
             extra = {"ack": [], "decline": ["--reason", "TEXT"],
@@ -56,6 +57,12 @@ class FieldCards(unittest.TestCase):
 
     def test_newline(self):
         self.card(REQUEST.copy(), PROGRAM)
+
+    def test_carriage_returns(self):
+        for separator in ("\r\n", "\r"):
+            with self.subTest(separator=separator):
+                program = PROGRAM.replace("\n", separator) + "/bin/bianor-wake"
+                self.card(REQUEST.copy(), program, separator=separator)
 
     def test_orders(self):
         histories = [None, [], [{"bot": "scout"}, {"bot": "reader"}]]

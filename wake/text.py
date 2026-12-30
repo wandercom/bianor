@@ -77,16 +77,19 @@ def clean(text, keep_newline=False):
 
 def _quote_path(path):
     """Keep embedded newlines out of the displayed shell command."""
-    if "\n" not in path:
+    if "\n" not in path and "\r" not in path:
         return shlex.quote(path)
     # Command substitution strips trailing newlines. Quote those separately
     # with POSIX.1-2024 dollar-single-quotes.
     stem = path.rstrip("\n")
     trailing = r"$'\n'" * (len(path) - len(stem))
-    parts = stem.split("\n")
+    chunks = re.split(r"([\r\n]+)", stem)
+    parts = chunks[::2]
     if len(parts) == 1:
         return shlex.quote(stem) + trailing
-    fmt = r"\n".join(["%s"] * len(parts))
+    # Only line breaks enter the format string. Path text stays in %s arguments.
+    breaks = [run.replace("\r", r"\r").replace("\n", r"\n") for run in chunks[1::2]]
+    fmt = "%s".join(["", *breaks, ""])
     return f'"$(printf \'{fmt}\' {shlex.join(parts)})"' + trailing
 
 
