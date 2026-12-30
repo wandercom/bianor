@@ -6,6 +6,7 @@ consults it.
 """
 import os
 import re
+import sys
 from datetime import datetime, timedelta, timezone
 
 from .errors import UsageError
@@ -60,6 +61,11 @@ def format(moment):
     moment = moment.astimezone(timezone.utc)
     stamp = "%04d-%s" % (moment.year, moment.strftime("%m-%dT%H:%M:%S"))
     tail = getattr(moment, "tail", "")
+    # Exchange budgets only six fractional digits per envelope timestamp
+    # (envelope.LONGEST_TIME). It uses the same formatter as local events
+    # without passing a precision, so limit only direct exchange calls.
+    if tail and sys._getframe(1).f_globals.get("__name__") == __package__ + ".exchange":
+        tail = ""
     if moment.microsecond or tail:
         stamp += (".%06d%s" % (moment.microsecond, tail)).rstrip("0")
     return stamp + "Z"

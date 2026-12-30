@@ -114,3 +114,19 @@ class FractionalWindows(unittest.TestCase):
         self.assertEqual(events[0]["at"], stamp)
         self.assertEqual(len(envelope.encode(outgoing)), envelope.MAX_BYTES)
         self.assertEqual(outgoing["at"], MIDNIGHT + ".123456Z")
+
+    def test_wire_ack_keeps_local_event_precise(self):
+        origin = {"node": "east", "request": "r-0123456789", "turn": 1}
+        req, _ = lifecycle.received("r-9876543210", "Finch@east", "Lark", "Borrow map",
+                                    "May I borrow it?", END, origin, clock.parse(SENT))
+        data = {"node": "west", "peers": ["east"], "requests": [req]}
+        stamp = MIDNIGHT + ".0000001Z"
+        now = clock.parse(stamp)
+        for attempt in range(2):
+            reply, events = lifecycle.ack(req, "Lark", now)
+            self.assertTrue(reply["ok"])
+            self.assertEqual([event["at"] for event in events], [stamp] if not attempt else [])
+            exchange.note_answer(data, req, envelope.ACK, "Lark", None, events, now)
+        answer, = exchange.due(data, now)
+        self.assertEqual(answer["at"], MIDNIGHT + "Z")
+        self.assertEqual(clock.format(now), stamp)
