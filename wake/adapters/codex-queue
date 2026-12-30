@@ -27,6 +27,52 @@ class Args(argparse.ArgumentParser):
         sys.exit(2)
 
 
+def process_ids():
+    if sys.platform == "darwin":
+        # macOS has no /proc. Grow the snapshot if it filled the buffer.
+        import ctypes
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+        size = 2048
+        while True:
+            pids = (ctypes.c_int * size)()
+            count = libproc.proc_listallpids(pids, ctypes.sizeof(pids))
+            if count <= 0:
+                raise OSError("cannot list processes")
+            if count < size:
+                return pids[:count]
+            size *= 2
+    return [int(name) for name in os.listdir("/proc") if name.isdecimal()]
+
+
+def stop_session(proc):
+    # Kill the main group first. Keep its leader unreaped so the session ID
+    # cannot be reused while looking for children that called setpgrp().
+    try:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        # Allow descendants to release locks, but don't wait indefinitely
+        # for another process to reap zombies.
+        limit = time.monotonic() + 1
+        while True:
+            found = False
+            for pid in process_ids():
+                if pid <= 0 or pid == proc.pid:
+                    continue
+                try:
+                    if os.getsid(pid) == proc.pid:
+                        os.kill(pid, signal.SIGKILL)
+                        found = True
+                except (ProcessLookupError, PermissionError):
+                    continue
+            if not found or time.monotonic() >= limit:
+                break
+            time.sleep(0.02)
+    finally:
+        proc.wait()
+
+
 def run(argv, deadline):
     proc = None
     cancelled = False
@@ -55,11 +101,7 @@ def run(argv, deadline):
         # Keep a second cancellation from interrupting cleanup.
         waiting = False
         if proc is not None and proc.returncode is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait()
+            stop_session(proc)
         signal.signal(signal.SIGTERM, previous)
         if cancelled:
             os.kill(os.getpid(), signal.SIGTERM)
