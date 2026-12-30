@@ -46,18 +46,24 @@ async fn wait_for_output(mut child: Child, limit: Duration) -> std::io::Result<O
     if child.try_wait()?.is_none() {
         #[cfg(unix)]
         if let Some(pid) = child.id() {
-            let term = Command::new("/bin/kill")
-                .arg("-TERM")
-                .arg(pid.to_string())
-                .status()
-                .await;
-            if matches!(term, Ok(status) if status.success()) {
-                // A clean exit during the grace period is still a timeout.
-                const TERM_GRACE: Duration = Duration::from_millis(250);
-                if let Ok(status) = timeout(TERM_GRACE, child.wait()).await {
-                    status?;
-                    return Ok(None);
+            // Include signal delivery in the grace budget. A child ignoring TERM
+            // can still do work while a cooperative child finishes cleanup.
+            const TERM_GRACE: Duration = Duration::from_millis(50);
+            let terminate = async {
+                let status = Command::new("/bin/kill")
+                    .arg("-TERM")
+                    .arg(pid.to_string())
+                    .kill_on_drop(true)
+                    .status()
+                    .await?;
+                if status.success() {
+                    child.wait().await?;
                 }
+                Ok::<_, std::io::Error>(status.success())
+            };
+            if matches!(timeout(TERM_GRACE, terminate).await, Ok(Ok(true))) {
+                // Even a clean exit after SIGTERM is a timeout.
+                return Ok(None);
             }
         }
         child.kill().await?;
@@ -331,11 +337,23 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn timeout_prevents_late_writes_across_retries() {
-        let marker = std::env::temp_dir().join(format!("late-writes-{}", std::process::id()));
+        check_late_writes("1.5").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_stops_writes_inside_previous_grace_period() {
+        check_late_writes("1.1").await;
+    }
+
+    #[cfg(unix)]
+    async fn check_late_writes(delay: &str) {
+        let marker =
+            std::env::temp_dir().join(format!("late-writes-{delay}-{}", std::process::id()));
         assert!(!marker.exists());
         let handler: Handler = serde_json::from_value(serde_json::json!({
             "command": "/bin/sh",
-            "args": ["-c", "trap '' TERM; sleep 1.5; echo late >> \"$1\"", "handler", marker],
+            "args": ["-c", format!(r#"trap '' TERM; sleep {delay}; echo late >> "$1""#), "handler", marker],
             "timeout": "1s"
         }))
         .unwrap();
