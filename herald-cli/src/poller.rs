@@ -193,19 +193,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn one_permit_allows_successive_completed_cycles() {
-        let mut endpoints = VecDeque::from(["sample"]);
-        let semaphore = Arc::new(Semaphore::new(1));
-
-        for _ in 0..2 {
-            let visited: Vec<_> = poll_cycle(&mut endpoints, &semaphore)
-                .map(|(endpoint, _)| endpoint)
-                .collect();
-            assert_eq!(visited, ["sample"]);
-        }
-    }
-
-    #[test]
     fn busy_endpoints_alternate_even_after_a_saturated_cycle() {
         let mut endpoints = VecDeque::from(["a", "b"]);
         let semaphore = Arc::new(Semaphore::new(1));
@@ -241,11 +228,15 @@ mod tests {
 
     #[test]
     fn empty_queues_are_polled_once_per_cycle() {
-        let mut endpoints = VecDeque::from(["a", "b", "c"]);
-        let semaphore = Arc::new(Semaphore::new(1));
-        let visited: Vec<_> = poll_cycle(&mut endpoints, &semaphore)
-            .map(|(endpoint, _)| endpoint)
-            .collect();
-        assert_eq!(visited, ["a", "b", "c"]);
+        for expected in [vec!["sample"], vec!["a", "b", "c"]] {
+            let mut endpoints = VecDeque::from(expected.clone());
+            let semaphore = Arc::new(Semaphore::new(1));
+            for _ in 0..2 {
+                let visited: Vec<_> = poll_cycle(&mut endpoints, &semaphore)
+                    .map(|(endpoint, _)| endpoint)
+                    .collect();
+                assert_eq!(visited, expected);
+            }
+        }
     }
 }

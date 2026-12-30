@@ -37,14 +37,14 @@ impl TryFrom<RawConfig> for Config {
     type Error = String;
 
     fn try_from(raw: RawConfig) -> Result<Self, Self::Error> {
-        if !(1..=Semaphore::MAX_PERMITS).contains(&raw.max_concurrent) {
-            return Err(format!(
-                "invalid max_concurrent: {} (expected 1 to {})",
-                raw.max_concurrent,
-                Semaphore::MAX_PERMITS
-            ));
-        }
         if raw.connection == ConnectionMode::Poll {
+            if !(1..=Semaphore::MAX_PERMITS).contains(&raw.max_concurrent) {
+                return Err(format!(
+                    "invalid max_concurrent: {} (expected 1 to {})",
+                    raw.max_concurrent,
+                    Semaphore::MAX_PERMITS
+                ));
+            }
             validate_duration(&raw.poll_interval, "poll_interval")?;
         }
         Ok(Self {
@@ -233,6 +233,16 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("max_concurrent"), "{error}");
+        }
+    }
+
+    #[test]
+    fn websocket_ignores_invalid_concurrency_limits() {
+        for value in [0, Semaphore::MAX_PERMITS + 1] {
+            let yaml = format!("{SAMPLE_CONFIG}connection: websocket\nmax_concurrent: {value}");
+            let config: Config = serde_yaml::from_str(&yaml).unwrap();
+            assert_eq!(config.connection, ConnectionMode::Websocket);
+            assert_eq!(config.max_concurrent, value);
         }
     }
 
