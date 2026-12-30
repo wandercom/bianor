@@ -202,6 +202,11 @@ def _once(fd, final, data):
     tmp = ".%s.%s" % (final, secrets.token_hex(4))
     handle = _create(fd, tmp)
     try:
+        created = os.fstat(handle)
+    except OSError:
+        os.close(handle)
+        raise
+    try:
         _write_file(handle, data)
         try:
             os.link(tmp, final, src_dir_fd=fd, dst_dir_fd=fd)
@@ -215,7 +220,12 @@ def _once(fd, final, data):
             except FileExistsError:
                 pass
     finally:
-        os.unlink(tmp, dir_fd=fd)  # only the temporary name we created
+        # Another writer may have replaced the temporary name during the write.
+        try:
+            if os.path.samestat(created, os.lstat(tmp, dir_fd=fd)):
+                os.unlink(tmp, dir_fd=fd)
+        except FileNotFoundError:
+            pass
     try:
         os.fsync(fd)
     except OSError:
