@@ -24,7 +24,7 @@ if mode == 'slow':
         sys.exit(0)
     time.sleep(27)
 else:
-    if mode == 'intermediate' and os.fork():
+    if mode in ('intermediate', 'redirected') and os.fork():
         os.wait()
         time.sleep(5)
         sys.exit(0)
@@ -34,6 +34,10 @@ else:
     os.setsid()
     while os.getppid() == parent:
         time.sleep(.01)
+    if mode == 'redirected':
+        with open(os.devnull, 'w') as sink:
+            os.dup2(sink.fileno(), 1)
+            os.dup2(sink.fileno(), 2)
     lock = (home / 'lock').open('w')
     fcntl.flock(lock, fcntl.LOCK_EX)
     (home / 'ready').touch()
@@ -73,6 +77,9 @@ class Cancellation(WakeCase):
 
     def test_intermediate_orphan(self):
         self.cancel("intermediate")
+
+    def test_redirected_orphan(self):
+        self.cancel("redirected")
 
     def test_timeout(self):
         with patch.dict(os.environ, self.options["env"], clear=True):

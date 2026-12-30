@@ -87,11 +87,12 @@ def stop_detached(root):
     return {pid for _, pid in detached}
 
 
-def output_owner(proc):
+def pipe_owner(proc, reader, writer):
     # A double fork followed by setsid loses both ancestry and session.
     # Match only writers of this invocation's still-open private pipes.
     readers = {os.fstat(stream.fileno()).st_ino for stream in (proc.stdout, proc.stderr)
                if not stream.closed}
+    readers.add(os.fstat(reader).st_ino)
     readers.discard(0)
     if sys.platform == "darwin":
         import ctypes
@@ -101,7 +102,7 @@ def output_owner(proc):
         info = (ctypes.c_uint64 * 23)()
 
         def matches(pid):
-            for fd in (1, 2):
+            for fd in (writer, 1, 2):
                 size = libproc.proc_pidfdinfo(pid, fd, 6, info, ctypes.sizeof(info))
                 if size == ctypes.sizeof(info) and info[21] in readers:
                     return True
@@ -110,7 +111,7 @@ def output_owner(proc):
         pipes = {"pipe:[%d]" % inode for inode in readers}
 
         def matches(pid):
-            for fd in (1, 2):
+            for fd in (writer, 1, 2):
                 try:
                     if os.readlink("/proc/%d/fd/%d" % (pid, fd)) in pipes:
                         return True
@@ -120,10 +121,10 @@ def output_owner(proc):
     return matches
 
 
-def stop_session(proc):
+def stop_session(proc, reader, writer):
     # Keep the leader unreaped to reserve its session ID during cleanup.
     try:
-        matches = output_owner(proc)
+        matches = pipe_owner(proc, reader, writer)
         detached = stop_detached(proc.pid)
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -154,6 +155,7 @@ def stop_session(proc):
 
 
 def run(argv, deadline):
+    reader = writer = None
     proc = None
     cancelled = False
     waiting = False
@@ -170,8 +172,15 @@ def run(argv, deadline):
     try:
         if time.monotonic() >= deadline:
             raise subprocess.TimeoutExpired(argv, TIMEOUT)
-        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, start_new_session=True)
+        # A forked worker can redirect both outputs and leave the session.
+        # Keep a private pipe for identification even after that double fork.
+        reader, writer = os.pipe()
+        try:
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, start_new_session=True,
+                                    pass_fds=(writer,))
+        finally:
+            os.close(writer)
         waiting = True
         if cancelled:
             raise SystemExit(128 + signal.SIGTERM)
@@ -181,7 +190,9 @@ def run(argv, deadline):
         # Keep a second cancellation from interrupting cleanup.
         waiting = False
         if proc is not None and proc.returncode is None:
-            stop_session(proc)
+            stop_session(proc, reader, writer)
+        if reader is not None:
+            os.close(reader)
         signal.signal(signal.SIGTERM, previous)
         if cancelled:
             os.kill(os.getpid(), signal.SIGTERM)
