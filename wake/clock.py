@@ -16,13 +16,26 @@ _RFC3339 = re.compile(
 )
 
 
+class _PreciseTime(datetime):
+    """Keep digits beyond datetime precision for ordering parsed timestamps."""
+    __slots__ = ("tail",)
+
+
+def order_key(moment):
+    """Compare UTC datetimes, breaking ties by their remaining decimal digits."""
+    return moment, getattr(moment, "tail", "")
+
+
 def parse(text):
     """Return the UTC instant of an RFC 3339 string; ``ValueError`` if invalid."""
     m = _RFC3339.fullmatch(text)
     if not m:
         raise ValueError("not an RFC 3339 time: %r" % text)
     year, month, day, hour, minute, second = (int(m.group(i)) for i in range(1, 7))
-    micro = int((m.group(7) or "0")[:6].ljust(6, "0"))
+    fraction = m.group(7) or ""
+    micro = int(fraction[:6].ljust(6, "0"))
+    # With trailing zeroes removed, lexical order matches decimal order.
+    tail = fraction[6:].rstrip("0")
     offset = timedelta(0)
     if m.group(9):
         oh, om = int(m.group(10)), int(m.group(11))
@@ -32,8 +45,12 @@ def parse(text):
         if m.group(9) == "-":
             offset = -offset
     try:
-        local = datetime(year, month, day, hour, minute, second, micro, tzinfo=timezone(offset))
-        return local.astimezone(timezone.utc)
+        cls = _PreciseTime if tail else datetime
+        local = cls(year, month, day, hour, minute, second, micro, tzinfo=timezone(offset))
+        utc = local.astimezone(timezone.utc)
+        if tail:
+            utc.tail = tail
+        return utc
     except (ValueError, OverflowError):
         raise ValueError("not an RFC 3339 time: %r" % text)
 
