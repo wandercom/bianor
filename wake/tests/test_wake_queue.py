@@ -97,3 +97,32 @@ class Queue(WakeCase):
             with self.subTest(args=args, text=text):
                 calls = self.invoke(code, args=args, text=text)
                 self.assertFalse(any("--message" in a for a in calls), calls)
+
+    def test_validation_stderr(self):
+        """A failed diagnostic must not change validation status or invoke codex."""
+        limited = """
+import os, resource, signal, sys
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+os.execv(sys.argv[1], sys.argv[1:])
+"""
+        path = self.options["env"]["PATH"]
+        self.assertEqual(shutil.which("codex", path=path), str(self.program))
+        cases = [(1, ["--thread", "demo"], b"nothing to queue (empty request)"),
+                 (2, [], b"--thread")]
+        for code, args, reason in cases:
+            for blocked in (False, True):
+                with self.subTest(args=args, blocked=blocked):
+                    prefix = [sys.executable, "-c", limited] if blocked else []
+                    with (self.home / "error.log").open("w+b") as log:
+                        p = subprocess.run([*prefix, QUEUE, *args], input=b" ",
+                                           stderr=log, timeout=10, **self.options)
+                        log.seek(0)
+                        diagnostic = log.read()
+                    self.assertFalse((self.home / "calls").exists())
+                    self.assertEqual(p.returncode, code, diagnostic)
+                    if blocked:
+                        self.assertEqual(diagnostic, b"")
+                    else:
+                        self.assertTrue(diagnostic.startswith(b"codex-queue: "), diagnostic)
+                        self.assertIn(reason, diagnostic)

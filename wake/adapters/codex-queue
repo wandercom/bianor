@@ -10,6 +10,7 @@ Returns once ``codex queue`` has; it never waits for the session. Exit 0 exactly
 when that run exited 0; 1 otherwise (reason on stderr); 2 on bad options.
 """
 import argparse
+import os
 import shutil
 import subprocess
 import sys
@@ -18,9 +19,17 @@ import unicodedata
 TIMEOUT = 25
 
 
+def diagnose(message):
+    # Buffered stderr can retry a failed write at shutdown and force exit 120.
+    try:
+        os.write(2, ("codex-queue: %s\n" % message).encode("utf-8", "backslashreplace"))
+    except OSError:
+        pass
+
+
 class Args(argparse.ArgumentParser):
     def error(self, message):
-        sys.stderr.write("codex-queue: %s\n" % message)
+        diagnose(message)
         sys.exit(2)
 
 
@@ -38,31 +47,31 @@ def main():
     try:
         raw = sys.stdin.buffer.read().decode("utf-8")
     except UnicodeDecodeError:
-        sys.stderr.write("codex-queue: stdin is not UTF-8\n")
+        diagnose("stdin is not UTF-8")
         return 1
     text = "".join(c for c in raw if c == "\n" or unicodedata.category(c) != "Cc").rstrip("\n")
     if not text.strip():
-        sys.stderr.write("codex-queue: nothing to queue (empty request)\n")
+        diagnose("nothing to queue (empty request)")
         return 1
     if not shutil.which("codex"):
-        sys.stderr.write("codex-queue: codex is not on PATH\n")
+        diagnose("codex is not on PATH")
         return 1
     try:
         if run(["codex", "queue", "--help"]).returncode != 0:
-            sys.stderr.write("codex-queue: this Codex has no queue command; "
-                             "no message was submitted\n")
+            diagnose("this Codex has no queue command; "
+                     "no message was submitted")
             return 1
         done = run(["codex", "queue", "--thread", opts.thread, "--message", text])
     except subprocess.TimeoutExpired:
-        sys.stderr.write("codex-queue: codex timed out\n")
+        diagnose("codex timed out")
         return 1
     except OSError as exc:
-        sys.stderr.write("codex-queue: cannot run codex: %s\n" % exc)
+        diagnose("cannot run codex: %s" % exc)
         return 1
     if done.returncode != 0:
         err = done.stderr.decode("utf-8", "replace").strip().splitlines()
-        sys.stderr.write("codex-queue: codex queue failed (exit %d): %s\n"
-                         % (done.returncode, err[0] if err else "no output"))
+        diagnose("codex queue failed (exit %d): %s"
+                 % (done.returncode, err[0] if err else "no output"))
         return 1
     return 0
 
