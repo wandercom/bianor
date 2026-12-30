@@ -1,4 +1,4 @@
-"""Check that carry preserves trailing Unicode whitespace in Git names."""
+"""Check that carry uses the exact Git branch name."""
 import json
 import os
 from pathlib import Path
@@ -10,6 +10,12 @@ import unittest
 
 class GitBranchNames(unittest.TestCase):
     def test_carry_pushes_only_to_exact_upstream(self):
+        self.check_upstream("letters\u00a0")
+
+    def test_branch_and_tag_share_name(self):
+        self.check_upstream("手紙", collision=True)
+
+    def check_upstream(self, branch, collision=False):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory).resolve()
             bare = home / "remote.git"
@@ -30,14 +36,16 @@ class GitBranchNames(unittest.TestCase):
                 return run(mail, "git", "rev-parse", "HEAD")
 
             plain = "letters"
-            spaced = "letters\u00a0"
             run(home, "git", "init", "--bare", bare)
             run(home, "git", "clone", bare, mail)
             run(mail, "git", "checkout", "-b", plain)
             initial = commit("seed")
             run(mail, "git", "push", "-u", "origin", plain)
-            run(mail, "git", "checkout", "-b", spaced)
-            run(mail, "git", "push", "-u", "origin", spaced)
+            run(mail, "git", "checkout", "-b", branch)
+            run(mail, "git", "push", "-u", "origin", branch)
+            if collision:
+                run(mail, "git", "tag", branch)
+                run(mail, "git", "branch", "--track", "heads/" + branch, "origin/" + plain)
             tip = commit("local work")
 
             cli = Path(__file__).resolve().parents[1] / "bin" / "bianor-wake"
@@ -47,8 +55,9 @@ class GitBranchNames(unittest.TestCase):
                 result = json.loads(run(home, *wake, "carry", "--mail", mail, "--git"))
                 self.assertIs(result["ok"], True)
                 self.assertEqual(run(bare, "git", "rev-parse", plain), initial)
-                self.assertEqual(run(bare, "git", "rev-parse", spaced), tip)
-                self.assertEqual(run(mail, "git", "symbolic-ref", "--short", "HEAD"), spaced)
+                self.assertEqual(run(bare, "git", "rev-parse", branch), tip)
+                self.assertEqual(run(mail, "git", "symbolic-ref", "HEAD"),
+                                 "refs/heads/" + branch)
                 self.assertEqual(run(mail, "git", "rev-list", "--count", "@{u}..HEAD"), "0")
 
 

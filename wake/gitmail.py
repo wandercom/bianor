@@ -131,10 +131,11 @@ class Git:
             same = False
         if not same:
             raise GitError("pull", "%s is not the top of a Git working copy" % self.top)
-        code, branch = self._run("pull", ["symbolic-ref", "--short", "-q", "HEAD"], None)
+        # With a same-named tag, --short can return heads/<name> instead of <name>.
+        code, ref = self._run("pull", ["symbolic-ref", "-q", "HEAD"], None)
         # Unicode whitespace can be part of a ref. Remove only Git's output delimiter.
-        branch = branch.removesuffix("\n")
-        if code != 0 or not branch:
+        branch = ref.removesuffix("\n").removeprefix("refs/heads/")
+        if code != 0 or not ref.startswith("refs/heads/") or not branch:
             raise GitError("pull", "the working copy is not on a branch")
         found = []
         for key in ("remote", "merge"):
