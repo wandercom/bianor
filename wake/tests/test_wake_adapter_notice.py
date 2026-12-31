@@ -1,5 +1,6 @@
 """Run the wake CLI and both adapters with local recorders for tmux and Codex."""
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -133,14 +134,14 @@ class AdapterNotice(WakeCase):
         self.assertEqual(self.wake("ack", rid, "--bot", "A"),
                          {"ok": False, "reason": "not-addressee", "to": "B"})
 
-    def invoke(self, adapter, *flags, rid=RID, data=BLOCK.encode(), **paths):
+    def invoke(self, adapter, *flags, rid=RID, data=BLOCK.encode(), stderr=subprocess.PIPE, **paths):
         self.calls.write_text("")
         env = dict(self.options["env"], BIANOR_WAKE_BIN=CLI, BIANOR_WAKE_ROOT=str(self.root))
         env.update(paths)
         if rid is not None:
             env["BIANOR_WAKE_REQUEST"] = rid
         return subprocess.run([*adapter, *flags], input=data, env=env, cwd=self.home,
-                              capture_output=True, timeout=10)
+                              stdout=subprocess.PIPE, stderr=stderr, timeout=10)
 
     def test_raw_control_characters_never_reach_either_transport(self):
         for adapter in (TMUX, QUEUE):
@@ -181,6 +182,18 @@ class AdapterNotice(WakeCase):
                     result = self.invoke(adapter, "--notice", rid=rid)
                     self.assertEqual(result.returncode, 1, result.stderr)
                     self.assertIn(b"BIANOR_WAKE_REQUEST", result.stderr)
+                    self.assertEqual(self.calls.read_text(), "")
+
+    def test_invalid_id_with_closed_diagnostic_pipe(self):
+        for adapter in (TMUX, QUEUE):
+            for rid in (None, RID + " extra"):
+                with self.subTest(adapter=adapter, rid=rid):
+                    reader, writer = os.pipe()
+                    with os.fdopen(writer, "wb") as stream:
+                        os.close(reader)  # No reader even for the first diagnostic write.
+                        result = self.invoke(adapter, "--notice", rid=rid, stderr=stream)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stdout, b"")
                     self.assertEqual(self.calls.read_text(), "")
 
     def test_full_request_is_still_the_default_even_with_wake_environment(self):
