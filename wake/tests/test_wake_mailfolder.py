@@ -89,6 +89,27 @@ class MailWrites(unittest.TestCase):
         self.assertTrue(temporary.samefile(final))
         self.assertEqual(final.read_bytes(), self.data)
 
+    def test_fallback_reuses_third_descriptor(self):
+        real_open, real_close = os.open, os.close
+        active = set()
+
+        def limited_open(*args, **kwargs):
+            if len(active) >= 3:
+                raise OSError(errno.EMFILE, "too many open files")
+            handle = real_open(*args, **kwargs)
+            active.add(handle)
+            return handle
+
+        def close(handle):
+            real_close(handle)
+            active.discard(handle)
+
+        unsupported = OSError(errno.ENOTSUP, "hard links unsupported")
+        with patch.object(os, "link", side_effect=unsupported), \
+                patch.object(os, "open", limited_open), patch.object(os, "close", close):
+            self.successful_write()
+        self.assertFalse(active)
+
     def test_restrictive_umask(self):
         previous = os.umask(0o177)
         try:

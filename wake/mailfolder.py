@@ -201,6 +201,7 @@ def _once(fd, final, data):
     except FileNotFoundError:
         pass
     tmp = ".%s.%s" % (final, secrets.token_hex(4))
+    fallback = False
     with _temporary(fd, tmp, data):
         try:
             os.link(tmp, final, src_dir_fd=fd, dst_dir_fd=fd)
@@ -209,11 +210,14 @@ def _once(fd, final, data):
         except OSError as exc:
             if exc.errno not in _NO_HARD_LINKS:
                 raise
-            try:
-                with _new_file(fd, final) as handle:
-                    _write(handle, data)
-            except FileExistsError:
-                pass
+            fallback = True
+    if fallback:
+        # Reuse the temporary file's descriptor slot for the destination.
+        try:
+            with _new_file(fd, final) as handle:
+                _write(handle, data)
+        except FileExistsError:
+            pass
     try:
         os.fsync(fd)
     except OSError:
