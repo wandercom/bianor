@@ -109,7 +109,7 @@ def render(req, bot, now, program, root):
     lines = [
         HEADER,
         "Request: %s" % req["id"],
-        "From: %s" % req["from"],
+        "From: %s" % clean(req["from"]),
         "Subject: %s" % clean(req["subject"]),
         "Acknowledge within: %d seconds" % left,
     ]
