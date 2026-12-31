@@ -106,9 +106,10 @@ impl Config {
             }
         });
 
-        let key_bytes = hex::decode(&key_hex).expect("HERALD_ENCRYPTION_KEY must be valid hex");
         let mut service_encryption_key = [0u8; 32];
-        service_encryption_key.copy_from_slice(&key_bytes[..32]);
+        if hex::decode_to_slice(&key_hex, &mut service_encryption_key).is_err() {
+            panic!("HERALD_ENCRYPTION_KEY must be exactly 32 bytes (64 hex characters)");
+        }
 
         let register_secret = std::env::var("HERALD_REGISTER_SECRET").ok()
             .filter(|s| !s.is_empty());
