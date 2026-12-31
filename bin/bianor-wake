@@ -1,11 +1,78 @@
 #!/usr/bin/env python3
 """Command line entry point for bianor-wake; see docs/WAKE.md."""
+import codecs
+import io
 import os
 import sys
+from contextlib import redirect_stdout
 
 program = os.path.realpath(__file__)
 sys.path.insert(0, os.path.dirname(os.path.dirname(program)))
 
 from wake.cli import main  # noqa: E402
 
-sys.exit(main(program=program))
+
+class _CheckedStdout:
+    def __init__(self, out, *, buffered_encoder):
+        self._text = out
+        self._buffered_encoder = buffered_encoder
+
+    def __getattr__(self, name):
+        return getattr(self._text, name)
+
+    def write(self, text):
+        try:
+            return self._write_line(text)
+        except UnicodeError as exc:
+            # The same codec may also make a diagnostic on stderr impossible.
+            raise BrokenPipeError("cannot encode stdout response") from exc
+
+    def _write_line(self, text):
+        # TextIOWrapper ignores short raw writes. Check only JSON text writes,
+        # since wait handles its own binary retries.
+        raw = self._text.buffer
+        if isinstance(raw, io.BufferedWriter):
+            # Don't leave a blocked line for Python to retry at shutdown.
+            self._text.flush()
+            raw = raw.raw
+        write = raw.write
+
+        def checked_write(data):
+            count = write(data)
+            if count != len(data):
+                raise BrokenPipeError("incomplete stdout write")
+            return count
+
+        # flush() doesn't finalize a buffered encoder such as IDNA. Each write
+        # is a whole JSON line, so encode it in full before sending any bytes.
+        if self._buffered_encoder:
+            checked_write(text.encode(self._text.encoding, self._text.errors))
+            return len(text)
+
+        # Keep stdout's encoder state (including any BOM already written).
+        overridden = "write" in vars(raw)
+        raw.write = checked_write
+        try:
+            count = self._text.write(text)
+            self._text.flush()
+            return count
+        finally:
+            if overridden:
+                raw.write = write
+            else:
+                del raw.write
+
+
+out = sys.stdout
+stream = getattr(out, "buffer", None)
+if isinstance(stream, (io.FileIO, io.BufferedWriter)):
+    encoding = getattr(out, "encoding", None)
+    buffered = encoding and issubclass(codecs.getincrementalencoder(encoding),
+                                      codecs.BufferedIncrementalEncoder)
+    # A duplicate can make stdout nonblocking while a command waits for the
+    # state lock. Check unbuffered writes regardless of the initial flags.
+    if buffered or isinstance(stream, io.FileIO):
+        out = _CheckedStdout(out, buffered_encoder=buffered)
+
+with redirect_stdout(out):
+    sys.exit(main(program=program))
