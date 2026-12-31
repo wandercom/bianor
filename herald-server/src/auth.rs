@@ -92,8 +92,41 @@ pub async fn lookup_account(
     }
 }
 
-/// Claim the name and publish its account together. False means the name was taken.
+fn account_json(customer_id: &str, tier: Tier, created_at: i64) -> String {
+    let tier_str = match tier {
+        Tier::Free => "free",
+        Tier::Standard => "standard",
+        Tier::Pro => "pro",
+        Tier::Enterprise => "enterprise",
+    };
+
+    serde_json::json!({
+        "customer_id": customer_id,
+        "tier": tier_str,
+        "created_at": created_at,
+    })
+    .to_string()
+}
+
+/// Seed just the forward record for tests of accounts created before atomic registration.
+#[cfg(test)]
 pub async fn register_account(
+    conn: &mut redis::aio::MultiplexedConnection,
+    api_key: &str,
+    customer_id: &str,
+    tier: Tier,
+    created_at: i64,
+) -> Result<(), HeraldError> {
+    let _: () = redis::cmd("SET")
+        .arg(format!("apikey:{api_key}"))
+        .arg(account_json(customer_id, tier, created_at))
+        .query_async(conn)
+        .await?;
+    Ok(())
+}
+
+/// Claim the name and publish its account together. False means the name was taken.
+pub async fn claim_account(
     conn: &mut redis::aio::MultiplexedConnection,
     api_key: &str,
     customer_id: &str,
@@ -102,19 +135,6 @@ pub async fn register_account(
     ingest_auth: Option<&str>,
     config: Option<&str>,
 ) -> Result<bool, HeraldError> {
-    let tier_str = match tier {
-        Tier::Free => "free",
-        Tier::Standard => "standard",
-        Tier::Pro => "pro",
-        Tier::Enterprise => "enterprise",
-    };
-
-    let json = serde_json::json!({
-        "customer_id": customer_id,
-        "tier": tier_str,
-        "created_at": created_at,
-    });
-
     let claimed = redis::Script::new(
         r#"
         if not redis.call('SET', KEYS[1], ARGV[1], 'NX') then
@@ -146,7 +166,7 @@ pub async fn register_account(
     .key(format!("ingest_auth:{customer_id}"))
     .key(format!("config:{customer_id}"))
     .arg(api_key)
-    .arg(json.to_string())
+    .arg(account_json(customer_id, tier, created_at))
     .arg(ingest_auth.unwrap_or_default())
     .arg(config.unwrap_or_default())
     .invoke_async(conn)
