@@ -76,12 +76,13 @@ def clean(text, keep_newline=False):
     )
 
 
-# Escape the command delimiter and all line boundaries recognized by str.splitlines().
-_PATH_ESCAPES = re.compile(r"[`\r\n\v\f\x1c-\x1e\x85" + LINE_SEPARATORS + r"]+")
+# Adapters drop controls other than LF. Escape every Cc allowed in a path
+# (all except NUL), along with the command delimiter and Unicode line separators.
+_PATH_ESCAPES = re.compile(r"[`\x01-\x1f\x7f-\x9f" + LINE_SEPARATORS + r"]+")
 
 
 def _quote_path(path):
-    """Keep backticks and line breaks out of the displayed shell command."""
+    """Quote a path for sh so it stays on one line and survives adapter cleanup."""
     if not _PATH_ESCAPES.search(path):
         return shlex.quote(path)
     parts = _PATH_ESCAPES.split(path)
