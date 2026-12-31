@@ -73,6 +73,24 @@ class MailWrites(unittest.TestCase):
         survivor, = self.files()
         self.assertEqual(survivor.read_bytes(), b"other writer")
 
+    def test_replacement_directory_survives(self):
+        def swap():
+            temporary, = self.files()
+            temporary.unlink()
+            temporary.mkdir()
+
+        self.full_disk(swap)
+        survivor, = self.files()
+        self.assertTrue(survivor.is_dir())
+
+    def test_temporary_name_collision_preserves_existing_file(self):
+        collision = self.east / ".sample.json.01234567"
+        collision.write_bytes(b"other writer")
+        with patch.object(mailfolder.secrets, "token_hex", return_value="01234567"):
+            self.assertEqual(mailfolder.write(self.mail, [self.env]), ([], {"east": "unwritable"}))
+        self.assertEqual(self.files(), {collision})
+        self.assertEqual(collision.read_bytes(), b"other writer")
+
     def test_cleanup_error_preserves_publication(self):
         lstat = os.lstat
         final = self.east / "sample.json"
@@ -88,6 +106,31 @@ class MailWrites(unittest.TestCase):
         temporary, = self.files() - {final}
         self.assertTrue(temporary.samefile(final))
         self.assertEqual(final.read_bytes(), self.data)
+
+    def test_fallback_stops_when_temporary_identity_is_unreadable(self):
+        lstat = os.lstat
+
+        def fail_cleanup(name, **kwargs):
+            if str(name).startswith(".sample.json."):
+                raise OSError(errno.EIO, "cleanup stat failed")
+            return lstat(name, **kwargs)
+
+        with patch.object(os, "lstat", fail_cleanup):
+            self.check_failed_fallback()
+
+    def test_fallback_stops_when_temporary_unlink_fails(self):
+        with patch.object(os, "unlink", side_effect=OSError(errno.EIO, "unlink failed")):
+            self.check_failed_fallback()
+
+    def check_failed_fallback(self):
+        unsupported = OSError(errno.ENOTSUP, "hard links unsupported")
+        with patch.object(os, "link", side_effect=unsupported) as link, \
+                patch.object(os, "fstat", wraps=os.fstat) as fstat:
+            self.assertEqual(mailfolder.write(self.mail, [self.env]), ([], {"east": "unwritable"}))
+        self.check_closed(fstat.call_args.args[0])
+        temporary, = self.files()
+        self.assertEqual(temporary.name, link.call_args.args[0])
+        self.assertEqual(temporary.read_bytes(), self.data)
 
     def test_fallback_reuses_third_descriptor(self):
         real_open, real_close = os.open, os.close
@@ -123,6 +166,9 @@ class MailWrites(unittest.TestCase):
             with patch.object(os, "fstat", side_effect=OSError(errno.EIO, "stat failed")) as failed:
                 self.assertEqual(mailfolder.write(self.mail, [self.env]), ([], {"east": "unwritable"}))
             self.assertLessEqual(len(self.files() - before), 1)
-            with self.assertRaises(OSError) as closed:
-                os.fstat(failed.call_args.args[0])
-            self.assertEqual(closed.exception.errno, errno.EBADF)
+            self.check_closed(failed.call_args.args[0])
+
+    def check_closed(self, handle):
+        with self.assertRaises(OSError) as closed:
+            os.fstat(handle)
+        self.assertEqual(closed.exception.errno, errno.EBADF)

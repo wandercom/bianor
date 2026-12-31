@@ -6,7 +6,7 @@ the directories of other nodes. Nothing here changes, renames or removes an
 envelope. All paths are opened relative to an open directory, so a link that
 is swapped in between a check and its use is not followed.
 """
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 import errno
 import os
 import secrets
@@ -202,15 +202,14 @@ def _once(fd, final, data):
         pass
     tmp = ".%s.%s" % (final, secrets.token_hex(4))
     fallback = False
-    with _temporary(fd, tmp, data):
+    with _new_file(fd, tmp) as handle:
+        opened = os.fstat(handle)
         try:
-            os.link(tmp, final, src_dir_fd=fd, dst_dir_fd=fd)
-        except FileExistsError:
-            pass
-        except OSError as exc:
-            if exc.errno not in _NO_HARD_LINKS:
-                raise
-            fallback = True
+            _write(handle, data)
+            fallback = not _try_link(fd, tmp, final)
+        finally:
+            # Keep the inode open through cleanup so it cannot be reused.
+            _remove_temporary(fd, tmp, opened, required=fallback)
     if fallback:
         # Reuse the temporary file's descriptor slot for the destination.
         try:
@@ -224,21 +223,30 @@ def _once(fd, final, data):
         pass  # not every share can sync a directory; the file itself is synced
 
 
-@contextmanager
-def _temporary(fd, name, data):
-    with _new_file(fd, name) as handle:
-        opened = os.fstat(handle)
-        try:
-            _write(handle, data)
-            yield
-        finally:
-            # Keep the inode open through cleanup so it cannot be reused.
+def _try_link(fd, tmp, final):
+    """Return False only when the share needs exclusive creation instead."""
+    try:
+        os.link(tmp, final, src_dir_fd=fd, dst_dir_fd=fd)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        if exc.errno not in _NO_HARD_LINKS:
+            raise
+        return False
+    return True
+
+
+def _remove_temporary(fd, name, opened, *, required):
+    try:
+        current = os.lstat(name, dir_fd=fd)
+        if os.path.samestat(opened, current):
             # A same-user writer can still swap the name between lstat and unlink.
-            # Cleanup cannot undo publication or replace the original write error.
-            with suppress(OSError):
-                current = os.lstat(name, dir_fd=fd)
-                if os.path.samestat(opened, current):
-                    os.unlink(name, dir_fd=fd)
+            os.unlink(name, dir_fd=fd)
+    except OSError:
+        # Preserve a completed publication or the original error. Only the
+        # fallback still needs to publish and must avoid creating a second file.
+        if required:
+            raise
 
 
 @contextmanager
