@@ -151,7 +151,7 @@ def render(req, bot, now, program, root):
     body = clean(body, keep_newline=True)
     if not body.endswith("\n"):
         body += "\n"
-    rid = req["id"]
+    rid = shlex.quote(str(req["id"]))
     prefix, suffix = _command_parts(program, root)
     last = (
         f"To take this request run `{prefix} ack {rid} --bot {bot}{suffix}`; to refuse it run "
