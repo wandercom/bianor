@@ -4,7 +4,9 @@ Oracle for every expected value in the reply-path suites: the task
 `.factory/tasks/wake-command-path.md` and the Validator's interface decisions
 (last line = the old line with each `bianor-wake` replaced by
 `Q(BIN) --root Q(ROOT)`, `Q` being `shlex.quote`; BIN and ROOT exact text for
-canonical paths). Nothing is read from the tool's code.
+canonical paths). A backtick would end the printed command early, so `Q` spells
+a path that holds one through `printf`, as octal 140. Nothing is read from the
+tool's code.
 
 Real tool, driven as a subprocess; no imports from `wake`, no patching.
 The only stand-ins are wake commands (a small recorder program) registered
@@ -55,8 +57,16 @@ def block(rid, bot, root, program=CLI, sender="sender", subject="review", body="
     return "\n".join(lines) + "\n"
 
 
+def quoted(path):
+    """``path`` as one shell word with no backtick in it."""
+    if "`" not in path:
+        return shlex.quote(path)
+    pieces = path.split("`")
+    return '"$(printf \'%s\' %s)"' % ("\\140".join(["%s"] * len(pieces)), shlex.join(pieces))
+
+
 def last_line_for(rid, bot, root, program=CLI):
-    prefix = "%s --root %s" % (shlex.quote(str(program)), shlex.quote(str(root)))
+    prefix = "%s --root %s" % (quoted(str(program)), quoted(str(root)))
     return ("To take this request run `%s ack %s --bot %s`; to refuse it run `%s decline %s "
             "--bot %s --reason TEXT`; when finished run `%s done %s --bot %s --result TEXT`."
             % (prefix, rid, bot, prefix, rid, bot, prefix, rid, bot))
