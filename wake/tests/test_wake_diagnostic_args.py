@@ -131,3 +131,35 @@ class DiagnosticArgs(unittest.TestCase):
                                     {"error": "internal", "message": message})
                     self.check_copy(clone, git, args,
                                     {"error": "git", "step": step, "message": message})
+
+
+class RelatedDiagnosticCopies(unittest.TestCase):
+    def test_replacing_arguments_between_copies(self):
+        pull = GitError("pull", "git pull: exit status 1")
+        push = GitError("push", "git push: exit status 1")
+        pull.details = push.details = {}
+        memo = {}
+        first = copy.deepcopy(pull, memo)
+
+        # A freshly built tuple can reuse the address of the old pull args.
+        pull.args = ()
+        message = "rejected"
+        push.args = (message,)
+        second = copy.deepcopy(push, memo)
+
+        self.assertIs(first.details, second.details)
+        self.assertIsNot(first.details, pull.details)
+        self.assertEqual(first.args, ("git pull: exit status 1",))
+        self.assertEqual(second.args, ("rejected",))
+        self.assertEqual(shown(second), copy.deepcopy(shown(push), memo))
+
+    def test_metadata_shares_immutable_arguments(self):
+        pull = GitError("pull", "failed")
+        push = GitError("push", "rejected")
+        pull.saved = push.saved = push.args
+
+        first, second = copy.deepcopy((pull, push))
+
+        self.assertIs(first.saved, second.saved)
+        self.assertEqual(first.saved, ("rejected",))
+        self.assertEqual(second.args is second.saved, push.args is push.saved)

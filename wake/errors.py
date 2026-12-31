@@ -34,12 +34,12 @@ class GitError(Exception):
         snapshot = type(self)(self.step, "")
         memo[id(self)] = snapshot
         args = self.args
-        args_id = id(args)
-        if args_id not in memo:
-            items = [deepcopy(arg, memo) for arg in args]
-            # A cycle through an argument may already have copied the tuple.
-            memo.setdefault(args_id, tuple(items))
-        snapshot.__setstate__((memo[args_id], deepcopy(self.__dict__, memo)))
+        # Copy deeply nested arguments outside the tuple's extra stack frames.
+        # Let deepcopy handle tuple reuse, cycles and the source tuple's lifetime.
+        if id(args) not in memo:
+            for arg in args:
+                memo[id(arg)] = deepcopy(arg, memo)
+        snapshot.__setstate__((deepcopy(args, memo), deepcopy(self.__dict__, memo)))
         return snapshot
 
     def __setstate__(self, state):
