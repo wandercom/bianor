@@ -175,7 +175,12 @@ elseif redis.call('TTL', legacy) == -1 then
                         else
                             local digest = identities[old_id]
                             local suffix = digest and digest ~= '' and ':id:' .. digest or ':body:' .. fp
-                            redis.call('SET', legacy .. suffix, '1', 'PX', remaining, 'NX')
+                            -- Several accepted bodies can share one delivery ID.
+                            -- Preserve the latest original deadline in any scan order.
+                            local target = legacy .. suffix
+                            if redis.call('PTTL', target) < remaining then
+                                redis.call('SET', target, '1', 'PX', remaining)
+                            end
                             if list == receipts then redis.call('DEL', key) end
                         end
                     end
@@ -838,6 +843,40 @@ mod tests {
         run(&["DEL", "queue:a:in", migrated]);
         let encrypted = crate::crypto::encrypt(&[7; 32], br#"{"webhook-id":"42"}"#).unwrap();
         let envelope = base64::engine::general_purpose::STANDARD.encode(encrypted);
+        // The old writer allowed different bodies with one delivery ID.
+        // An older queued receipt is scanned before a newer in-flight one.
+        let shared = format!("id:{}", crate::crypto::fingerprint(b"webhook-id:42"));
+        for (id, list, age) in [
+            ("early", "queue:a:in", 3500u128),
+            ("late", "inflight:a:in", 60),
+        ] {
+            let meta = format!("meta:{id}");
+            let received = now_nanos() - age * 1_000_000_000;
+            run(&["SADD", "dedup:a:in", id]);
+            run(&[
+                "HSET",
+                &meta,
+                "fingerprint",
+                id,
+                "headers",
+                &envelope,
+                "received_at",
+                &received.to_string(),
+            ]);
+            run(&["EXPIRE", &meta, &(3600 - age).to_string()]);
+            run(&["LPUSH", list, id]);
+        }
+        run(&["SET", "rate:a", "2", "EX", "86400"]);
+        assert_eq!(admit("shared-retry", &shared, "3600"), "duplicate");
+        let marker = format!("dedup:a:in:{shared}");
+        let lifetime = run(&["TTL", &marker]).parse::<i64>().unwrap();
+        assert!(
+            (3500..=3540).contains(&lifetime),
+            "remaining TTL {lifetime}"
+        );
+        assert_eq!(run(&["GET", "rate:a"]), "2");
+        run(&["DEL", "queue:a:in", "inflight:a:in", &marker]);
+
         // Two old writers could both pass SISMEMBER before either ran SADD.
         let other = crate::crypto::encrypt(&[7; 32], br#"{"webhook-id":"43"}"#).unwrap();
         let other = base64::engine::general_purpose::STANDARD.encode(other);
