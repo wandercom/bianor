@@ -55,7 +55,7 @@ def _has_state_shape(data):
             and isinstance(data.get("events"), list))
 
 
-def _request_id_error(requests):
+def _request_error(requests):
     seen = set()
     for req in requests:
         rid = req.get("id") if isinstance(req, dict) else None
@@ -67,6 +67,15 @@ def _request_id_error(requests):
         if rid in seen:
             return "duplicate request id"
         seen.add(rid)
+
+        # The earlier holders share a single "Handed on from:" header line.
+        holders = req.get("holders")
+        if not isinstance(holders, list):
+            continue
+        for holder in holders[:-1]:
+            bot = holder.get("bot") if isinstance(holder, dict) else None
+            if isinstance(bot, str) and bot and bot.splitlines() != [bot]:
+                return "multiline previous holder label"
     return None
 
 
@@ -83,7 +92,7 @@ def peek_node(root):
             data = decoder.decode(handle.read())
     except (OSError, ValueError, RecursionError):
         return None
-    if not _has_state_shape(data) or _request_id_error(data["requests"]):
+    if not _has_state_shape(data) or _request_error(data["requests"]):
         return None
     name = data.get("node")
     return name if is_node(name) else None
@@ -137,7 +146,7 @@ class Store:
         name = data.get("node")
         if name is not None and not is_node(name):
             raise StoreError("%s has an invalid node name" % self._state)
-        error = _request_id_error(data["requests"])
+        error = _request_error(data["requests"])
         if error:
             raise StoreError("%s has a %s" % (self._state, error))
         return data
