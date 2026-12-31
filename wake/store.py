@@ -122,6 +122,14 @@ class Store:
         name = data.get("node")
         if name is not None and not is_node(name):
             raise StoreError("%s has an invalid node name" % self._state)
+        request_ids = set()
+        for req in data["requests"]:
+            rid = req.get("id") if isinstance(req, dict) else None
+            if not isinstance(rid, str):
+                continue
+            if rid in request_ids:
+                raise StoreError("%s has a duplicate request id" % self._state)
+            request_ids.add(rid)
         return data
 
     def _save(self, data):
