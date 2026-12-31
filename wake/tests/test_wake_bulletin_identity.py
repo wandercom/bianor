@@ -90,6 +90,26 @@ class BulletinIdentity(unittest.TestCase):
                         else:
                             self.check_status(rows)
 
+    def test_open_and_completed_requests_cannot_share_an_id(self):
+        opened = (FIRST, *BULLETINS[0])
+        completed = (SECOND, *BULLETINS[1])
+        for rows in ([opened, completed], [completed, opened]):
+            with self.subTest(first_id=rows[0][0]):
+                self.restore(rows, with_events=True)
+                self.assertTrue(commands.ack(self.store, SECOND, "reader")["ok"])
+                self.assertTrue(commands.done(self.store, SECOND, "reader", "Read.")["ok"])
+                self.original = self.path.read_bytes()
+                self.check_status([opened])
+                detail = commands.status(self.store, SECOND)["request"]
+                self.assertEqual(detail["state"], lifecycle.DONE)
+                self.assertEqual((detail["id"], detail["subject"], detail["body"]), completed)
+                self.check_preserved()
+
+                # Restore the completed request and its events under the open ID.
+                self.original = self.original.replace(SECOND.encode(), FIRST.encode())
+                self.path.write_bytes(self.original)
+                self.check_rejected(FIRST)
+
     def test_where_and_peers_on_named_restore(self):
         node = commands.node(self.store, "east")["node"]
         for rid, expected in ((FIRST, None), (SECOND, "east")):
