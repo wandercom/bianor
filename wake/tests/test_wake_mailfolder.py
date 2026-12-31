@@ -1,5 +1,6 @@
 """Temporary mail files belong to the attempt that opened them."""
 import errno
+import io
 import os
 from pathlib import Path
 import stat
@@ -9,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from wake import carry, commands, envelope, mailfolder
+from wake import carry, cli, commands, envelope, mailfolder
 from wake.store import Store
 
 
@@ -91,18 +92,18 @@ if result != ([], {"east": "unwritable"}):
         self.assertEqual(self.files(), set())
         self.successful_write()
 
-    def test_interrupted_sync_cleans_up_and_propagates(self):
+    def interrupted_sync(self):
         with patch.object(os, "fsync", side_effect=KeyboardInterrupt) as sync:
             with self.assertRaises(KeyboardInterrupt):
                 mailfolder.write(self.mail, [self.env])
         self.check_closed(sync.call_args.args[0])
+
+    def test_interrupted_sync_cleans_up_and_propagates(self):
+        self.interrupted_sync()
         self.assertEqual(self.files(), set())
         self.successful_write()
 
-    def test_close_failure_before_publication(self):
-        env = envelope.answer(envelope.ACK, "west", "east", "sample", 1, "Bot",
-                              "2030-01-01T00:00:00Z")
-        final = self.east / (env["id"] + ".json")
+    def delayed_close_error(self):
         close = os.close
 
         def delayed_error(handle):
@@ -111,8 +112,37 @@ if result != ([], {"east": "unwritable"}):
             if is_file:
                 raise OSError(errno.EIO, "delayed write error")
 
-        with patch.object(os, "close", delayed_error), \
-                patch.object(os, "link", wraps=os.link) as link:
+        return patch.object(os, "close", delayed_error)
+
+    def test_interrupted_sync_with_close_error(self):
+        with self.delayed_close_error():
+            self.interrupted_sync()
+        self.assertEqual(self.files(), set())
+
+    def test_interrupted_sync_with_unreadable_temporary_identity(self):
+        lstat = os.lstat
+        for fail_at in (1, 2):
+            with self.subTest(fail_at=fail_at):
+                before = self.files()
+                checks = []
+
+                def fail_lookup(name, **kwargs):
+                    if str(name).startswith(".sample.json."):
+                        checks.append(name)
+                        if len(checks) == fail_at:
+                            raise OSError(errno.EIO, "identity unavailable")
+                    return lstat(name, **kwargs)
+
+                with patch.object(os, "lstat", fail_lookup):
+                    self.interrupted_sync()
+                self.assertEqual(len(checks), fail_at)
+                self.assertEqual(self.files(), before | {self.east / checks[-1]})
+
+    def test_close_failure_before_publication(self):
+        env = envelope.answer(envelope.ACK, "west", "east", "sample", 1, "Bot",
+                              "2030-01-01T00:00:00Z")
+        final = self.east / (env["id"] + ".json")
+        with self.delayed_close_error(), patch.object(os, "link", wraps=os.link) as link:
             self.assertEqual(mailfolder.write(self.mail, [env]), ([], {"east": "unwritable"}))
         link.assert_not_called()
         self.assertEqual(mailfolder.read(self.mail, "east", set()), [])
@@ -295,21 +325,27 @@ if result != ([], {"east": "unwritable"}):
             return lstat(name, **kwargs)
 
         with patch.object(os, "lstat", fail_cleanup):
-            self.check_failed_fallback()
+            self.check_fallback_reports_unwritable()
 
-    def test_fallback_stops_when_temporary_unlink_fails(self):
+    def test_fallback_publishes_when_temporary_unlink_fails(self):
         with patch.object(os, "unlink", side_effect=OSError(errno.EIO, "unlink failed")):
-            self.check_failed_fallback()
+            self.check_fallback_reports_unwritable(published=True)
 
-    def check_failed_fallback(self):
+    def check_fallback_reports_unwritable(self, published=False):
         unsupported = OSError(errno.ENOTSUP, "hard links unsupported")
         with patch.object(os, "link", side_effect=unsupported) as link, \
                 patch.object(os, "fstat", wraps=os.fstat) as fstat:
             self.assertEqual(mailfolder.write(self.mail, [self.env]), ([], {"east": "unwritable"}))
         self.check_closed(fstat.call_args.args[0])
-        temporary, = self.files()
+        final = self.east / "sample.json"
+        files = self.files()
+        temporary, = files - {final}
         self.assertEqual(temporary.name, link.call_args.args[0])
         self.assertEqual(temporary.read_bytes(), self.data)
+        self.assertEqual(final in files, published)
+        if published:
+            self.assertEqual(final.read_bytes(), self.data)
+            self.assertFalse(temporary.samefile(final))
 
     def test_fallback_reuses_third_descriptor(self):
         real_open, real_close = os.open, os.close
@@ -377,6 +413,9 @@ if result != ([], {"east": "unwritable"}):
     def test_fallback_with_busy_temporary_file(self):
         self.check_fallback_with_failed_deletion(errno.ENOTSUP, errno.EBUSY)
 
+    def test_fallback_when_unlink_reports_io_error(self):
+        self.check_fallback_with_failed_deletion(errno.ENOTSUP, errno.EIO)
+
     def check_fallback_with_failed_deletion(self, link_errno, unlink_errno):
         store, key = self.pending_request()
         final = self.east / (key + ".json")
@@ -430,5 +469,35 @@ if result != ([], {"east": "unwritable"}):
 
         with patch.object(os, "lstat", deny_recheck), \
                 patch.object(os, "unlink", wraps=os.unlink) as unlink:
-            self.check_failed_fallback()
+            self.check_fallback_reports_unwritable()
         unlink.assert_not_called()
+
+    def test_unlink_error_preserves_interrupt_during_sync(self):
+        store, key = self.pending_request()
+        commands.peer(store, "north", True)
+        sent = commands.send(store, "Sender", ["Bot@north"], "Review", "Second", 600, None)
+        north_key = envelope.name("west", sent["request"], 1, envelope.REQUEST)
+        prefix = "." + key + ".json."
+        fsync, unlink = os.fsync, os.unlink
+
+        def interrupt_east(handle):
+            if any(os.path.samestat(os.fstat(handle), path.lstat())
+                   for path in self.east.glob(prefix + "*")):
+                raise KeyboardInterrupt
+            fsync(handle)
+
+        def fail_cleanup(name, **kwargs):
+            if str(name).startswith(prefix):
+                raise OSError(errno.EIO, "unlink failed")
+            return unlink(name, **kwargs)
+
+        with patch.object(os, "fsync", interrupt_east), \
+                patch.object(os, "unlink", fail_cleanup), \
+                patch.object(sys, "stdout", io.StringIO()) as out:
+            code = cli.main(["--root", store.root, "carry", "--mail", str(self.mail)])
+        self.assertEqual(code, 130)
+        self.assertEqual(out.getvalue(), "")
+        self.assertFalse((self.mail / "north").exists())
+        temporary, = self.files()
+        self.assertTrue(temporary.name.startswith(prefix))
+        self.assertCountEqual(carry.once(store, self.mail, False)["written"], [key, north_key])

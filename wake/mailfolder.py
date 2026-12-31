@@ -6,7 +6,7 @@ the directories of other nodes. Nothing here changes, renames or removes an
 envelope. All paths are opened relative to an open directory, so a link that
 is swapped in between a check and its use is not followed.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import errno
 import os
 import secrets
@@ -16,9 +16,7 @@ from . import envelope
 from .errors import MailError
 
 _DIR = os.O_RDONLY | os.O_DIRECTORY
-_UNSUPPORTED = (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS)
-_NO_HARD_LINKS = _UNSUPPORTED + (errno.EPERM,)
-_DEFERRED_UNLINK_ERRORS = _UNSUPPORTED + (errno.EBUSY, errno.EACCES, errno.EPERM)
+_NO_HARD_LINKS = (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS)
 
 
 def path(env):
@@ -240,32 +238,40 @@ def _publish_by_link(fd, final, data):
     """Return (published, unlink_error) so fallback can run before reporting cleanup errors."""
     name = ".%s.%s" % (final, secrets.token_hex(4))
     ours = False
-    unlink_error = None
     try:
         with _new_file(fd, name) as handle:
             opened = os.fstat(handle)
             try:
                 _write(handle, data)
             except BaseException:
-                # Even on interruption, check while the handle prevents inode reuse.
-                ours = os.path.samestat(opened, os.lstat(name, dir_fd=fd))
+                # Check while the handle prevents inode reuse. If this fails,
+                # leave the name alone and propagate the original failure.
+                with suppress(OSError):
+                    ours = os.path.samestat(opened, os.lstat(name, dir_fd=fd))
                 raise
             ours = True
         # A share can report a delayed write error on close.
         published = _try_link(fd, name, final, opened)
-    finally:
-        # Some shares require close before unlink. Check for a swap during close or link.
-        if ours and os.path.samestat(opened, os.lstat(name, dir_fd=fd)):
-            try:
-                # A same-user writer can still swap the name between this lstat and unlink.
-                os.unlink(name, dir_fd=fd)
-            except OSError as exc:
-                # A share may allow exclusive creation even if it refuses
-                # deletion or does not implement it. I/O errors still abort.
-                if exc.errno not in _DEFERRED_UNLINK_ERRORS:
-                    raise
-                unlink_error = exc
-    return published, unlink_error
+    except BaseException:
+        # Cleanup must not turn an interrupt into an ordinary unwritable node.
+        if ours:
+            with suppress(OSError):
+                _remove_temporary(fd, name, opened)
+        raise
+    return published, _remove_temporary(fd, name, opened)
+
+
+def _remove_temporary(fd, name, opened):
+    """Raise on an unreadable identity. Return any unlink error for reporting after fallback."""
+    # Some shares require close before unlink. Check for a swap during close or link.
+    if os.path.samestat(opened, os.lstat(name, dir_fd=fd)):
+        try:
+            # A same-user writer can still swap the name between this lstat and unlink.
+            os.unlink(name, dir_fd=fd)
+        except OSError as exc:
+            # Even after an unlink error the share may allow exclusive creation.
+            return exc
+    return None
 
 
 @contextmanager
@@ -273,7 +279,11 @@ def _new_file(fd, name):
     handle = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=fd)
     try:
         yield handle
-    finally:
+    except BaseException:
+        with suppress(OSError):
+            os.close(handle)
+        raise
+    else:
         os.close(handle)
 
 
