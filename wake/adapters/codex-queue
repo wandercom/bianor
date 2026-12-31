@@ -41,7 +41,7 @@ def diagnose(message):
 
 class Args(argparse.ArgumentParser):
     def error(self, message):
-        diagnose(message)
+        diagnose(" ".join(message.splitlines()))
         sys.exit(2)
 
 
