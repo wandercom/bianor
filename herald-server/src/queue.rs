@@ -139,6 +139,7 @@ return redis.call('GET', KEYS[1])
 const ENQUEUE: &str = r#"
 local marker, rate, queue, meta, legacy = unpack(KEYS)
 local ttl, daily, capacity, channel, id = unpack(ARGV, 1, 5)
+local day = 86400
 ttl = tonumber(ttl)
 local first_field = 6
 local identities = {}
@@ -154,9 +155,26 @@ elseif redis.call('TTL', legacy) == -1 then
     local pending = {}
     local scope = string.sub(legacy, #'dedup:' + 1)
     local receipts = 'receipts:' .. scope
+    local lists = {queue, 'inflight:' .. scope, 'dead:' .. scope, receipts}
     local time = redis.call('TIME')
     local now = time[1] * 1000 + math.floor(time[2] / 1000)
-    for _, list in ipairs({queue, 'inflight:' .. scope, 'dead:' .. scope, receipts}) do
+    -- A pre-upgrade ACK deleted the timestamp. Only a lone fingerprint with
+    -- no remaining list entries can use the endpoint's idle time as an age
+    -- estimate. Read it before touching the set. The daily counter only
+    -- corroborates the access, allowing for IDLETIME's one-second precision.
+    if redis.call('EXISTS', unpack(lists)) == 0 then
+        local idle = redis.pcall('OBJECT', 'IDLETIME', legacy)
+        local window_left_ms = redis.call('PTTL', rate)
+        if type(idle) == 'number' and idle < ttl and window_left_ms > 0
+            and idle <= day - window_left_ms / 1000 + 1
+            and redis.call('SCARD', legacy) == 1 then
+            local fp = redis.call('SRANDMEMBER', legacy)
+            -- Round back to the start of the observed second.
+            local remaining = (ttl - idle) * 1000 - now % 1000
+            redis.call('SET', legacy .. ':body:' .. fp, '1', 'PX', remaining, 'NX')
+        end
+    end
+    for _, list in ipairs(lists) do
         for offset = 0, redis.call('LLEN', list) - 1, 256 do
             for _, old_id in ipairs(redis.call('LRANGE', list, offset, offset + 255)) do
                 local key = (list == receipts and 'receipt:' or 'meta:') .. old_id
@@ -189,7 +207,7 @@ elseif redis.call('TTL', legacy) == -1 then
         end
     end
     if next(pending) then return 'migration:' .. cjson.encode(pending) end
-    -- Discard the set together, including hashes without dated receipts.
+    -- Do not retain the set or renew unaccounted fingerprints.
     redis.call('UNLINK', legacy)
     redis.call('UNLINK', receipts)
 end
@@ -215,7 +233,7 @@ if ttl == 0 then
 else
     redis.call('SET', marker, '1', 'EX', ttl)
 end
-if redis.call('INCR', rate) == 1 then redis.call('EXPIRE', rate, 86400) end
+if redis.call('INCR', rate) == 1 then redis.call('EXPIRE', rate, day) end
 redis.call('PUBLISH', channel, id)
 return 'queued'
 "#;
@@ -620,38 +638,185 @@ pub fn nanos_to_seconds(nanos: u128) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use std::process::{Child, Command};
 
-    #[test]
-    fn admission_respects_retention_and_legacy_fingerprints() {
-        use std::process::{Child, Command};
+    struct Server {
+        child: Child,
+        dir: PathBuf,
+    }
 
-        struct Server(Child);
-        impl Drop for Server {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let socket = self.dir.join("r.sock");
+            if socket.exists() {
+                std::fs::remove_file(socket).unwrap();
             }
+            std::fs::remove_dir(&self.dir).unwrap();
         }
+    }
 
+    impl Server {
+        async fn connection(&self) -> redis::aio::MultiplexedConnection {
+            let socket = self.dir.join("r.sock");
+            let client = redis::Client::open(format!("redis+unix://{}", socket.display())).unwrap();
+            client.get_multiplexed_async_connection().await.unwrap()
+        }
+    }
+
+    fn start_server() -> Server {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
         let socket = dir.join("r.sock");
-        let _server = Server(
-            Command::new("redis-server")
-                .current_dir(&dir)
-                .args(["--port", "0", "--save", "", "--unixsocket", "r.sock"])
-                .spawn()
-                .unwrap(),
-        );
+        let child = Command::new("redis-server")
+            .current_dir(&dir)
+            .args(["--port", "0", "--save", "", "--unixsocket", "r.sock"])
+            .spawn()
+            .unwrap();
+        let server = Server { child, dir };
         for _ in 0..200 {
             if socket.exists() {
-                break;
+                return server;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        panic!("Redis socket did not appear");
+    }
+
+    async fn submit_yes(
+        conn: &redis::aio::MultiplexedConnection,
+        message_id: &str,
+        delivery: Option<&str>,
+    ) -> bool {
+        let limits = crate::config::Tier::Free.limits();
+        let msg = Message {
+            message_id: message_id.into(),
+            fingerprint: crate::crypto::fingerprint(b"yes"),
+            endpoint: "inbox".into(),
+            headers: None,
+            body: b"yes".to_vec(),
+            encryption: "none".into(),
+            key_version: None,
+            received_at: now_nanos(),
+            deliver_count: 0,
+        };
+        enqueue(
+            &mut conn.clone(),
+            "demo",
+            &msg,
+            delivery,
+            0,
+            &[7; 32],
+            limits.retention.as_secs(),
+            &limits,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn retry_after_pre_upgrade_ack_does_not_queue_or_charge_again() {
+        let server = start_server();
+        let mut conn = server.connection().await;
+        let limits = crate::config::Tier::Free.limits();
+        let fp = crate::crypto::fingerprint(b"yes");
+        let marker = dedup_key("demo", "inbox", &fp, None);
+        // The previous ACK removed the inflight entry, visibility and metadata.
+        // Only the original charge and endpoint fingerprint survived.
+        assert!(
+            check_rate_limit(&mut conn, "demo", limits.max_messages_per_day)
+                .await
+                .unwrap()
+        );
+        let _: () = conn.sadd("dedup:demo:inbox", &fp).await.unwrap();
+        let (left, right) = tokio::join!(
+            submit_yes(&conn, "left", None),
+            submit_yes(&conn, "right", None)
+        );
+        assert_eq!((left, right), (false, false));
+        assert_eq!(depth(&mut conn, "demo", "inbox").await.unwrap(), 0);
+        assert_eq!(conn.get::<_, u64>("rate:demo").await.unwrap(), 1);
+        assert!(!conn.exists::<_, bool>("meta:left").await.unwrap());
+        assert!(!conn.exists::<_, bool>("meta:right").await.unwrap());
+        assert!(!conn.exists::<_, bool>("dedup:demo:inbox").await.unwrap());
+        let remaining = conn.pttl::<_, u64>(&marker).await.unwrap();
+        assert!((1..=limits.retention.as_secs() * 1000).contains(&remaining));
+        // Make any renewal observable even if both requests run in one millisecond.
+        let _: () = conn.expire(&marker, 60).await.unwrap();
+        assert!(!submit_yes(&conn, "retry", None).await);
+        let after_retry = conn.pttl::<_, u64>(&marker).await.unwrap();
+        assert!((1..=60_000).contains(&after_retry));
+        assert!(after_retry <= remaining);
+        let digest = crate::crypto::fingerprint(b"webhook-id:new");
+        assert!(submit_yes(&conn, "distinct", Some(&digest)).await);
+        assert_eq!(conn.get::<_, u64>("rate:demo").await.unwrap(), 2);
+        let _: () = conn.expire(&marker, 0).await.unwrap();
+        assert!(submit_yes(&conn, "fresh", None).await);
+        assert!(!submit_yes(&conn, "fresh-retry", None).await);
+        assert_eq!(conn.get::<_, u64>("rate:demo").await.unwrap(), 3);
+    }
+
+    // Give the legacy set a known idle time without sleeping for days.
+    async fn restore_legacy_body(conn: &mut redis::aio::MultiplexedConnection, age: u64) {
+        let legacy = "dedup:demo:inbox";
+        let _: () = conn
+            .sadd(legacy, crate::crypto::fingerprint(b"yes"))
+            .await
+            .unwrap();
+        let data: Vec<u8> = redis::cmd("DUMP")
+            .arg(legacy)
+            .query_async(conn)
+            .await
+            .unwrap();
+        redis::cmd("RESTORE")
+            .arg(legacy)
+            .arg(0)
+            .arg(data)
+            .arg("REPLACE")
+            .arg("IDLETIME")
+            .arg(age)
+            .query_async::<()>(conn)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn another_delivery_migrates_the_ack_with_only_its_remaining_lifetime() {
+        let server = start_server();
+        let mut conn = server.connection().await;
+        let retention = crate::config::Tier::Free.limits().retention.as_secs();
+        let marker = dedup_key("demo", "inbox", &crate::crypto::fingerprint(b"yes"), None);
+        // The account's first charge predates this endpoint's delivery by an hour.
+        let _: () = conn.set_ex("rate:demo", 2, 86400 - 7200).await.unwrap();
+        restore_legacy_body(&mut conn, 3600).await;
+        let other = crate::crypto::fingerprint(b"webhook-id:other");
+        assert!(submit_yes(&conn, "other", Some(&other)).await);
+        assert!(!submit_yes(&conn, "delayed", None).await);
+        let remaining = conn.ttl::<_, u64>(&marker).await.unwrap();
+        assert!((retention - 3602..=retention - 3600).contains(&remaining));
+        assert_eq!(conn.get::<_, u64>("rate:demo").await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn unrelated_charge_cannot_revive_an_expired_legacy_body() {
+        let server = start_server();
+        let mut conn = server.connection().await;
+        let retention = crate::config::Tier::Free.limits().retention.as_secs();
+        let _: () = conn.set_ex("rate:demo", 1, 86400).await.unwrap();
+        restore_legacy_body(&mut conn, retention + 1).await;
+        assert!(submit_yes(&conn, "after-expiry", None).await);
+        assert!(!submit_yes(&conn, "after-expiry-copy", None).await);
+        assert_eq!(conn.get::<_, u64>("rate:demo").await.unwrap(), 2);
+    }
+
+    #[test]
+    fn admission_respects_retention_and_legacy_fingerprints() {
+        let server = start_server();
         let run = |args: &[&str]| {
             let output = Command::new("redis-cli")
-                .current_dir(&dir)
+                .current_dir(&server.dir)
                 .args(["-s", "r.sock", "--raw"])
                 .args(args)
                 .output()
@@ -1142,9 +1307,6 @@ mod tests {
             assert_eq!(run(&["EXISTS", "visibility:old", "meta:retry"]), "0");
             assert_eq!(run(&["GET", "rate:a"]), "1");
         }
-        drop(_server);
-        std::fs::remove_file(socket).unwrap();
-        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
