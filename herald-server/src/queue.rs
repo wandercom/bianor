@@ -5,6 +5,7 @@ use base64::Engine as _;
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 
+use crate::auth::CustomerConfig;
 use crate::config::TierLimits;
 use crate::error::HeraldError;
 
@@ -114,29 +115,115 @@ pub async fn depth(
     Ok(depth)
 }
 
-// Read before authentication so a slow handler observes every intervening
-// zero-retention commit, independently of the clocks on either machine.
-pub async fn admission_sequence(
-    conn: &mut redis::aio::MultiplexedConnection,
-) -> Result<u64, HeraldError> {
-    let sequence: Option<u64> = conn.get("admission:sequence").await?;
-    Ok(sequence.unwrap_or_default())
+// Join a zero-day admission on the first Redis round trip, before waiting for
+// authentication. A late contender already holds the consumed token, so there
+// is no need to remember which identities committed after it started.
+const BEGIN_ADMISSION: &str = r#"
+local config = redis.call('GET', KEYS[2]) or '{}'
+if cjson.decode(config).retention_days ~= 0 then return {config, false} end
+redis.call('HSETNX', KEYS[1], 'token', ARGV[1])
+redis.call('HINCRBY', KEYS[1], 'active', 1)
+-- Only a cancelled handler or disconnected client needs the safety timeout.
+redis.call('EXPIRE', KEYS[1], 60)
+return {config, redis.call('HGET', KEYS[1], 'token')}
+"#;
+
+/// One configuration snapshot determines both the queue TTL and whether
+/// overlapping requests need a transient zero-retention token.
+pub(crate) struct Admission {
+    pub(crate) config: CustomerConfig,
+    key: String,
+    token: Option<String>,
 }
 
-// Overlapping zero-retention requests share a unique token until one commits.
-// Expiration only cleans up abandoned attempts. No token survives admission.
-const BEGIN_ADMISSION: &str = r#"
--- A handler may have been awaiting authentication when the previous
--- generation committed. Never give that handler a fresh token.
-local committed = redis.call('GET', KEYS[1] .. ':sequence')
-if committed and tonumber(ARGV[2]) < tonumber(committed) then return '' end
-redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', 86400)
-return redis.call('GET', KEYS[1])
+impl Admission {
+    // A failed request must not cancel another contender, including one from
+    // a later generation that began after this one's token was consumed.
+    pub(crate) async fn cancel(
+        &self,
+        conn: &mut redis::aio::MultiplexedConnection,
+    ) -> Result<(), HeraldError> {
+        let Some(token) = &self.token else {
+            return Ok(());
+        };
+        const CANCEL: &str = r#"
+if redis.call('HGET', KEYS[1], 'token') == ARGV[1] then
+    if redis.call('HINCRBY', KEYS[1], 'active', -1) == 0 then
+        redis.call('DEL', KEYS[1])
+    end
+end
+return 1
 "#;
+        redis::cmd("EVAL")
+            .arg(CANCEL)
+            .arg(1)
+            .arg(&self.key)
+            .arg(token)
+            .query_async::<()>(conn)
+            .await?;
+        Ok(())
+    }
+}
+
+pub(crate) async fn begin_admission(
+    conn: &mut redis::aio::MultiplexedConnection,
+    customer_id: &str,
+    endpoint: &str,
+    fingerprint: &str,
+    delivery: Option<&str>,
+) -> Result<Admission, HeraldError> {
+    let marker = dedup_key(customer_id, endpoint, fingerprint, delivery);
+    let key = format!("{marker}:pending");
+    let (config, token): (String, Option<String>) = redis::cmd("EVAL")
+        .arg(BEGIN_ADMISSION)
+        .arg(2)
+        .arg(&key)
+        .arg(format!("config:{customer_id}"))
+        .arg(uuid::Uuid::new_v4().to_string())
+        .query_async(conn)
+        .await?;
+    let config = serde_json::from_str(&config)
+        .map_err(|e| HeraldError::Internal(format!("deserialize config: {e}")))?;
+    Ok(Admission { config, key, token })
+}
+
+// Any of these operations can be the last to see a legacy message before
+// an older worker ACKs it. Include the same receipt logic in each atomic
+// script. The original expiry bounds even an interrupted migration.
+macro_rules! with_legacy_receipts {
+    ($body:literal) => {
+        concat!(
+            r#"
+local function save_receipt(legacy, id, fp, received, headers, remaining)
+    local receipt = 'receipt:' .. id
+    if redis.call('EXISTS', receipt) == 1 then return end
+    local list = 'receipts:' .. string.sub(legacy, #'dedup:' + 1)
+    redis.call('HSET', receipt, 'fingerprint', fp, 'headers', headers or '')
+    if received then redis.call('HSET', receipt, 'received_at', received) end
+    redis.call('PEXPIRE', receipt, remaining)
+    redis.call('LPUSH', list, id)
+    if redis.call('PTTL', list) < remaining then redis.call('PEXPIRE', list, remaining) end
+end
+
+local function preserve_legacy(legacy, id, meta)
+    if redis.call('TTL', legacy) ~= -1 then return end
+    local remaining = redis.call('PTTL', meta)
+    if remaining <= 0 then return end
+    local fp, received, headers = unpack(redis.call('HMGET', meta, 'fingerprint', 'received_at', 'headers'))
+    if fp and received and redis.call('SISMEMBER', legacy, fp) == 1 then
+        save_receipt(legacy, id, fp, received, headers, remaining)
+    end
+end
+"#,
+            $body
+        )
+    };
+}
 
 // Redis runs the entire admission decision without interleaving other requests.
 // A retry neither refreshes the marker nor consumes another daily slot.
-const ENQUEUE: &str = r#"
+const ENQUEUE: &str = with_legacy_receipts!(
+    r#"
 local marker, rate, queue, meta, legacy = unpack(KEYS)
 local ttl, daily, capacity, channel, id = unpack(ARGV, 1, 5)
 local day = 86400
@@ -158,50 +245,66 @@ elseif redis.call('TTL', legacy) == -1 then
     local lists = {queue, 'inflight:' .. scope, 'dead:' .. scope, receipts}
     local time = redis.call('TIME')
     local now = time[1] * 1000 + math.floor(time[2] / 1000)
-    -- A pre-upgrade ACK deleted the timestamp. Only a lone fingerprint with
-    -- no remaining list entries can use the endpoint's idle time as an age
-    -- estimate. Read it before touching the set. The daily counter only
-    -- corroborates the access, allowing for IDLETIME's one-second precision.
-    if redis.call('EXISTS', unpack(lists)) == 0 then
-        local idle = redis.pcall('OBJECT', 'IDLETIME', legacy)
-        local window_left_ms = redis.call('PTTL', rate)
-        if type(idle) == 'number' and idle < ttl and window_left_ms > 0
-            and idle <= day - window_left_ms / 1000 + 1
-            and redis.call('SCARD', legacy) == 1 then
-            local fp = redis.call('SRANDMEMBER', legacy)
-            -- Round back to the start of the observed second.
-            local remaining = (ttl - idle) * 1000 - now % 1000
-            redis.call('SET', legacy .. ':body:' .. fp, '1', 'PX', remaining, 'NX')
+    -- Old ACKs erased the headers and timestamp. If the surviving charges
+    -- could cover all members, protect the remainder of that window only.
+    -- A read resets IDLETIME, so it can veto a stale set but never date it.
+    local idle = redis.pcall('OBJECT', 'IDLETIME', legacy)
+    local window_left_ms = redis.call('PTTL', rate)
+    local elapsed_ms = day * 1000 - window_left_ms
+    local body_window = math.min(window_left_ms, ttl * 1000 - elapsed_ms)
+    local members = redis.call('SCARD', legacy)
+    local undated = body_window > 0 and type(idle) == 'number' and idle < ttl
+        and idle * 1000 <= elapsed_ms + 1000
+        and members <= tonumber(redis.call('GET', rate) or '0')
+    local dated, dated_count = {}, 0
+    local function migrate(list, old_id)
+        local key = (list == receipts and 'receipt:' or 'meta:') .. old_id
+        local fp, received, headers = unpack(redis.call('HMGET', key, 'fingerprint', 'received_at', 'headers'))
+        -- A dangling queue entry may explain an expired set member. Without
+        -- its fingerprint we cannot distinguish it from an ACK.
+        if not fp then undated = false; return end
+        if redis.call('SISMEMBER', legacy, fp) == 0 then return end
+        if undated and not dated[fp] then
+            dated[fp] = true
+            dated_count = dated_count + 1
         end
+        local remaining = math.min(redis.call('PTTL', key), ttl * 1000)
+        if received then
+            local deadline = math.floor(tonumber(received) / 1000000) + ttl * 1000
+            remaining = math.min(remaining, deadline - now)
+        end
+        if remaining <= 0 then return end
+
+        -- Only the application can decrypt legacy headers. A consumer may
+        -- delete meta before it returns, so retain the observed deadline.
+        local digest = identities[old_id]
+        if headers and headers ~= '' and not digest then
+            pending[old_id] = headers
+            if list ~= receipts then save_receipt(legacy, old_id, fp, received, headers, remaining) end
+            return
+        end
+        -- Several accepted bodies can share one delivery ID. Preserve the
+        -- latest original deadline regardless of queue or scan order.
+        local suffix = digest and digest ~= '' and ':id:' .. digest or ':body:' .. fp
+        local target = legacy .. suffix
+        if redis.call('PTTL', target) < remaining then
+            redis.call('SET', target, '1', 'PX', remaining)
+        end
+        if list == receipts then redis.call('DEL', key) end
     end
     for _, list in ipairs(lists) do
         for offset = 0, redis.call('LLEN', list) - 1, 256 do
             for _, old_id in ipairs(redis.call('LRANGE', list, offset, offset + 255)) do
-                local key = (list == receipts and 'receipt:' or 'meta:') .. old_id
-                local fp, received, headers = unpack(redis.call('HMGET', key, 'fingerprint', 'received_at', 'headers'))
-                if fp and redis.call('SISMEMBER', legacy, fp) == 1 then
-                    local remaining = math.min(redis.call('PTTL', key), ttl * 1000)
-                    if received then
-                        local deadline = math.floor(tonumber(received) / 1000000) + ttl * 1000
-                        remaining = math.min(remaining, deadline - now)
-                    end
-                    if remaining > 0 then
-                        -- Only the application can decrypt legacy headers. Recheck
-                        -- membership and remaining life when it returns the digest.
-                        if headers and headers ~= '' and not identities[old_id] then
-                            pending[old_id] = headers
-                        else
-                            local digest = identities[old_id]
-                            local suffix = digest and digest ~= '' and ':id:' .. digest or ':body:' .. fp
-                            -- Several accepted bodies can share one delivery ID.
-                            -- Preserve the latest original deadline in any scan order.
-                            local target = legacy .. suffix
-                            if redis.call('PTTL', target) < remaining then
-                                redis.call('SET', target, '1', 'PX', remaining)
-                            end
-                            if list == receipts then redis.call('DEL', key) end
-                        end
-                    end
+                migrate(list, old_id)
+            end
+        end
+    end
+    if undated and dated_count < members and not next(pending) then
+        -- Never give a dated or ID-bearing receipt an extra body marker.
+        for offset = 1, members, 256 do
+            for _, fp in ipairs(redis.call('SPOP', legacy, 256)) do
+                if not dated[fp] then
+                    redis.call('SET', legacy .. ':body:' .. fp, '1', 'PX', body_window, 'NX')
                 end
             end
         end
@@ -215,7 +318,7 @@ if ttl == 0 then
     first_field = 7
     -- Only the current group of contenders can commit. A consumed token
     -- stays invalid even if a later group has already come and gone.
-    if redis.call('GET', marker .. ':generation') ~= ARGV[6] then return 'duplicate' end
+    if redis.call('HGET', marker .. ':pending', 'token') ~= ARGV[6] then return 'duplicate' end
 else
     if redis.call('EXISTS', marker) == 1 then return 'duplicate' end
 end
@@ -227,28 +330,33 @@ redis.call('HSET', meta, unpack(ARGV, first_field))
 redis.call('EXPIRE', meta, math.max(1, ttl))
 redis.call('LPUSH', queue, id)
 if ttl == 0 then
-    local sequence = redis.call('INCR', 'admission:sequence')
-    redis.call('SET', marker .. ':generation:sequence', sequence, 'EX', 86400)
-    redis.call('DEL', marker .. ':generation')
+    redis.call('DEL', marker, marker .. ':pending')
 else
     redis.call('SET', marker, '1', 'EX', ttl)
 end
 if redis.call('INCR', rate) == 1 then redis.call('EXPIRE', rate, day) end
 redis.call('PUBLISH', channel, id)
 return 'queued'
-"#;
+"#
+);
 
-fn migration_reply(result: &str, key: &[u8; 32]) -> Result<Option<String>, HeraldError> {
+fn migration_reply(
+    result: &str,
+    key: &[u8; 32],
+    identities: &mut HashMap<String, String>,
+) -> Result<Option<String>, HeraldError> {
     let Some(json) = result.strip_prefix("migration:") else {
         return Ok(None);
     };
-    let mut receipts: HashMap<String, String> =
+    let receipts: HashMap<String, String> =
         serde_json::from_str(json).map_err(|e| HeraldError::Internal(e.to_string()))?;
-    for envelope in receipts.values_mut() {
-        *envelope =
-            crate::routes::ingest::legacy_delivery_digest(key, envelope).unwrap_or_default();
+    // An old writer can append more receipts while we decrypt this batch.
+    // The next scan still includes the messages from every previous batch.
+    for (id, envelope) in receipts {
+        let digest = crate::routes::ingest::legacy_delivery_digest(key, &envelope);
+        identities.insert(id, digest.unwrap_or_default());
     }
-    serde_json::to_string(&receipts)
+    serde_json::to_string(identities)
         .map(Some)
         .map_err(|e| HeraldError::Internal(e.to_string()))
 }
@@ -259,9 +367,8 @@ pub async fn enqueue(
     customer_id: &str,
     msg: &Message,
     delivery: Option<&str>,
-    started: u64,
+    admission: &Admission,
     service_key: &[u8; 32],
-    retention_secs: u64,
     limits: &TierLimits,
 ) -> Result<bool, HeraldError> {
     let dk = dedup_key(customer_id, &msg.endpoint, &msg.fingerprint, delivery);
@@ -285,22 +392,19 @@ pub async fn enqueue(
         ("deliver_count", msg.deliver_count.to_string()),
     ];
 
+    let retention_secs = admission
+        .config
+        .effective_retention_secs(limits.retention.as_secs());
     let generation = if retention_secs == 0 {
-        let token: String = redis::cmd("EVAL")
-            .arg(BEGIN_ADMISSION)
-            .arg(1)
-            .arg(format!("{dk}:generation"))
-            .arg(uuid::Uuid::new_v4().to_string())
-            .arg(started)
-            .query_async(conn)
-            .await?;
-        if token.is_empty() {
-            return Ok(false);
-        }
+        let token = admission
+            .token
+            .as_deref()
+            .ok_or_else(|| HeraldError::Internal("missing admission token".into()))?;
         Some(token)
     } else {
         None
     };
+    let mut identities = HashMap::new();
     let mut migration: Option<String> = None;
     let result = loop {
         let mut cmd = redis::cmd("EVAL");
@@ -316,12 +420,12 @@ pub async fn enqueue(
             .arg(limits.max_queue_depth)
             .arg(&nc)
             .arg(&msg.message_id)
-            .arg(generation.as_deref());
+            .arg(generation);
         if let Some(reply) = &migration {
             cmd.arg("migration").arg(reply);
         }
         let result: String = cmd.arg(&fields).query_async(conn).await?;
-        migration = migration_reply(&result, service_key)?;
+        migration = migration_reply(&result, service_key, &mut identities)?;
         if migration.is_none() {
             break result;
         }
@@ -345,6 +449,22 @@ pub async fn enqueue(
     Ok(true)
 }
 
+// Do not expose the in-flight ID to a NACK before the attempt is counted.
+// HINCRBY would recreate an expired hash with just a delivery count.
+const FETCH: &str = with_legacy_receipts!(
+    r#"
+local id = redis.call('RPOP', KEYS[1])
+if not id then return nil end
+local meta = 'meta:' .. id
+if redis.call('EXISTS', meta) == 0 then return {id, {}} end
+redis.call('HINCRBY', meta, 'deliver_count', 1)
+redis.call('SET', 'visibility:' .. id, '1', 'EX', ARGV[1])
+redis.call('LPUSH', KEYS[2], id)
+preserve_legacy(KEYS[3], id, meta)
+return {id, redis.call('HGETALL', meta)}
+"#
+);
+
 /// Fetch messages from the queue (polling).
 /// Moves messages from queue to inflight atomically.
 pub async fn fetch(
@@ -356,36 +476,23 @@ pub async fn fetch(
 ) -> Result<Vec<Message>, HeraldError> {
     let qk = queue_key(customer_id, endpoint);
     let ik = inflight_key(customer_id, endpoint);
+    let legacy = format!("dedup:{customer_id}:{endpoint}");
     let mut messages = Vec::with_capacity(limit);
 
     for _ in 0..limit {
-        // RPOPLPUSH: atomically move from queue tail to inflight head
-        let msg_id: Option<String> = redis::cmd("RPOPLPUSH")
+        let fetched: Option<(String, HashMap<String, String>)> = redis::cmd("EVAL")
+            .arg(FETCH)
+            .arg(3)
             .arg(&qk)
             .arg(&ik)
+            .arg(&legacy)
+            .arg(visibility_timeout_secs)
             .query_async(conn)
             .await?;
 
-        let msg_id = match msg_id {
-            Some(id) => id,
-            None => break, // Queue empty
+        let Some((msg_id, fields)) = fetched else {
+            break;
         };
-
-        // Set visibility timeout
-        let vk = visibility_key(&msg_id);
-        let _: () = conn.set_ex(&vk, "1", visibility_timeout_secs).await?;
-
-        // Increment deliver count
-        let mk = meta_key(&msg_id);
-        let _: () = redis::cmd("HINCRBY")
-            .arg(&mk)
-            .arg("deliver_count")
-            .arg(1)
-            .query_async(conn)
-            .await?;
-
-        // Fetch message metadata
-        let fields: HashMap<String, String> = conn.hgetall(&mk).await?;
         if fields.is_empty() {
             tracing::warn!(message_id = %msg_id, "message metadata missing, skipping");
             continue;
@@ -434,26 +541,17 @@ pub async fn fetch(
 
 // An old message may be acknowledged before this endpoint's first new ingest.
 // Keep only the fields needed for migration, with the original expiry.
-const ACK: &str = r#"
+const ACK: &str = with_legacy_receipts!(
+    r#"
 local inflight, meta, visibility, legacy = unpack(KEYS)
 local id = ARGV[1]
 if redis.call('LREM', inflight, 1, id) == 0 then return 0 end
 redis.call('DEL', visibility)
-local ttl = redis.call('PTTL', meta)
-if ttl > 0 and redis.call('TTL', legacy) == -1 then
-    local fp, received, headers = unpack(redis.call('HMGET', meta, 'fingerprint', 'received_at', 'headers'))
-    if fp and received and redis.call('SISMEMBER', legacy, fp) == 1 then
-        local receipt = 'receipt:' .. id
-        local list = 'receipts:' .. string.sub(legacy, #'dedup:' + 1)
-        redis.call('HSET', receipt, 'fingerprint', fp, 'received_at', received, 'headers', headers or '')
-        redis.call('PEXPIRE', receipt, ttl)
-        redis.call('LPUSH', list, id)
-        if redis.call('PTTL', list) < ttl then redis.call('PEXPIRE', list, ttl) end
-    end
-end
+preserve_legacy(legacy, id, meta)
 redis.call('DEL', meta)
 return 1
-"#;
+"#
+);
 
 /// Acknowledge a message — remove from inflight, delete metadata.
 pub async fn ack(
@@ -487,20 +585,26 @@ pub async fn ack(
 // Migration scans inflight, queue and dead together. Never leave a live
 // delivery outside all three lists between Redis commands.
 const NACK: &str = r#"
-local inflight, visibility, queue, dead = unpack(KEYS)
-local id, to_dead = unpack(ARGV)
+local inflight, visibility, queue, dead, meta = unpack(KEYS)
+local id, max_retries = unpack(ARGV)
+local count = tonumber(redis.call('HGET', meta, 'deliver_count') or '0')
 if redis.call('LREM', inflight, 1, id) == 0 then return 0 end
 redis.call('DEL', visibility)
-if to_dead == '1' then
+if count >= tonumber(max_retries) then
     redis.call('LPUSH', dead, id)
-else
-    redis.call('RPUSH', queue, id)
+    return 2
 end
+redis.call('RPUSH', queue, id)
 return 1
 "#;
 
-fn move_to_dlq(permanent: bool, deliver_count: u32, max_retries: u32) -> bool {
-    permanent || deliver_count >= max_retries
+// A permanent NACK reaches the dead-letter threshold on any attempt.
+fn move_to_dlq(permanent: bool, max_retries: u32) -> u32 {
+    if permanent {
+        0
+    } else {
+        max_retries
+    }
 }
 
 /// Negative-acknowledge a message — move back to queue or to DLQ.
@@ -512,34 +616,27 @@ pub async fn nack(
     permanent: bool,
     max_retries: u32,
 ) -> Result<bool, HeraldError> {
-    let deliver_count = if permanent {
-        0
-    } else {
-        conn.hget::<_, _, Option<u32>>(meta_key(message_id), "deliver_count")
-            .await?
-            .unwrap_or_default()
-    };
-    let to_dead = move_to_dlq(permanent, deliver_count, max_retries);
-    let removed: bool = redis::cmd("EVAL")
+    let max_retries = move_to_dlq(permanent, max_retries);
+    let outcome: u8 = redis::cmd("EVAL")
         .arg(NACK)
-        .arg(4)
+        .arg(5)
         .arg(inflight_key(customer_id, endpoint))
         .arg(visibility_key(message_id))
         .arg(queue_key(customer_id, endpoint))
         .arg(dead_key(customer_id, endpoint))
+        .arg(meta_key(message_id))
         .arg(message_id)
-        .arg(u8::from(to_dead))
+        .arg(max_retries)
         .query_async(conn)
         .await?;
 
-    if removed {
-        if to_dead {
-            tracing::warn!(message_id = %message_id, "moved to DLQ");
-        } else {
-            tracing::info!(message_id = %message_id, deliver_count, "requeued");
-        }
+    match outcome {
+        0 => return Ok(false),
+        1 => tracing::info!(message_id = %message_id, "requeued"),
+        2 => tracing::warn!(message_id = %message_id, "moved to DLQ"),
+        _ => return Err(HeraldError::Internal("unexpected NACK result".into())),
     }
-    Ok(removed)
+    Ok(true)
 }
 
 /// Extend visibility timeout for a message (heartbeat).
@@ -636,12 +733,12 @@ pub fn nanos_to_seconds(nanos: u128) -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::process::{Child, Command};
 
-    struct Server {
+    pub(crate) struct Server {
         child: Child,
         dir: PathBuf,
     }
@@ -659,14 +756,14 @@ mod tests {
     }
 
     impl Server {
-        async fn connection(&self) -> redis::aio::MultiplexedConnection {
+        pub(crate) async fn connection(&self) -> redis::aio::MultiplexedConnection {
             let socket = self.dir.join("r.sock");
             let client = redis::Client::open(format!("redis+unix://{}", socket.display())).unwrap();
             client.get_multiplexed_async_connection().await.unwrap()
         }
     }
 
-    fn start_server() -> Server {
+    pub(crate) fn start_server() -> Server {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
         let socket = dir.join("r.sock");
@@ -702,18 +799,111 @@ mod tests {
             received_at: now_nanos(),
             deliver_count: 0,
         };
+        let mut conn = conn.clone();
+        let admission =
+            begin_admission(&mut conn, "demo", &msg.endpoint, &msg.fingerprint, delivery)
+                .await
+                .unwrap();
         enqueue(
-            &mut conn.clone(),
-            "demo",
-            &msg,
-            delivery,
-            0,
-            &[7; 32],
-            limits.retention.as_secs(),
-            &limits,
+            &mut conn, "demo", &msg, delivery, &admission, &[7; 32], &limits,
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_zero_day_request_preserves_other_contenders() {
+        let server = start_server();
+        let mut conn = server.connection().await;
+        let _: () = conn
+            .set("config:demo", r#"{"retention_days":0}"#)
+            .await
+            .unwrap();
+        let fp = crate::crypto::fingerprint(b"yes");
+        let first = begin_admission(&mut conn, "demo", "inbox", &fp, None)
+            .await
+            .unwrap();
+        let second = begin_admission(&mut conn, "demo", "inbox", &fp, None)
+            .await
+            .unwrap();
+        assert!(first.token.is_some());
+        assert_eq!(first.token, second.token);
+        first.cancel(&mut conn).await.unwrap();
+        assert_eq!(
+            conn.hget::<_, _, Option<String>>(&second.key, "token")
+                .await
+                .unwrap(),
+            second.token
+        );
+        assert!(submit_yes(&conn, "winner", None).await);
+        let next = begin_admission(&mut conn, "demo", "inbox", &fp, None)
+            .await
+            .unwrap();
+        assert_ne!(second.token, next.token);
+        second.cancel(&mut conn).await.unwrap();
+        assert_eq!(
+            conn.hget::<_, _, Option<String>>(&next.key, "token")
+                .await
+                .unwrap(),
+            next.token
+        );
+        next.cancel(&mut conn).await.unwrap();
+        assert!(!conn.exists::<_, bool>(&next.key).await.unwrap());
+        assert_eq!(conn.get::<_, u64>("rate:demo").await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_never_recreates_an_expired_message_to_count_an_attempt() {
+        let server = start_server();
+        let mut conn = server.connection().await;
+        assert!(submit_yes(&conn, "expired", None).await);
+        let _: () = conn.expire("meta:expired", 0).await.unwrap();
+        assert!(fetch(&mut conn, "demo", "inbox", 1, 30)
+            .await
+            .unwrap()
+            .is_empty());
+        for key in ["meta:expired", "visibility:expired", "inflight:demo:inbox"] {
+            assert!(!conn.exists::<_, bool>(key).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_nack_after_the_third_fetch_cannot_allow_a_fourth_attempt() {
+        let server = start_server();
+        let mut conn = server.connection().await;
+        assert!(submit_yes(&conn, "work", None).await);
+        for attempt in 1..=3 {
+            let batch = fetch(&mut conn, "demo", "inbox", 1, 30).await.unwrap();
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].deliver_count, attempt);
+            assert_eq!(batch[0].body, b"yes");
+            // The reaper and a consumer can both NACK the same delivery.
+            let mut second = conn.clone();
+            let (left, right) = tokio::join!(
+                nack(&mut conn, "demo", "inbox", "work", false, 3),
+                nack(&mut second, "demo", "inbox", "work", false, 3),
+            );
+            assert_ne!(left.unwrap(), right.unwrap());
+            assert!(!conn.exists::<_, bool>("visibility:work").await.unwrap());
+        }
+        assert!(fetch(&mut conn, "demo", "inbox", 1, 30)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(submit_yes(&conn, "permanent", Some("other")).await);
+        assert_eq!(
+            fetch(&mut conn, "demo", "inbox", 1, 30)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(nack(&mut conn, "demo", "inbox", "permanent", true, 3)
+            .await
+            .unwrap());
+        let dead: Vec<String> = conn.lrange("dead:demo:inbox", 0, -1).await.unwrap();
+        assert_eq!(dead, ["permanent", "work"]);
+        assert_eq!(depth(&mut conn, "demo", "inbox").await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -791,11 +981,46 @@ mod tests {
         // The account's first charge predates this endpoint's delivery by an hour.
         let _: () = conn.set_ex("rate:demo", 2, 86400 - 7200).await.unwrap();
         restore_legacy_body(&mut conn, 3600).await;
+        // The receipt, not the set's last read, establishes the deadline.
+        let received = now_nanos() - 3600 * 1_000_000_000;
+        let _: () = conn
+            .hset_multiple(
+                "meta:old",
+                &[
+                    ("fingerprint", crate::crypto::fingerprint(b"yes")),
+                    ("received_at", received.to_string()),
+                ],
+            )
+            .await
+            .unwrap();
+        let _: () = conn
+            .expire("meta:old", (retention - 3600) as i64)
+            .await
+            .unwrap();
+        let _: () = conn.lpush("inflight:demo:inbox", "old").await.unwrap();
+        assert!(ack(&mut conn, "demo", "inbox", "old").await.unwrap());
         let other = crate::crypto::fingerprint(b"webhook-id:other");
         assert!(submit_yes(&conn, "other", Some(&other)).await);
         assert!(!submit_yes(&conn, "delayed", None).await);
         let remaining = conn.ttl::<_, u64>(&marker).await.unwrap();
         assert!((retention - 3602..=retention - 3600).contains(&remaining));
+        assert_eq!(conn.get::<_, u64>("rate:demo").await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_undated_ack_cannot_turn_a_read_into_a_week_of_retention() {
+        let server = start_server();
+        let mut conn = server.connection().await;
+        let marker = dedup_key("demo", "inbox", &crate::crypto::fingerprint(b"yes"), None);
+        let _: () = conn.set_ex("rate:demo", 2, 86400 - 7200).await.unwrap();
+        restore_legacy_body(&mut conn, 3600).await;
+        let before = conn.pttl::<_, i64>("rate:demo").await.unwrap();
+        let other = crate::crypto::fingerprint(b"webhook-id:other");
+        assert!(submit_yes(&conn, "other", Some(&other)).await);
+        assert!(!submit_yes(&conn, "delayed", None).await);
+        let remaining = conn.pttl::<_, i64>(&marker).await.unwrap();
+        let after = conn.pttl::<_, i64>("rate:demo").await.unwrap();
+        assert!((after..=before).contains(&remaining));
         assert_eq!(conn.get::<_, u64>("rate:demo").await.unwrap(), 3);
     }
 
@@ -809,6 +1034,204 @@ mod tests {
         assert!(submit_yes(&conn, "after-expiry", None).await);
         assert!(!submit_yes(&conn, "after-expiry-copy", None).await);
         assert_eq!(conn.get::<_, u64>("rate:demo").await.unwrap(), 2);
+    }
+
+    async fn old_writer(conn: &mut redis::aio::MultiplexedConnection, id: &str, body: &str) {
+        let fp = crate::crypto::fingerprint(body.as_bytes());
+        let headers = serde_json::json!({"webhook-id": id}).to_string();
+        let envelope = base64::engine::general_purpose::STANDARD
+            .encode(crate::crypto::encrypt(&[7; 32], headers.as_bytes()).unwrap());
+        assert!(check_rate_limit(conn, "demo", 100).await.unwrap());
+        let _: () = redis::pipe()
+            .atomic()
+            .sadd("dedup:demo:inbox", &fp)
+            .hset_multiple(
+                meta_key(id),
+                &[
+                    ("fingerprint", fp),
+                    ("headers", envelope),
+                    (
+                        "body",
+                        base64::engine::general_purpose::STANDARD.encode(body),
+                    ),
+                    ("encryption", "none".to_owned()),
+                    ("deliver_count", "0".to_owned()),
+                    ("received_at", now_nanos().to_string()),
+                ],
+            )
+            .expire(meta_key(id), 3600)
+            .lpush("queue:demo:inbox", id)
+            .query_async(conn)
+            .await
+            .unwrap();
+    }
+
+    async fn migration_step(
+        conn: &mut redis::aio::MultiplexedConnection,
+        reply: Option<&str>,
+    ) -> String {
+        let mut cmd = redis::cmd("EVAL");
+        cmd.arg(ENQUEUE)
+            .arg(5)
+            .arg(dedup_key(
+                "demo",
+                "inbox",
+                "",
+                Some(&crate::crypto::fingerprint(b"webhook-id:first")),
+            ))
+            .arg("rate:demo")
+            .arg("queue:demo:inbox")
+            .arg("meta:retry")
+            .arg("dedup:demo:inbox")
+            .arg(86400)
+            .arg(100)
+            .arg(100)
+            .arg("notify")
+            .arg("retry");
+        if let Some(reply) = reply {
+            cmd.arg("migration").arg(reply);
+        }
+        cmd.arg("fingerprint")
+            .arg(crate::crypto::fingerprint(b"yes"))
+            .query_async(conn)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_writer_between_migration_scans_does_not_restart_the_first_lookup() {
+        let server = start_server();
+        let mut conn = server.connection().await;
+        old_writer(&mut conn, "first", "yes").await;
+        let first = migration_step(&mut conn, None).await;
+        let mut identities = HashMap::new();
+        let reply = migration_reply(&first, &[7; 32], &mut identities)
+            .unwrap()
+            .unwrap();
+        old_writer(&mut conn, "second", "no").await;
+        let second = migration_step(&mut conn, Some(&reply)).await;
+        let reply = migration_reply(&second, &[7; 32], &mut identities)
+            .unwrap()
+            .unwrap();
+        assert_eq!(migration_step(&mut conn, Some(&reply)).await, "duplicate");
+        let other = crate::crypto::fingerprint(b"webhook-id:second");
+        assert!(!submit_yes(&conn, "other-retry", Some(&other)).await);
+        assert_eq!(conn.get::<_, u64>("rate:demo").await.unwrap(), 2);
+        assert_eq!(depth(&mut conn, "demo", "inbox").await.unwrap(), 2);
+        assert!(!conn.exists::<_, bool>("dedup:demo:inbox").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_fetch_preserves_the_id_if_an_old_worker_handles_the_ack() {
+        let server = start_server();
+        let mut conn = server.connection().await;
+        old_writer(&mut conn, "first", "yes").await;
+        let fetched = fetch(&mut conn, "demo", "inbox", 1, 60).await.unwrap();
+        assert_eq!(fetched[0].body, b"yes");
+        // These are the three writes made by the previous ACK implementation.
+        let _: () = conn.lrem("inflight:demo:inbox", 1, "first").await.unwrap();
+        let _: () = conn.del("visibility:first").await.unwrap();
+        let _: () = conn.del("meta:first").await.unwrap();
+        let digest = crate::crypto::fingerprint(b"webhook-id:first");
+        assert!(!submit_yes(&conn, "old-retry", Some(&digest)).await);
+        assert_eq!(conn.get::<_, u64>("rate:demo").await.unwrap(), 1);
+        assert_eq!(depth(&mut conn, "demo", "inbox").await.unwrap(), 0);
+        let marker = dedup_key("demo", "inbox", "", Some(&digest));
+        assert!((1..=3600).contains(&conn.ttl::<_, i64>(&marker).await.unwrap()));
+        assert!(!conn.exists::<_, bool>("receipt:first").await.unwrap());
+        assert!(!conn.exists::<_, bool>("receipts:demo:inbox").await.unwrap());
+        let other = crate::crypto::fingerprint(b"webhook-id:other");
+        assert!(submit_yes(&conn, "other", Some(&other)).await);
+    }
+
+    #[tokio::test]
+    async fn an_old_ack_during_header_decryption_cannot_erase_the_observed_id() {
+        let server = start_server();
+        let mut conn = server.connection().await;
+        old_writer(&mut conn, "first", "yes").await;
+        let result = migration_step(&mut conn, None).await;
+        let reply = migration_reply(&result, &[7; 32], &mut HashMap::new())
+            .unwrap()
+            .unwrap();
+        // An old consumer fetches and acknowledges before the digest comes back.
+        let _: () = conn.rpop("queue:demo:inbox", None).await.unwrap();
+        let _: () = conn.del("meta:first").await.unwrap();
+        assert_eq!(migration_step(&mut conn, Some(&reply)).await, "duplicate");
+        assert_eq!(conn.get::<_, u64>("rate:demo").await.unwrap(), 1);
+        assert_eq!(depth(&mut conn, "demo", "inbox").await.unwrap(), 0);
+        let other = crate::crypto::fingerprint(b"webhook-id:another");
+        assert!(submit_yes(&conn, "another", Some(&other)).await);
+    }
+
+    #[tokio::test]
+    async fn two_recently_acknowledged_bodies_do_not_spend_two_more_slots() {
+        let server = start_server();
+        let mut conn = server.connection().await;
+        let yes = crate::crypto::fingerprint(b"yes");
+        let no = crate::crypto::fingerprint(b"no");
+        let _: () = conn.set_ex("rate:demo", 2, 86400).await.unwrap();
+        let _: () = conn.sadd("dedup:demo:inbox", &[&yes, &no]).await.unwrap();
+        assert!(!submit_yes(&conn, "retry", None).await);
+        for fp in [&yes, &no] {
+            assert!(check_dedup(&mut conn, "demo", "inbox", fp).await.unwrap());
+        }
+        let _: () = conn
+            .del(dedup_key("demo", "inbox", &yes, None))
+            .await
+            .unwrap();
+        assert!(submit_yes(&conn, "fresh", None).await);
+        assert!(check_dedup(&mut conn, "demo", "inbox", &no).await.unwrap());
+        assert_eq!(conn.get::<_, u64>("rate:demo").await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_live_legacy_id_does_not_displace_acknowledged_body_markers() {
+        let server = start_server();
+        let mut conn = server.connection().await;
+        let yes = crate::crypto::fingerprint(b"yes");
+        let no = crate::crypto::fingerprint(b"no");
+        let _: () = conn.set_ex("rate:demo", 2, 86400).await.unwrap();
+        let _: () = conn.sadd("dedup:demo:inbox", &[&yes, &no]).await.unwrap();
+        old_writer(&mut conn, "live", "waiting").await;
+        assert!(!submit_yes(&conn, "retry", None).await);
+        assert!(check_dedup(&mut conn, "demo", "inbox", &no).await.unwrap());
+        let live = crate::crypto::fingerprint(b"webhook-id:live");
+        assert!(!submit_yes(&conn, "id-retry", Some(&live)).await);
+        let waiting = crate::crypto::fingerprint(b"waiting");
+        assert!(!check_dedup(&mut conn, "demo", "inbox", &waiting)
+            .await
+            .unwrap());
+        assert_eq!(conn.get::<_, u64>("rate:demo").await.unwrap(), 3);
+        assert_eq!(depth(&mut conn, "demo", "inbox").await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn reading_an_old_fingerprint_cannot_restart_one_day_of_retention() {
+        let server = start_server();
+        let mut conn = server.connection().await;
+        let fp = crate::crypto::fingerprint(b"yes");
+        let marker = dedup_key("demo", "inbox", &fp, None);
+        // First request opened the daily window. A legacy retry charged again
+        // and touched the set two seconds before that window ends.
+        let _: () = conn.set_ex("rate:demo", 1, 2).await.unwrap();
+        restore_legacy_body(&mut conn, 86400 - 2).await;
+        let _: () = conn.incr("rate:demo", 1).await.unwrap();
+        assert!(conn
+            .sismember::<_, _, bool>("dedup:demo:inbox", &fp)
+            .await
+            .unwrap());
+        let _: () = conn
+            .set("config:demo", r#"{"retention_days":1}"#)
+            .await
+            .unwrap();
+        assert!(!submit_yes(&conn, "retry", None).await);
+        let remaining = conn.pttl::<_, i64>(&marker).await.unwrap();
+        assert!((1..=2000).contains(&remaining), "remaining ms: {remaining}");
+        assert_eq!(conn.get::<_, u64>("rate:demo").await.unwrap(), 2);
+        tokio::time::sleep(Duration::from_millis(remaining as u64 + 20)).await;
+        assert!(submit_yes(&conn, "after-expiry", None).await);
+        assert!(!submit_yes(&conn, "after-expiry-retry", None).await);
+        assert_eq!(conn.get::<_, u64>("rate:demo").await.unwrap(), 1);
     }
 
     #[test]
@@ -848,28 +1271,27 @@ mod tests {
             let fields_at = args.len();
             args.extend(["fingerprint", "fp", "body", "yes"]);
             let result = run(&args);
-            if let Some(reply) = migration_reply(&result, &[7; 32]).unwrap() {
+            if let Some(reply) = migration_reply(&result, &[7; 32], &mut HashMap::new()).unwrap() {
                 args.splice(fields_at..fields_at, ["migration", reply.as_str()]);
                 return run(&args);
             }
             result
         };
-        let sequence = || {
-            run(&["GET", "admission:sequence"])
-                .parse::<u64>()
-                .unwrap_or_default()
-        };
-        let snapshot_at = |kind: &str, started: u64| {
+        run(&["SET", "config:a", r#"{"retention_days":0}"#]);
+        let snapshot = |kind: &str| {
             run(&[
                 "EVAL",
                 BEGIN_ADMISSION,
-                "1",
-                &format!("dedup:a:in:{kind}:generation"),
+                "2",
+                &format!("dedup:a:in:{kind}:pending"),
+                "config:a",
                 &uuid::Uuid::new_v4().to_string(),
-                &started.to_string(),
             ])
+            .split_once('\n')
+            .unwrap()
+            .1
+            .to_owned()
         };
-        let snapshot = |kind: &str| snapshot_at(kind, sequence());
         let admit = |id: &str, kind: &str, ttl: &str| {
             let token = if ttl == "0" {
                 snapshot(kind)
@@ -895,19 +1317,20 @@ mod tests {
         for kind in ["id:immediate", "body:immediate"] {
             assert_eq!(admit("first", kind, "0"), "queued");
             assert_eq!(run(&["EXISTS", &format!("dedup:a:in:{kind}")]), "0");
+            assert_eq!(run(&["KEYS", &format!("dedup:a:in:{kind}:*")]), "");
             assert_eq!(admit("next", kind, "0"), "queued");
         }
 
-        // The second handler starts before the first commits, but reaches
-        // Redis only after the first handler has consumed its token.
+        // The second handler starts before the first commits, but finishes
+        // authenticating only after the first handler has consumed its token.
         for kind in ["id:late", "body:late"] {
             run(&["DEL", "queue:a:in", "rate:a"]);
             let first = snapshot(kind);
-            let started = sequence();
+            let started = snapshot(kind);
+            assert_eq!(started, first);
             assert_eq!(submit("winner", kind, "0", &first), "queued");
-            let late = snapshot_at(kind, started);
-            assert!(late.is_empty(), "a stale handler acquired a new token");
-            assert_eq!(submit("late", kind, "0", &late), "duplicate");
+            assert_eq!(run(&["KEYS", &format!("dedup:a:in:{kind}*")]), "");
+            assert_eq!(submit("late", kind, "0", &started), "duplicate");
             assert_eq!(run(&["LLEN", "queue:a:in"]), "1");
             assert_eq!(run(&["GET", "rate:a"]), "1");
             assert_eq!(admit("fresh", kind, "0"), "queued");
@@ -925,7 +1348,7 @@ mod tests {
         assert_eq!(submit("delayed", kind, "0", &delayed), "duplicate");
         assert_eq!(run(&["LLEN", "queue:a:in"]), "1");
         assert_eq!(run(&["GET", "rate:a"]), "1");
-        assert_eq!(run(&["EXISTS", "dedup:a:in:id:delayed:generation"]), "0");
+        assert_eq!(run(&["KEYS", "dedup:a:in:id:delayed*"]), "");
         let later = snapshot(kind);
         assert_ne!(later, delayed);
         assert_eq!(submit("stale", kind, "0", &delayed), "duplicate");
@@ -1269,7 +1692,7 @@ mod tests {
         assert_eq!(admit("ack-again", "body:fp", "604800"), "queued");
 
         // Race the first post-upgrade retry against each NACK destination.
-        for (flag, destination) in [("0", "queue:a:in"), ("1", "dead:a:in")] {
+        for (limit, destination, outcome) in [("3", "queue:a:in", "1"), ("0", "dead:a:in", "2")] {
             run(&["FLUSHDB"]);
             run(&["SET", "rate:a", "1"]);
             run(&["SADD", "dedup:a:in", "fp"]);
@@ -1288,19 +1711,20 @@ mod tests {
                 run(&[
                     "EVAL",
                     NACK,
-                    "4",
+                    "5",
                     "inflight:a:in",
                     "visibility:old",
                     "queue:a:in",
                     "dead:a:in",
+                    "meta:old",
                     "old",
-                    flag,
+                    limit,
                 ])
             };
             std::thread::scope(|scope| {
                 let moving = scope.spawn(nack);
                 assert_eq!(admit("retry", "body:fp", "60"), "duplicate");
-                assert_eq!(moving.join().unwrap(), "1");
+                assert_eq!(moving.join().unwrap(), outcome);
             });
             assert_eq!(nack(), "0");
             assert_eq!(run(&["LRANGE", destination, "0", "-1"]), "old");
