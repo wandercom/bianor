@@ -121,11 +121,19 @@ def _pass(store, mail_dir, use_git):
             if not mailfolder.present(mail_dir, env):
                 unwritten[env["to_node"]] = "unwritable"
         written = [env for env in written if env["to_node"] not in unwritten]
-        git.commit([mailfolder.path(env) for env in written])
+        paths = [mailfolder.path(env) for env in written]
+        git.commit(paths)
         git.push()
     with store.transaction() as data:
         now = clock.now()
         commands._due_all(data, now)
+        if git and written:
+            # mark_written takes the first answer with a matching id. Two peers
+            # can share that id, so put confirmed paths first, preserving the
+            # order of both the written answers and those left due.
+            confirmed = set(paths)
+            outbox = data.get("mail", {}).get("outbox", [])
+            outbox.sort(key=lambda item: mailfolder.path(item["envelope"]) not in confirmed)
         ids = exchange.mark_written(data, written, now)
         skipped = exchange.note_unwritten(data, written, unwritten, now)
         taken, refused = exchange.take_in(data, entries, now)

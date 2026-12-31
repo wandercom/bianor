@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from wake import carry, clock, commands, envelope, exchange, gitmail, mailfolder
+from wake.errors import GitError
 from wake.store import Store
 
 
@@ -38,7 +39,7 @@ class GitCarrySkippedPath(unittest.TestCase):
 
         def probe(directory, env):
             found = present(directory, env)
-            if found and env["id"] == target["id"]:
+            if found and mailfolder.path(env) == mailfolder.path(target):
                 return False
             return found
 
@@ -99,3 +100,91 @@ class GitCarrySkippedPath(unittest.TestCase):
         self.assertEqual(result["written"], [reef["id"]])
         self.assertEqual(result["unwritten"], [])
         self.assertEqual(self.carried(), [(reef["request"], reef["id"])])
+
+    def test_both_fresh_paths_are_confirmed_after_writing(self):
+        self.send("reef")
+        self.send("bank")
+        due = self.due()
+        result = self.git_pass(*due)
+        self.assertCountEqual(result["written"], [env["id"] for env in due])
+        self.assertEqual(result["unwritten"], [])
+        self.assertCountEqual(self.carried(), [(env["request"], env["id"]) for env in due])
+        self.assertEqual(self.due(), [])
+
+    def test_repeated_bank_failure_is_reported_once_until_recovery(self):
+        self.send("reef")
+        self.send("bank")
+        reef, bank = self.due()
+        lstat = os.lstat
+
+        def fail_after_creation(name, **kwargs):
+            info = lstat(name, **kwargs)
+            if name == bank["id"] + ".json":
+                raise OSError("temporary I/O failure")
+            return info
+
+        with patch.object(os, "lstat", fail_after_creation):
+            first = self.git_pass(reef)
+        self.assertEqual((self.mail / mailfolder.path(bank)).read_bytes(), envelope.encode(bank))
+        with self.fail_probe(bank):
+            repeat = self.git_pass()
+        problem = [{"node": "bank", "reason": "unwritable"}]
+        self.assertEqual(first["unwritten"], problem)
+        self.assertEqual(first["written"], [reef["id"]])
+        self.assertEqual(repeat["unwritten"], [])
+        self.assertEqual(repeat["written"], [])
+        self.assertEqual(self.due(), [bank])
+        self.assertEqual(self.carried(), [(reef["request"], reef["id"])])
+        events = commands.log(self.store, None)["events"]
+        self.assertEqual([e["detail"] for e in events if e["kind"] == "envelope-unwritten"],
+                         ["unwritable: bank"])
+        self.assertEqual(self.git_pass(bank)["written"], [bank["id"]])
+        self.send("bank", "compass")
+        new, = self.due()
+        with self.fail_probe(new):
+            self.assertEqual(self.git_pass()["unwritten"], problem)
+
+    def test_failed_push_records_neither_credit_nor_skip(self):
+        self.send("reef")
+        self.send("bank")
+        reef, bank = self.due()
+        before = commands.log(self.store, None)
+        with self.fail_probe(reef), patch.object(gitmail, "Git", autospec=True) as git:
+            git.return_value.push.side_effect = GitError("push", "unavailable")
+            with self.assertRaises(GitError):
+                carry._pass(self.store, self.mail, use_git=True)
+            git.return_value.commit.assert_called_with([mailfolder.path(bank)])
+        self.assertEqual(commands.log(self.store, None), before)
+        self.assertEqual(self.due(), [reef, bank])
+        retry = self.git_pass(reef, bank)
+        self.assertCountEqual(retry["written"], [reef["id"], bank["id"]])
+        self.assertEqual(retry["unwritten"], [])
+        self.assertEqual(self.due(), [])
+
+    def test_matching_answer_ids_credit_only_the_confirmed_path(self):
+        # Independent peers can issue the same request id. Their answers have
+        # the same filename in different destination directories.
+        commands.register(self.store, "fin", "listener", None)
+        incoming = [envelope.request(node, "quay", "r-0011223344", 1, "fin",
+                                     "2030-01-01T00:00:00Z", "sender", "map", "review",
+                                     "2030-01-01T00:05:00Z") for node in ("reef", "bank")]
+        mailfolder.write(self.mail, incoming)
+        self.assertCountEqual(self.git_pass()["taken"], [env["id"] for env in incoming])
+        copies = {req["origin"]["node"]: req["id"]
+                  for req in commands.status(self.store, None)["open"]}
+        for node in ("reef", "bank"):
+            self.assertTrue(commands.ack(self.store, copies[node], "fin")["ok"])
+        answers = {env["to_node"]: env for env in self.due()}
+        reef, bank = answers["reef"], answers["bank"]
+        self.assertEqual(reef["id"], bank["id"])
+        with self.fail_probe(reef):
+            first = self.git_pass(bank)
+        self.assertEqual(first["unwritten"], [{"node": "reef", "reason": "unwritable"}])
+        origins = {rid: node for node, rid in copies.items()}
+        self.assertEqual({"due": [env["to_node"] for env in self.due()],
+                          "carried": [origins[rid] for rid, _ in self.carried()]},
+                         {"due": ["reef"], "carried": ["bank"]})
+        self.assertEqual(self.git_pass(reef)["written"], [reef["id"]])
+        self.assertEqual(self.due(), [])
+        self.assertEqual(self.carried(), [(copies["bank"], bank["id"]),
+                                          (copies["reef"], reef["id"])])
