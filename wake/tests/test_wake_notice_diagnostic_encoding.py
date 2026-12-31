@@ -104,3 +104,32 @@ class NoticeDiagnosticEncoding(unittest.TestCase):
                     self.reject("é")
                     expected = (self.diagnostic("é") + "\n").encode("utf-8")
                     self.assertEqual(raw.getvalue()[start:], expected)
+
+    def test_iso2022_kr_keeps_the_next_korean_diagnostic_readable(self):
+        # A failed write after 가 can lose the character set designation.
+        # Decode the whole stream because the encoder only sends it once.
+        cases = (("é", "strict"), ("가é", "strict"),
+                 ("가é", "surrogateescape"), ("가é", "surrogatepass"))
+        for first, errors in cases:
+            raw = io.BytesIO()
+            with self.subTest(first=first, errors=errors):
+                with io.TextIOWrapper(raw, encoding="utf-8") as stream, redirect_stderr(stream):
+                    stream.reconfigure(encoding="iso2022_kr", errors=errors)
+                    self.reject(first)
+                    self.reject("가")
+                    self.assertIs(sys.stderr, stream)
+                    self.assertEqual((stream.encoding, stream.errors), ("iso2022_kr", errors))
+                    lines = raw.getvalue().decode("iso2022_kr").splitlines(keepends=True)
+                    self.assertEqual(lines[-1:], [self.diagnostic("가") + "\n"])
+
+    def test_idna_rejection_does_not_buffer_a_partial_label(self):
+        raw = io.BytesIO()
+        with io.TextIOWrapper(raw, encoding="utf-8") as stream, redirect_stderr(stream):
+            stream.reconfigure(encoding="idna", errors="strict")
+            self.reject("é.fr")
+            self.reject("cafe.fr")
+            # IDNA emits the last label of cafe.fr only at the next dot.
+            self.reject("e.fr")
+            self.assertIs(sys.stderr, stream)
+            lines = raw.getvalue().decode("ascii").splitlines(keepends=True)
+            self.assertIn(self.diagnostic("cafe.fr") + "\n", lines)

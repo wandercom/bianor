@@ -35,14 +35,19 @@ def diagnose(message):
         return
     try:
         line = "tmux-type: %s\n" % message
-        try:
-            sys.stderr.write(line)
-        except UnicodeEncodeError:
-            sys.stderr.write(line.encode("ascii", "backslashreplace").decode("ascii"))
+        encoding = getattr(sys.stderr, "encoding", None)
+        if encoding:
+            # A failed write can leave a stateful encoder out of sync. Try the
+            # stream's error policy on a separate encoder before writing once.
+            errors = getattr(sys.stderr, "errors", None) or "strict"
+            try:
+                line.encode(encoding, errors)
+            except UnicodeEncodeError:
+                line = line.encode(encoding, "backslashreplace").decode(encoding)
+        sys.stderr.write(line)
         sys.stderr.flush()
     except UnicodeError:
-        # Some codecs raise plain UnicodeError or reject even the ASCII fallback.
-        # Leave stderr available for later messages.
+        # Some codecs reject backslashreplace. Do not retry on the live stream.
         return
     except OSError:
         # A retry at interpreter shutdown would replace the exit status with 120.
