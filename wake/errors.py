@@ -32,4 +32,6 @@ def shown(exc):
         return {"error": "git", "step": exc.step, "message": str(exc)}
     if isinstance(exc, MailError):
         return {"error": "mail", "message": str(exc)}
+    if isinstance(exc, StoreError):
+        return {"error": "internal", "message": str(exc)}
     return {"error": "internal", "message": "%s: %s" % (type(exc).__name__, exc)}
