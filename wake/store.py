@@ -63,6 +63,9 @@ def _holder_labels(req):
         for holder in holders:
             if isinstance(holder, dict):
                 yield holder.get("bot")
+            elif isinstance(holder, list):
+                # lifecycle.view also accepts turns stored as arrays of field pairs.
+                yield dict(holder).get("bot")
     route = req.get("to")
     if isinstance(route, list):
         yield from route
@@ -81,9 +84,12 @@ def _request_error(requests):
             return "duplicate request id"
         seen.add(rid)
 
-        for bot in _holder_labels(req):
-            if isinstance(bot, str) and bot and bot.splitlines() != [bot]:
-                return "multiline holder label"
+        try:
+            for bot in _holder_labels(req):
+                if isinstance(bot, str) and bot and bot.splitlines() != [bot]:
+                    return "multiline holder label"
+        except (TypeError, ValueError):
+            return "malformed holder record"
     return None
 
 

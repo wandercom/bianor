@@ -188,3 +188,13 @@ class OrchardHolders(unittest.TestCase):
                         holder["bot"] = name[:at] + br + name[at:]
                         self.check_rejected(rows)
         self.assertLess(time.monotonic() - start, 30)
+
+    def test_previous_holder_stored_as_field_pairs(self):
+        """Wake's test_wake_*.py discovery step covers turns converted by status."""
+        row = deepcopy(self.broken)
+        # The JSON array of pairs becomes a holder again when status calls dict(turn).
+        row["holders"][0] = list(row["holders"][0].items())
+        with self.subTest(reader="locked"):
+            self.check_rejected([row])
+        with self.subTest(reader="preview"):
+            self.check_preview(None)
