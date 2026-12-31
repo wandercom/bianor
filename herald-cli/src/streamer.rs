@@ -4,7 +4,10 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use crate::client::QueueMessage;
 use crate::config::{Config, FailureAction};
 use crate::error::CliError;
+#[cfg(not(test))]
 use crate::handler;
+#[cfg(test)]
+use self::protocol_checks as handler;
 
 /// WebSocket message types matching the server protocol.
 #[derive(serde::Serialize)]
@@ -43,6 +46,14 @@ enum ServerMsg {
 /// Run WebSocket streaming for all configured endpoints.
 /// Spawns one WebSocket connection per endpoint.
 pub async fn run(config: &Config) -> Result<(), CliError> {
+    run_with_sleep(config, tokio::time::sleep).await
+}
+
+async fn run_with_sleep<F, S>(config: &Config, sleep: F) -> Result<(), CliError>
+where
+    F: Fn(std::time::Duration) -> S + Clone + Send + 'static,
+    S: std::future::Future<Output = ()> + Send + 'static,
+{
     let mut handles = Vec::new();
 
     for (endpoint, handler_config) in &config.handlers {
@@ -51,6 +62,7 @@ pub async fn run(config: &Config) -> Result<(), CliError> {
         let handler_cfg = handler_config.clone();
         let endpoint = endpoint.clone();
 
+        let sleep = sleep.clone();
         let handle = tokio::spawn(async move {
             loop {
                 tracing::info!(endpoint = %endpoint, "connecting WebSocket");
@@ -66,7 +78,7 @@ pub async fn run(config: &Config) -> Result<(), CliError> {
 
                 // Reconnect with backoff
                 tracing::info!(endpoint = %endpoint, "reconnecting in 5s");
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                sleep(std::time::Duration::from_secs(5)).await;
             }
         });
 
@@ -219,6 +231,9 @@ fn build_ws_url(server: &str, endpoint: &str) -> String {
         .trim_end_matches('/');
     format!("{ws_scheme}://{host}/endpoints/{endpoint}/stream")
 }
+
+#[cfg(test)]
+mod protocol_checks;
 
 #[cfg(test)]
 mod tests {
