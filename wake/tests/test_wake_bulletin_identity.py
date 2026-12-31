@@ -1,14 +1,16 @@
 """A restored request ID must identify exactly one bulletin."""
 import fcntl
+import io
 import json
 import random
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from wake import clock, commands, lifecycle
+from wake import cli, clock, commands, lifecycle
 from wake.errors import StoreError
 from wake.store import Store
 
@@ -32,7 +34,7 @@ class BulletinIdentity(unittest.TestCase):
         frozen.start()
         self.addCleanup(frozen.stop)
 
-    def restore(self, rows, with_events=False):
+    def restore(self, rows, with_events=False, node=None):
         requests, events = [], []
         for rid, subject, body in rows:
             req, sent = lifecycle.new_request(
@@ -42,6 +44,8 @@ class BulletinIdentity(unittest.TestCase):
                 events.extend(sent)
                 events.extend(lifecycle.mark_delivered(req, NOW))
         state = dict(bots={}, requests=requests, events=events)
+        if node is not None:
+            state["node"] = node
         self.original = json.dumps(state, indent=2).encode()
         self.path.write_bytes(self.original)
         return events
@@ -85,6 +89,31 @@ class BulletinIdentity(unittest.TestCase):
                             self.check_rejected(rid)
                         else:
                             self.check_status(rows)
+
+    def test_where_and_peers_on_named_restore(self):
+        node = commands.node(self.store, "east")["node"]
+        for rid, expected in ((FIRST, None), (SECOND, "east")):
+            with self.subTest(second_id=rid):
+                rows = [(FIRST, *BULLETINS[0]), (rid, *BULLETINS[1])]
+                self.restore(rows, node=node)
+                out = io.StringIO()
+                with redirect_stdout(out), patch("wake.store.fcntl.flock") as lock:
+                    self.assertEqual(cli.main(["--root", str(self.root), "where"]), 0)
+                lock.assert_not_called()
+                reply = json.loads(out.getvalue())
+                self.assertIs(reply["ok"], True)
+                self.assertEqual(reply["node"], expected)
+                self.check_preserved()
+
+                if rid == FIRST:
+                    with self.assertRaises(StoreError):
+                        commands.peers(self.store)
+                    self.check_preserved()
+                    self.check_rejected(rid)
+                else:
+                    self.assertEqual(commands.peers(self.store)["node"], "east")
+                    self.check_preserved()
+                    self.check_status(rows)
 
     def test_restore_sequences(self):
         start = time.monotonic()
