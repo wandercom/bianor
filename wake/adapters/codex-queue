@@ -23,7 +23,7 @@ TIMEOUT = 25
 
 
 def diagnose(message):
-    if sys.stderr is None:
+    if sys.stderr is None or getattr(sys.stderr, "closed", False):
         return
     try:
         line = "codex-queue: %s\n" % message
