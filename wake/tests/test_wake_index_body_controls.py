@@ -51,6 +51,23 @@ class IndexBodyControls(unittest.TestCase):
         self.assertEqual(diagnostic, {"error": "internal", "message": "\t0"})
         self.assertEqual(shown(error), diagnostic)
 
+    def test_restored_body_must_be_text(self):
+        for body in ([], ["0"], {}, {"0": "value"}, None, 0, False):
+            with self.subTest(body=body):
+                original = dict(REQUEST, body=body)
+                restored = json.loads(json.dumps(original))
+                with self.assertRaises(TypeError):
+                    text.render(restored, "tray", NOW, "/type/view", "/type/index")
+                self.assertEqual(restored, original)
+
+    def test_large_clean_local_body(self):
+        # Local @FILE bodies have no envelope limit. Check reuse without a
+        # machine-dependent timeout for rendering under the store lock.
+        body = "abcdefg\n" * (20 * 1024 * 1024 // 8)
+        self.assertTrue(text.clean(body, keep_newline=True) is body,
+                        "cleaning rebuilt an already clean body")
+        self.check_preview(dict(REQUEST, body=body), body)
+
     def test_independent_drafts(self):
         for seed in range(10):
             rng = random.Random(seed)
