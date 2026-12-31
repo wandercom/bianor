@@ -13,6 +13,8 @@ LINE_SEPARATORS = "\u2028\u2029"
 
 _BOT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _NODE = re.compile(r"[a-z0-9-]{1,32}")
+# Unicode Cc consists of C0, DEL and C1. Only LF survives in a body.
+_BODY_CONTROLS = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 
 
 def is_bot(name):
@@ -68,12 +70,11 @@ def clean(text, keep_newline=False):
     as line breaks); any other field must stay on one line, or it could write
     a line of its own into the header of the rendered block.
     """
-    return "".join(
-        ch for ch in text
-        if (keep_newline and ch == "\n")
-        or (unicodedata.category(ch) != "Cc"
-            and (keep_newline or ch not in LINE_SEPARATORS))
-    )
+    if keep_newline:
+        # Rendering holds the store lock. Avoid rebuilding large, clean bodies.
+        return _BODY_CONTROLS.sub("", text)
+    return "".join(ch for ch in text
+                   if unicodedata.category(ch) != "Cc" and ch not in LINE_SEPARATORS)
 
 
 # Adapters drop controls other than LF. Escape every Cc allowed in a path
@@ -145,6 +146,9 @@ def render(req, bot, now, program, root):
     if earlier:
         lines.append("Handed on from: %s" % ", ".join(earlier))
     body = req["body"]
+    if not isinstance(body, str):
+        raise TypeError("request body must be a string")
+    body = clean(body, keep_newline=True)
     if not body.endswith("\n"):
         body += "\n"
     rid = req["id"]
