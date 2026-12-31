@@ -93,7 +93,10 @@ def resolve(tmux, target):
             raise Refused("incomplete tmux list-panes record: expected 8 fields")
         pane, window, index, in_mode, dead, input_off, sync, session = fields
         if by_id and pane == target or named and (session, window, index) == named.groups():
-            found.setdefault(pane, (in_mode, dead, input_off, sync))
+            flags = (in_mode, dead, input_off, sync)
+            if pane in found and found[pane] != flags:
+                raise Refused("pane %s has conflicting status flags; nothing typed" % pane)
+            found[pane] = flags
     if len(found) != 1:
         raise Refused("target %r is not exactly one pane (%d found)" % (target, len(found)))
     pane, (in_mode, dead, input_off, sync) = next(iter(found.items()))
