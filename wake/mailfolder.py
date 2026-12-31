@@ -217,7 +217,7 @@ def _once(fd, final, data):
         pass  # not every share can sync a directory; the file itself is synced
 
 
-def _try_link(fd, tmp, final):
+def _try_link(fd, tmp, final, opened):
     """Return False only when the share needs exclusive creation instead."""
     try:
         os.link(tmp, final, src_dir_fd=fd, dst_dir_fd=fd)
@@ -226,12 +226,16 @@ def _try_link(fd, tmp, final):
     except OSError as exc:
         if exc.errno not in _NO_HARD_LINKS:
             raise
+        # EPERM can also mean a directory replaced the source. Only fall
+        # back when it was our file that the share refused to link.
+        if not os.path.samestat(opened, os.lstat(tmp, dir_fd=fd)):
+            raise
         return False
     return True
 
 
 def _publish_by_link(fd, final, data):
-    """Return (published, unlink_error) so a denied unlink cannot block fallback."""
+    """Return (published, unlink_error) so a busy or protected file cannot block fallback."""
     name = ".%s.%s" % (final, secrets.token_hex(4))
     ours = False
     unlink_error = None
@@ -240,18 +244,23 @@ def _publish_by_link(fd, final, data):
             opened = os.fstat(handle)
             try:
                 _write(handle, data)
-                published = _try_link(fd, name, final)
-            finally:
-                # Check while the open handle prevents inode reuse.
+            except BaseException:
+                # Even on interruption, check while the handle prevents inode reuse.
                 ours = os.path.samestat(opened, os.lstat(name, dir_fd=fd))
+                raise
+            ours = True
+        # A share can report a delayed write error on close.
+        published = _try_link(fd, name, final, opened)
     finally:
-        # Some shares require close before unlink. Recheck for a swap during close.
+        # Some shares require close before unlink. Check for a swap during close or link.
         if ours and os.path.samestat(opened, os.lstat(name, dir_fd=fd)):
             try:
                 # A same-user writer can still swap the name between this lstat and unlink.
                 os.unlink(name, dir_fd=fd)
-            except PermissionError as exc:
-                # A share can allow exclusive creation while denying links and deletion.
+            except OSError as exc:
+                # A busy or protected name need not prevent creation on this share.
+                if exc.errno not in (errno.EBUSY, errno.EACCES, errno.EPERM):
+                    raise
                 unlink_error = exc
     return published, unlink_error
 

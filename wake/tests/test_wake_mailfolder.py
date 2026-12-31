@@ -3,6 +3,8 @@ import errno
 import os
 from pathlib import Path
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -64,6 +66,61 @@ class MailWrites(unittest.TestCase):
                 self.assertEqual(self.files(), set())
         self.successful_write()
 
+    def test_six_byte_file_limit(self):
+        # Confine the kernel's file-size limit to a child writing into this fixture.
+        limited = """
+import resource, signal, sys
+from wake import envelope, mailfolder
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (6, 6))
+result = mailfolder.write(sys.argv[1], [envelope.decode(sys.stdin.buffer.read())])
+if result != ([], {"east": "unwritable"}):
+    sys.exit(repr(result))
+"""
+        writer = subprocess.run([sys.executable, "-B", "-c", limited, self.mail],
+                                cwd=Path(__file__).resolve().parents[2], input=self.data,
+                                capture_output=True, timeout=10)
+        self.assertEqual(writer.returncode, 0, writer.stderr)
+        self.assertEqual(self.files(), set())
+        self.successful_write()
+
+    def test_sync_failure_removes_temporary_file(self):
+        with patch.object(os, "fsync", side_effect=OSError(errno.EIO, "sync failed")) as sync:
+            self.assertEqual(mailfolder.write(self.mail, [self.env]), ([], {"east": "unwritable"}))
+        self.check_closed(sync.call_args.args[0])
+        self.assertEqual(self.files(), set())
+        self.successful_write()
+
+    def test_interrupted_sync_cleans_up_and_propagates(self):
+        with patch.object(os, "fsync", side_effect=KeyboardInterrupt) as sync:
+            with self.assertRaises(KeyboardInterrupt):
+                mailfolder.write(self.mail, [self.env])
+        self.check_closed(sync.call_args.args[0])
+        self.assertEqual(self.files(), set())
+        self.successful_write()
+
+    def test_close_failure_before_publication(self):
+        env = envelope.answer(envelope.ACK, "west", "east", "sample", 1, "Bot",
+                              "2030-01-01T00:00:00Z")
+        final = self.east / (env["id"] + ".json")
+        close = os.close
+
+        def delayed_error(handle):
+            is_file = stat.S_ISREG(os.fstat(handle).st_mode)
+            close(handle)
+            if is_file:
+                raise OSError(errno.EIO, "delayed write error")
+
+        with patch.object(os, "close", delayed_error), \
+                patch.object(os, "link", wraps=os.link) as link:
+            self.assertEqual(mailfolder.write(self.mail, [env]), ([], {"east": "unwritable"}))
+        link.assert_not_called()
+        self.assertEqual(mailfolder.read(self.mail, "east", set()), [])
+        self.assertEqual(self.files(), set())
+        self.assertEqual(mailfolder.write(self.mail, [env]), ([env], {}))
+        self.assertEqual(self.files(), {final})
+        self.assertEqual(mailfolder.read(self.mail, "east", set()), [(final.name, None, env)])
+
     def test_replacement_survives(self):
         replacement = self.mail / "replacement"
         replacement.write_bytes(b"other writer")
@@ -104,6 +161,23 @@ class MailWrites(unittest.TestCase):
         self.full_disk(swap)
         survivor, = self.files()
         self.assertTrue(survivor.is_dir())
+
+    def test_link_refused_for_replacement_directory(self):
+        original = self.mail / "moved"
+
+        def refuse_link(source, destination, **kwargs):
+            temporary = self.east / source
+            temporary.rename(original)
+            temporary.mkdir()
+            raise PermissionError(errno.EPERM, "cannot link a directory")
+
+        with patch.object(os, "link", refuse_link), \
+                patch.object(os, "unlink", wraps=os.unlink) as unlink:
+            self.assertEqual(mailfolder.write(self.mail, [self.env]), ([], {"east": "unwritable"}))
+        unlink.assert_not_called()
+        survivor, = self.files()
+        self.assertTrue(survivor.is_dir())
+        self.assertEqual(original.read_bytes(), self.data)
 
     def test_temporary_name_collision_preserves_existing_file(self):
         collision = self.east / ".sample.json.01234567"
@@ -289,16 +363,22 @@ class MailWrites(unittest.TestCase):
         self.assertEqual(closed.exception.errno, errno.EBADF)
 
     def test_fallback_on_share_allowing_creation_but_not_deletion(self):
+        self.check_fallback_with_failed_deletion(errno.EPERM, errno.EPERM)
+
+    def test_fallback_with_busy_temporary_file(self):
+        self.check_fallback_with_failed_deletion(errno.ENOTSUP, errno.EBUSY)
+
+    def check_fallback_with_failed_deletion(self, link_errno, unlink_errno):
         store, key = self.pending_request()
         final = self.east / (key + ".json")
         unlink = os.unlink
 
         def deny_deletion(name, **kwargs):
             if str(name).startswith("." + final.name + "."):
-                raise PermissionError(errno.EPERM, "share denies deletion")
+                raise OSError(unlink_errno, "cannot delete temporary file")
             return unlink(name, **kwargs)
 
-        with patch.object(os, "link", side_effect=PermissionError(errno.EPERM, "no links")) as link, \
+        with patch.object(os, "link", side_effect=OSError(link_errno, "no links")) as link, \
                 patch.object(os, "unlink", deny_deletion):
             first = carry.once(store, self.mail, False)
             temporary = self.east / link.call_args.args[0]
