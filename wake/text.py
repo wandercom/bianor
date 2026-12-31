@@ -76,23 +76,23 @@ def clean(text, keep_newline=False):
     )
 
 
-# Match the line boundaries recognized by str.splitlines().
-_PATH_BREAKS = re.compile(r"[\r\n\v\f\x1c-\x1e\x85" + LINE_SEPARATORS + r"]+")
+# Escape the command delimiter and all line boundaries recognized by str.splitlines().
+_PATH_ESCAPES = re.compile(r"[`\r\n\v\f\x1c-\x1e\x85" + LINE_SEPARATORS + r"]+")
 
 
 def _quote_path(path):
-    """Keep embedded newlines out of the displayed shell command."""
-    if not _PATH_BREAKS.search(path):
+    """Keep backticks and line breaks out of the displayed shell command."""
+    if not _PATH_ESCAPES.search(path):
         return shlex.quote(path)
-    parts = _PATH_BREAKS.split(path)
-    # Only line breaks enter the format string. Path text stays in %s arguments.
+    parts = _PATH_ESCAPES.split(path)
+    # Only generated escapes enter the format string. Other text stays in %s arguments.
     # POSIX printf accepts octal byte escapes in its format string.
     escapes = {10: r"\n", 13: r"\r"}
-    breaks = [
+    runs = [
         "".join(escapes.get(byte, f"\\{byte:03o}") for byte in os.fsencode(run))
-        for run in _PATH_BREAKS.findall(path)
+        for run in _PATH_ESCAPES.findall(path)
     ]
-    fmt = "%s".join(["", *breaks, ""])
+    fmt = "%s".join(["", *runs, ""])
     return f'"$(printf \'{fmt}\' {shlex.join(parts)})"'
 
 
