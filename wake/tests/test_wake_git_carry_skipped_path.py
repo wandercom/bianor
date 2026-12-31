@@ -187,9 +187,15 @@ class GitCarrySkippedPath(unittest.TestCase):
         self.assertEqual(self.due(), [])
         self.assertEqual(self.carried(), [(env["request"], env["id"]) for env in due])
 
+    def test_staged_retry_when_new_sibling_lookup_fails_before_expiry(self):
+        self.check_retry_before_expiry(intent_to_add=False)
+
+    def test_intent_to_add_retry_when_new_sibling_lookup_fails_before_expiry(self):
+        self.check_retry_before_expiry(intent_to_add=True)
+
     @patch.dict(os.environ, clear=True, PATH=os.environ["PATH"], GIT_ALLOW_PROTOCOL="file",
                 GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
-    def test_staged_retry_when_new_sibling_lookup_fails_before_expiry(self):
+    def check_retry_before_expiry(self, *, intent_to_add):
         home = self.mail.parent
         upstream, other = home / "upstream.git", home / "other"
 
@@ -208,9 +214,12 @@ class GitCarrySkippedPath(unittest.TestCase):
         self.send("bank")
         old, bank = self.due()
 
-        # A branch lock lets add succeed but prevents the commit updating HEAD.
-        branch, = git(self.mail, "symbolic-ref", "HEAD")
-        lock = self.mail / ".git" / (branch + ".lock")
+        # An index lock stops add. A branch lock lets add finish but stops commit.
+        if intent_to_add:
+            lock = self.mail / ".git" / "index.lock"
+        else:
+            branch, = git(self.mail, "symbolic-ref", "HEAD")
+            lock = self.mail / ".git" / (branch + ".lock")
         lock.touch(exist_ok=False)
         try:
             with self.assertRaises(GitError) as failure:
@@ -218,8 +227,16 @@ class GitCarrySkippedPath(unittest.TestCase):
             self.assertEqual(failure.exception.step, "commit")
         finally:
             lock.unlink()
-        staged = [mailfolder.path(old), mailfolder.path(bank)]
-        self.assertCountEqual(git(self.mail, "diff", "--cached", "--name-only"), staged)
+        paths = [mailfolder.path(old), mailfolder.path(bank)]
+        for env in (old, bank):
+            self.assertEqual((self.mail / mailfolder.path(env)).read_bytes(), envelope.encode(env))
+        if intent_to_add:
+            self.assertEqual(git(self.mail, "ls-files"), [])
+            git(self.mail, "add", "-N", ".")
+            self.assertCountEqual(git(self.mail, "ls-files"), paths)
+            self.assertCountEqual(git(self.mail, "diff", "--name-only"), paths)
+        else:
+            self.assertCountEqual(git(self.mail, "diff", "--cached", "--name-only"), paths)
         self.assertEqual(self.carried(), [])
 
         os.environ["BIANOR_WAKE_NOW"] = "2030-01-01T00:00:05Z"
@@ -246,8 +263,12 @@ class GitCarrySkippedPath(unittest.TestCase):
         self.assertEqual(self.carried(), [(bank["request"], bank["id"])])
         self.assertEqual([env["id"] for env in self.due()], [old["id"], new["id"]])
         self.assertEqual(git(self.mail, "diff", "--cached", "--name-only"), [])
+        # The merge's first parent must already contain both recovered files.
+        self.assertCountEqual(git(upstream, "ls-tree", "-r", "--name-only", "HEAD^1"), paths)
         self.assertCountEqual(git(upstream, "ls-tree", "-r", "--name-only", "HEAD"),
-                              staged + ["quay/" + incoming + ".json"])
+                              paths + ["quay/" + incoming + ".json"])
+        self.assertEqual(git(upstream, "show", "HEAD:" + mailfolder.path(old)),
+                         envelope.encode(old).decode().splitlines())
 
         # The older file can no longer be recovered from the due list after +15s.
         os.environ["BIANOR_WAKE_NOW"] = "2030-01-01T00:00:20Z"

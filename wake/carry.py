@@ -132,10 +132,11 @@ def _recovery_paths(git, mail_dir, due):
                 if env["to_node"] in nodes and not _absent(mail_dir, env)}
     staged = set()
     if deferred:
-        # Leave unstaged siblings alone. A failed commit may have staged an
-        # older file that would block the merge and expire before the next pass.
+        # A staged file or an intent-to-add entry (git add -N) can block the
+        # merge even after its request expires and drops out of the due list.
         candidates = [path for node, path in present if node in deferred]
-        _, names = git._run("commit", ["diff", "--cached", "--name-only", "-z", "--"] + candidates)
+        _, names = git._run("commit", ["diff", "--cached", "--ita-visible-in-index",
+                                       "--name-only", "-z", "--"] + candidates)
         staged = set(names.split("\0"))
     return [path for node, path in present if node not in deferred or path in staged]
 
