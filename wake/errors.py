@@ -24,8 +24,8 @@ class GitError(Exception):
         self.step = step
 
     def __reduce__(self):
-        """Include the step for reconstruction while keeping only the message in args."""
-        return type(self), (self.step, *self.args), self.__dict__
+        """Let BaseException.__setstate__ restore args of any length after construction."""
+        return type(self), (self.step, ""), {**self.__dict__, "args": self.args}
 
 
 def shown(exc):
