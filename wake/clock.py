@@ -29,6 +29,12 @@ class _PreciseTime(datetime):
 
     __radd__ = __add__
 
+    def __sub__(self, other):
+        result = super().__sub__(other)
+        if isinstance(other, timedelta) and other == timedelta(0):
+            result.tail = getattr(self, "tail", "")
+        return result
+
     def astimezone(self, tz=None):
         result = super().astimezone(tz)
         result.tail = getattr(self, "tail", "")
