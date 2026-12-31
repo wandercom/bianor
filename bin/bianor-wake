@@ -1,11 +1,33 @@
 #!/usr/bin/env python3
 """Command line entry point for bianor-wake; see docs/WAKE.md."""
+import io
 import os
 import sys
+from contextlib import redirect_stdout
 
 program = os.path.realpath(__file__)
 sys.path.insert(0, os.path.dirname(os.path.dirname(program)))
 
 from wake.cli import main  # noqa: E402
 
-sys.exit(main(program=program))
+
+class _CheckedStdout(io.FileIO):
+    def write(self, data):
+        # TextIOWrapper reports all characters written even when unbuffered
+        # FileIO writes only a prefix or returns None for a full pipe.
+        count = super().write(data)
+        if count != len(data):
+            raise BrokenPipeError("incomplete stdout write")
+        return count
+
+
+out = sys.stdout
+if isinstance(getattr(out, "buffer", None), io.FileIO) and not os.get_blocking(out.fileno()):
+    out = io.TextIOWrapper(
+        _CheckedStdout(out.fileno(), "wb", closefd=False),
+        encoding=out.encoding, errors=out.errors,
+        line_buffering=out.line_buffering, write_through=True,
+    )
+
+with redirect_stdout(out):
+    sys.exit(main(program=program))
