@@ -55,16 +55,16 @@ def _has_state_shape(data):
             and isinstance(data.get("events"), list))
 
 
-def _has_duplicate_request_ids(requests):
+def _request_id_error(requests):
     seen = set()
     for req in requests:
         rid = req.get("id") if isinstance(req, dict) else None
         if not isinstance(rid, str):
-            continue
+            return "non-text request id"
         if rid in seen:
-            return True
+            return "duplicate request id"
         seen.add(rid)
-    return False
+    return None
 
 
 def peek_node(root):
@@ -80,7 +80,7 @@ def peek_node(root):
             data = decoder.decode(handle.read())
     except (OSError, ValueError, RecursionError):
         return None
-    if not _has_state_shape(data) or _has_duplicate_request_ids(data["requests"]):
+    if not _has_state_shape(data) or _request_id_error(data["requests"]):
         return None
     name = data.get("node")
     return name if is_node(name) else None
@@ -134,8 +134,9 @@ class Store:
         name = data.get("node")
         if name is not None and not is_node(name):
             raise StoreError("%s has an invalid node name" % self._state)
-        if _has_duplicate_request_ids(data["requests"]):
-            raise StoreError("%s has a duplicate request id" % self._state)
+        error = _request_id_error(data["requests"])
+        if error:
+            raise StoreError("%s has a %s" % (self._state, error))
         return data
 
     def _save(self, data):
