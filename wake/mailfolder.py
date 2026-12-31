@@ -201,15 +201,9 @@ def _once(fd, final, data):
     except FileNotFoundError:
         pass
     tmp = ".%s.%s" % (final, secrets.token_hex(4))
-    fallback = False
-    with _new_file(fd, tmp) as handle:
-        opened = os.fstat(handle)
-        try:
-            _write(handle, data)
-            fallback = not _try_link(fd, tmp, final)
-        finally:
-            # Keep the inode open through cleanup so it cannot be reused.
-            _remove_temporary(fd, tmp, opened, required=fallback)
+    with _temporary(fd, tmp) as handle:
+        _write(handle, data)
+        fallback = not _try_link(fd, tmp, final)
     if fallback:
         # Reuse the temporary file's descriptor slot for the destination.
         try:
@@ -236,17 +230,23 @@ def _try_link(fd, tmp, final):
     return True
 
 
-def _remove_temporary(fd, name, opened, *, required):
+@contextmanager
+def _temporary(fd, name):
+    """Remove only our own temporary name, even when writing or linking fails."""
+    ours = False
     try:
-        current = os.lstat(name, dir_fd=fd)
-        if os.path.samestat(opened, current):
-            # A same-user writer can still swap the name between lstat and unlink.
+        with _new_file(fd, name) as handle:
+            opened = os.fstat(handle)
+            try:
+                yield handle
+            finally:
+                # Check while the open handle prevents inode reuse.
+                ours = os.path.samestat(opened, os.lstat(name, dir_fd=fd))
+    finally:
+        # Some shares require close before unlink. Recheck for a swap during close.
+        if ours and os.path.samestat(opened, os.lstat(name, dir_fd=fd)):
+            # A same-user writer can still swap the name between this lstat and unlink.
             os.unlink(name, dir_fd=fd)
-    except OSError:
-        # Preserve a completed publication or the original error. Only the
-        # fallback still needs to publish and must avoid creating a second file.
-        if required:
-            raise
 
 
 @contextmanager

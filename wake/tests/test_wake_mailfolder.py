@@ -2,11 +2,13 @@
 import errno
 import os
 from pathlib import Path
+import stat
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from wake import envelope, mailfolder
+from wake import carry, commands, envelope, mailfolder
+from wake.store import Store
 
 
 class MailWrites(unittest.TestCase):
@@ -18,11 +20,13 @@ class MailWrites(unittest.TestCase):
         self.east.mkdir()
         self.other = self.east / ".other"
         self.other.write_bytes(b"prior")
+        self.other_stat = self.other.lstat()
         self.env = {"id": "sample", "to_node": "east", "body": "x" * 45}
         self.data = envelope.encode(self.env)
         self.assertEqual(len(self.data), 93)
 
     def files(self):
+        self.assertTrue(os.path.samestat(self.other_stat, self.other.lstat()))
         self.assertEqual(self.other.read_bytes(), b"prior")
         return set(self.east.iterdir()) - {self.other}
 
@@ -73,6 +77,24 @@ class MailWrites(unittest.TestCase):
         survivor, = self.files()
         self.assertEqual(survivor.read_bytes(), b"other writer")
 
+    def test_replacement_during_close_survives(self):
+        replacement = self.mail / "replacement"
+        replacement.write_bytes(b"other writer")
+        temporary = self.east / ".sample.json.01234567"
+        close = os.close
+
+        def close_then_swap(handle):
+            is_file = stat.S_ISREG(os.fstat(handle).st_mode)
+            close(handle)
+            if is_file:
+                replacement.replace(temporary)
+
+        with patch.object(mailfolder.secrets, "token_hex", return_value="01234567"), \
+                patch.object(os, "close", close_then_swap):
+            self.full_disk()
+        self.assertEqual(self.files(), {temporary})
+        self.assertEqual(temporary.read_bytes(), b"other writer")
+
     def test_replacement_directory_survives(self):
         def swap():
             temporary, = self.files()
@@ -101,11 +123,94 @@ class MailWrites(unittest.TestCase):
                 raise OSError(errno.EIO, "cleanup stat failed")
             return lstat(name, **kwargs)
 
-        with patch.object(os, "lstat", fail_cleanup):
-            self.assertEqual(mailfolder.write(self.mail, [self.env]), ([self.env], {}))
+        with patch.object(os, "lstat", fail_cleanup), \
+                patch.object(os, "unlink", wraps=os.unlink) as unlink:
+            self.assertEqual(mailfolder.write(self.mail, [self.env]), ([], {"east": "unwritable"}))
+        unlink.assert_not_called()
         temporary, = self.files() - {final}
         self.assertTrue(temporary.samefile(final))
         self.assertEqual(final.read_bytes(), self.data)
+        # The next pass recognizes the published file without rewriting it.
+        self.assertEqual(mailfolder.write(self.mail, [self.env]), ([self.env], {}))
+        self.assertEqual(self.files(), {temporary, final})
+        self.assertTrue(temporary.samefile(final))
+
+    def pending_request(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        store = Store(root.name)
+        commands.node(store, "west")
+        commands.peer(store, "east", True)
+        sent = commands.send(store, "Sender", ["Bot@east"], "Review", "Sample", 600, None)
+        return store, envelope.name("west", sent["request"], 1, envelope.REQUEST)
+
+    def check_delivered_once(self, store, key):
+        (name, reason, env), = mailfolder.read(self.mail, "east", set())
+        self.assertEqual((name, reason), (key + ".json", None))
+        self.assertEqual(env["body"], "Sample")
+        self.assertEqual((self.east / name).read_bytes(), envelope.encode(env))
+        with store.transaction() as state:
+            carried = [e["detail"] for e in state["events"] if e["kind"] == "carried"]
+        self.assertEqual(carried, [key])
+
+    def test_directory_search_denied_after_publication(self):
+        store, key = self.pending_request()
+        final = self.east / (key + ".json")
+
+        def deny_after_link(operation):
+            def checked(name, **kwargs):
+                if str(name).startswith("." + final.name + ".") and final.exists():
+                    raise PermissionError(errno.EACCES, "directory search denied")
+                return operation(name, **kwargs)
+            return checked
+
+        with patch.object(os, "lstat", deny_after_link(os.lstat)), \
+                patch.object(os, "unlink", deny_after_link(os.unlink)):
+            first = carry.once(store, self.mail, False)
+        self.assertEqual(first["written"], [])
+        self.assertEqual(first["unwritten"], [{"node": "east", "reason": "unwritable"}])
+        temporary, = self.files() - {final}
+        self.assertTrue(temporary.samefile(final))
+        self.assertEqual(carry.once(store, self.mail, False)["written"], [key])
+        self.assertEqual(carry.once(store, self.mail, False)["written"], [])
+        self.assertEqual(self.files(), {temporary, final})
+        self.assertTrue(temporary.samefile(final))
+        self.check_delivered_once(store, key)
+
+    def test_fallback_on_share_that_refuses_unlink_while_open(self):
+        store, key = self.pending_request()
+        real_open, unlink = os.open, os.unlink
+        handles = {}
+
+        def track_open(name, *args, **kwargs):
+            handle = real_open(name, *args, **kwargs)
+            if str(name).startswith("." + key + ".json."):
+                handles[name] = handle
+            return handle
+
+        def unlink_closed(name, **kwargs):
+            if name not in handles:
+                return unlink(name, **kwargs)
+            try:
+                current = os.fstat(handles[name])
+            except OSError as exc:
+                self.assertEqual(exc.errno, errno.EBADF)
+            else:
+                if os.path.samestat(current, os.lstat(name, **kwargs)):
+                    raise PermissionError(errno.EACCES, "file still open")
+            unlink(name, **kwargs)
+
+        unsupported = OSError(errno.ENOTSUP, "hard links unsupported")
+        with patch.object(os, "open", track_open), \
+                patch.object(os, "link", side_effect=unsupported) as link, \
+                patch.object(os, "unlink", unlink_closed):
+            results = [carry.once(store, self.mail, False) for _ in range(3)]
+        self.assertEqual([r["written"] for r in results], [[key], [], []])
+        self.assertEqual([r["unwritten"] for r in results], [[], [], []])
+        link.assert_called_once()
+        self.assertIn(link.call_args.args[0], handles)
+        self.assertEqual(self.files(), {self.east / (key + ".json")})
+        self.check_delivered_once(store, key)
 
     def test_fallback_stops_when_temporary_identity_is_unreadable(self):
         lstat = os.lstat
@@ -157,6 +262,7 @@ class MailWrites(unittest.TestCase):
         previous = os.umask(0o177)
         try:
             self.successful_write()
+            self.assertEqual(stat.S_IMODE((self.east / "sample.json").stat().st_mode), 0o600)
         finally:
             os.umask(previous)
 
@@ -165,8 +271,17 @@ class MailWrites(unittest.TestCase):
             before = self.files()
             with patch.object(os, "fstat", side_effect=OSError(errno.EIO, "stat failed")) as failed:
                 self.assertEqual(mailfolder.write(self.mail, [self.env]), ([], {"east": "unwritable"}))
-            self.assertLessEqual(len(self.files() - before), 1)
             self.check_closed(failed.call_args.args[0])
+            after = self.files()
+            self.assertTrue(before <= after)
+            self.assertLessEqual(len(after - before), 1)
+            for leftover in after - before:
+                self.assertTrue(leftover.name.startswith(".sample.json."))
+                self.assertEqual(leftover.read_bytes(), b"")
+        self.assertEqual(mailfolder.write(self.mail, [self.env]), ([self.env], {}))
+        final = self.east / "sample.json"
+        self.assertEqual(self.files(), after | {final})
+        self.assertEqual(final.read_bytes(), self.data)
 
     def check_closed(self, handle):
         with self.assertRaises(OSError) as closed:
