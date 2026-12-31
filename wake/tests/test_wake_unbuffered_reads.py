@@ -6,11 +6,12 @@ import os
 from pathlib import Path
 import random
 import runpy
+import select
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from typing import NamedTuple, Optional
 from unittest.mock import patch
 
@@ -218,6 +219,57 @@ class UnbufferedReads(unittest.TestCase):
                 self.assertEqual(ordinary.stdout.decode(encoding), STATUS.decode())
                 empty = Fixture(root, None, ordinary.stdout)
                 self.exercise(("status",), empty, empty)
+
+    def test_stdout_becomes_nonblocking_while_waiting_for_lock(self):
+        root = self.home / "locked"
+        root.mkdir(mode=0o700)
+        # Signal the real flock call on a separate pipe so neither CLI stream
+        # is used for synchronization and there is no startup sleep to guess.
+        observe_lock = """
+import os, runpy, sys
+ready_fd = int(sys.argv[1])
+def notify(event, args):
+    if event == "fcntl.flock":
+        os.write(ready_fd, b"L")
+sys.addaudithook(notify)
+sys.argv = sys.argv[2:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        with (root / "lock").open("w") as held, ExitStack() as children:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            ready, notify = os.pipe()
+            children.callback(os.close, ready)
+            children.callback(os.close, notify)
+
+            def start_status():
+                child = children.enter_context(subprocess.Popen(
+                    [sys.executable, "-B", "-c", observe_lock, str(notify),
+                     CLI, "--root", root, "status"],
+                    cwd=self.home, env=self.env, pass_fds=(notify,),
+                    stdin=subprocess.DEVNULL, stdout=self.writer, stderr=subprocess.PIPE))
+                children.callback(child.kill)
+                self.assertTrue(select.select([ready], [], [], 5)[0], "no lock attempt")
+                self.assertEqual(os.read(ready, 1), b"L")
+                return child
+
+            os.set_blocking(self.writer.fileno(), True)
+            first = start_status()
+            # A duplicate shares the file status flags, as in asyncio.connect_write_pipe.
+            with os.fdopen(os.dup(self.writer.fileno()), "wb", buffering=0) as duplicate:
+                self.assertTrue(os.get_blocking(duplicate.fileno()))
+                os.set_blocking(duplicate.fileno(), False)
+            filler = self.fill()
+            second = start_status()
+            fcntl.flock(held, fcntl.LOCK_UN)
+            for child in (first, second):
+                self.assertEqual(child.communicate(timeout=5)[1], b"")
+
+        self.assertEqual(self.reader.read(), filler)
+        self.assertEqual(fcntl.fcntl(self.writer, fcntl.F_GETFL), self.flags)
+        self.assertFalse((root / "state.json").exists())
+        retry = self.read_pipe(Fixture(root, None, STATUS), ("status",), replay=False)
+        self.assertEqual(retry, (0, STATUS))
+        self.assertEqual((first.returncode, second.returncode), (1, 1))
 
     def test_executable(self):
         for (size, args), pair in self.cases.items():

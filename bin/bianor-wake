@@ -37,7 +37,9 @@ class _CheckedStdout:
 
 
 out = sys.stdout
-if isinstance(getattr(out, "buffer", None), io.FileIO) and not os.get_blocking(out.fileno()):
+# A duplicate can make stdout nonblocking while a command waits for the
+# state lock. Check unbuffered text writes regardless of the initial flags.
+if isinstance(getattr(out, "buffer", None), io.FileIO):
     out = _CheckedStdout(out)
 
 with redirect_stdout(out):
