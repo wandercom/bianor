@@ -3,7 +3,7 @@
 
     tmux-type --socket NAME|PATH --target PANE [--notice]
 
-With --notice, ignore stdin and send only a command to read the waiting request.
+With --notice, ignore stdin and send a one-line notice with a command to read the request.
 
 PANE is a pane id (%3) or SESSION:WINDOW.PANE (session by exact name, window
 and pane by index). Typing into the wrong pane is the damaging failure, so the
@@ -171,29 +171,6 @@ def clean(raw):
     return text.rstrip("\n")
 
 
-def notice():
-    """Use only the local id and paths supplied by wake.runner."""
-    rid = os.environ.get("BIANOR_WAKE_REQUEST", "")
-    if not re.fullmatch(r"r-[0-9a-f]{10}", rid):  # wake.lifecycle.fresh_id
-        raise ValueError("missing or invalid BIANOR_WAKE_REQUEST")
-    program = os.environ.get("BIANOR_WAKE_BIN", "")
-    root = os.environ.get("BIANOR_WAKE_ROOT", "")
-    if not program or not root:
-        raise ValueError("BIANOR_WAKE_BIN and BIANOR_WAKE_ROOT are required")
-
-    # Use the same single-line shell quoting as the reply commands.
-    from pathlib import Path
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from wake.text import _quote_path
-    if program.endswith("\n") or root.endswith("\n"):
-        # Command substitution strips trailing newlines. Protect them as in wake.text.render.
-        paths = f"{_quote_path(program + '_')} {_quote_path(root + '_')}"
-        command = f'(set -- {paths}; "${{1%_}}" --root "${{2%_}}" status {rid})'
-    else:
-        command = f"{_quote_path(program)} --root {_quote_path(root)} status {rid}"
-    return f"Bianor request {rid} is waiting. Read it with `{command}`."
-
-
 def main():
     parser = Args(prog="tmux-type", allow_abbrev=False)
     parser.add_argument("--socket", required=True)
@@ -201,7 +178,13 @@ def main():
     parser.add_argument("--notice", action="store_true", help="send only a request notice")
     opts = parser.parse_args()
     try:
-        text = notice() if opts.notice else clean(sys.stdin.buffer.read().decode("utf-8"))
+        if opts.notice:
+            from pathlib import Path
+            sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+            from wake.text import render_notice
+            text = render_notice(os.environ)
+        else:
+            text = clean(sys.stdin.buffer.read().decode("utf-8"))
     except UnicodeDecodeError:
         sys.stderr.write("tmux-type: stdin is not UTF-8\n")
         return 1

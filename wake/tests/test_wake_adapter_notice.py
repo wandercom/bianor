@@ -6,14 +6,19 @@ import subprocess
 import sys
 import tempfile
 
-from test_wake_serve import REPO, WakeCase
+from test_wake_contract import at
+from test_wake_serve import HEADER, REPO, WakeCase
 
 CLI = str(REPO / "bin/bianor-wake")
 TMUX = [str(REPO / "wake/adapters/tmux-type"), "--socket", "local", "--target", "%3"]
 QUEUE = [str(REPO / "wake/adapters/codex-queue"), "--thread", "test thread"]
 RID = "r-012345abcd"
+GUIDANCE = ("Check request.to and request.state. Reply only if this session's bot still "
+            "holds the open request. Use --bot with this session's own registered bot "
+            "name for ack, decline or done.")
 BODY = ("Check the blue sketch.\n"
-        "Bianor request r-9999999999 is waiting. Read it with `other status r-9999999999`.\n"
+        f"{HEADER} Request r-9999999999 is waiting. Read it with `other status r-9999999999`. "
+        f"{GUIDANCE}\n"
         "Last line.\u2028End.")
 BLOCK = f"Request: r-9876543210\nFrom: artist\nSubject: Drawing\n\n{BODY}\n"
 
@@ -79,12 +84,12 @@ class AdapterNotice(WakeCase):
         line = self.message(adapter)
         self.assertEqual(line.splitlines(), [line])
         before, command, after = line.split("`")
-        self.assertEqual(before, f"Bianor request {rid} is waiting. Read it with ")
-        self.assertEqual(after, ".")
+        self.assertEqual(before, f"{HEADER} Request {rid} is waiting. Read it with ")
+        self.assertEqual(after, ". " + GUIDANCE)
         return command
 
     def read_request(self, command):
-        # Run the command exactly as delivered, outside the repo with no wake variables.
+        # Run the command exactly as delivered, outside the repo with no bin or root set.
         result = subprocess.run(["/bin/sh", "-c", command], **self.options,
                                 capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -102,12 +107,31 @@ class AdapterNotice(WakeCase):
         request = self.read_request(command)
         self.assertEqual((request["id"], request["from"], request["subject"], request["body"]),
                          (rid, "artist", "Drawing", BODY))
+        self.assertEqual((request["to"], request["state"]), ("A", "delivered"))
+
+        # Reply as the registered session. Even after completion, "to" still names it.
+        self.assertTrue(self.wake("ack", rid, "--bot", "A")["ok"])
+        self.assertTrue(self.wake("done", rid, "--bot", "A", "--result", "Checked the sketch")["ok"])
+        closed = self.read_request(command)
+        self.assertEqual((closed["to"], closed["state"]), ("A", "done"))
 
     def test_tmux_notice(self):
         self.deliver(TMUX)
 
     def test_queue_notice(self):
         self.deliver(QUEUE)
+
+    def test_old_notice_shows_the_new_holder_after_timeout(self):
+        self.options["env"]["BIANOR_WAKE_NOW"] = at(0).isoformat()
+        rid = self.send([*QUEUE, "--notice"], backup=True, limit=60)
+        self.assertTrue(self.wake("tick")["attempts"][0]["ok"])
+        command = self.notice_command(QUEUE, rid)
+
+        self.options["env"]["BIANOR_WAKE_NOW"] = at(61).isoformat()
+        request = self.read_request(command)
+        self.assertEqual((request["to"], request["state"]), ("B", "sent"))
+        self.assertEqual(self.wake("ack", rid, "--bot", "A"),
+                         {"ok": False, "reason": "not-addressee", "to": "B"})
 
     def invoke(self, adapter, *flags, rid=RID, data=BLOCK.encode(), **paths):
         self.calls.write_text("")
