@@ -1,5 +1,7 @@
 """A file written locally can still fail Git carry's presence check."""
+import errno
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,8 +24,9 @@ class GitCarrySkippedPath(unittest.TestCase):
         for node in ("reef", "bank"):
             commands.peer(self.store, node, True)
 
-    def send(self, node, subject="map"):
-        sent = commands.send(self.store, "sender", ["fin@" + node], subject, "review", 300, None)
+    def send(self, node, subject="map", ack_within=300):
+        sent = commands.send(self.store, "sender", ["fin@" + node], subject, "review",
+                             ack_within, None)
         self.assertFalse(sent["duplicate"])
 
     def due(self):
@@ -49,6 +52,7 @@ class GitCarrySkippedPath(unittest.TestCase):
         # On retry Git can see the same unchanged path before and after the pull.
         committed = set()
         with patch.object(gitmail, "Git", autospec=True) as git:
+            git.return_value._run.return_value = (0, "")  # Nothing staged.
             git.return_value.commit.side_effect = committed.update
             result = carry._pass(self.store, self.mail, use_git=True)
         self.assertTrue(result["ok"])
@@ -129,6 +133,7 @@ class GitCarrySkippedPath(unittest.TestCase):
         # until the write and its confirmation can both succeed.
         with patch.object(gitmail, "Git", autospec=True) as git, \
                 patch.object(os, "lstat", fail_before_pull):
+            git.return_value._run.return_value = (0, "")  # Both files are unstaged.
             result = carry._pass(self.store, self.mail, use_git=True)
         git.return_value.assert_has_calls([call.commit([mailfolder.path(bank)]), call.pull()])
         git.return_value.commit.assert_called_with([mailfolder.path(env) for env in due])
@@ -181,6 +186,84 @@ class GitCarrySkippedPath(unittest.TestCase):
         self.assertEqual(result["unwritten"], [])
         self.assertEqual(self.due(), [])
         self.assertEqual(self.carried(), [(env["request"], env["id"]) for env in due])
+
+    @patch.dict(os.environ, clear=True, PATH=os.environ["PATH"], GIT_ALLOW_PROTOCOL="file",
+                GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    def test_staged_retry_when_new_sibling_lookup_fails_before_expiry(self):
+        home = self.mail.parent
+        upstream, other = home / "upstream.git", home / "other"
+
+        def git(repo, *args):
+            result = subprocess.run(["git", *args], cwd=repo, stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, (args, result.stderr))
+            return result.stdout.splitlines()
+
+        git(home, "init", "--bare", upstream)
+        git(home, "clone", upstream, self.mail)
+        git(home, "clone", upstream, other)
+        os.environ["BIANOR_WAKE_NOW"] = "2030-01-01T00:00:00Z"
+        commands.register(self.store, "fin", "listener", None)
+        self.send("reef", ack_within=15)
+        self.send("bank")
+        old, bank = self.due()
+
+        # A branch lock lets add succeed but prevents the commit updating HEAD.
+        branch, = git(self.mail, "symbolic-ref", "HEAD")
+        lock = self.mail / ".git" / (branch + ".lock")
+        lock.touch(exist_ok=False)
+        try:
+            with self.assertRaises(GitError) as failure:
+                carry._pass(self.store, self.mail, use_git=True)
+            self.assertEqual(failure.exception.step, "commit")
+        finally:
+            lock.unlink()
+        staged = [mailfolder.path(old), mailfolder.path(bank)]
+        self.assertCountEqual(git(self.mail, "diff", "--cached", "--name-only"), staged)
+        self.assertEqual(self.carried(), [])
+
+        os.environ["BIANOR_WAKE_NOW"] = "2030-01-01T00:00:05Z"
+        self.send("reef", "compass")
+        new = self.due()[-1]
+        peer = Store(home / "peer")
+        commands.node(peer, "bank")
+        commands.peer(peer, "quay", True)
+        commands.send(peer, "sender", ["fin@quay"], "chart", "review", 300, None)
+        incoming, = carry._pass(peer, other, use_git=True)["written"]
+        lstat = os.lstat
+
+        def fail_new_lookup(name, **kwargs):
+            if name == new["id"] + ".json":
+                raise OSError(errno.EIO, "temporary I/O failure")
+            return lstat(name, **kwargs)
+
+        os.environ["BIANOR_WAKE_NOW"] = "2030-01-01T00:00:10Z"
+        with patch.object(os, "lstat", fail_new_lookup):
+            result = carry._pass(self.store, self.mail, use_git=True)
+        self.assertEqual(result["written"], [bank["id"]])
+        self.assertEqual(result["unwritten"], [{"node": "reef", "reason": "unwritable"}])
+        self.assertEqual(result["taken"], [incoming])
+        self.assertEqual(self.carried(), [(bank["request"], bank["id"])])
+        self.assertEqual([env["id"] for env in self.due()], [old["id"], new["id"]])
+        self.assertEqual(git(self.mail, "diff", "--cached", "--name-only"), [])
+        self.assertCountEqual(git(upstream, "ls-tree", "-r", "--name-only", "HEAD"),
+                              staged + ["quay/" + incoming + ".json"])
+
+        # The older file can no longer be recovered from the due list after +15s.
+        os.environ["BIANOR_WAKE_NOW"] = "2030-01-01T00:00:20Z"
+        retry = carry._pass(self.store, self.mail, use_git=True)
+        self.assertEqual(retry["written"], [new["id"]])
+        self.assertEqual(retry["taken"], [])
+        self.assertEqual(retry["unwritten"], [])
+        self.assertEqual(commands.status(self.store, old["request"])["request"]["state"],
+                         "unclaimed")
+        self.assertIn(mailfolder.path(new), git(upstream, "ls-tree", "-r", "--name-only", "HEAD"))
+        self.assertEqual(self.due(), [])
+
+        os.environ["BIANOR_WAKE_NOW"] = "2030-01-01T00:00:30Z"
+        idle = carry._pass(self.store, self.mail, use_git=True)
+        self.assertEqual(idle, dict(ok=True, written=[], taken=[], refused=[], unwritten=[]))
+        self.assertEqual(self.carried(), [(env["request"], env["id"]) for env in (bank, new)])
 
     def test_failed_probe_preserves_incoming_mail_and_other_write_errors(self):
         commands.peer(self.store, "cove", True)

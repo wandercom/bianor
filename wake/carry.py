@@ -5,8 +5,8 @@ The order of a pass is what makes it safe to fail anywhere:
 1. Take the pass lock, so two passes on one root never run over each other.
 2. Under the state lock: apply due hand-overs and work out which envelopes
    must be written. Nothing is marked.
-3. Git mode: commit files left by an earlier pass, then pull. New envelopes
-   without files must not strand a staged sibling that would stop a merge.
+3. Git mode: recover files left by an earlier pass, then pull. A confirmed
+   staged file must not block a merge when a sibling cannot be checked.
 4. Read this node's entries. No lock is held: a mounted share can hang.
 5. Write the envelopes that are due. A name that is already there counts. A
    destination directory that cannot be written into is skipped and reported;
@@ -102,8 +102,8 @@ def _pass_lock(root, stop):
 def _absent(mail_dir, env):
     """Check for a missing name without following a destination symlink.
 
-    ``present`` returns False for both missing files and I/O errors. Only a
-    definite absence can be ignored while recovering an older sibling.
+    ``present`` returns False for both missing files and I/O errors. A new
+    name that is definitely absent need not hold up older files.
     """
     node, name = os.path.split(mailfolder.path(env))
     try:
@@ -119,21 +119,25 @@ def _absent(mail_dir, env):
     return False
 
 
-def _confirmed(mail_dir, envelopes, *, before_pull=False):
-    """Defer a whole destination on a failed probe, ignoring new names only before pull."""
-    confirmed, unconfirmed = [], []
-    for env in envelopes:
+def _recovery_paths(git, mail_dir, due):
+    """Recover confirmed files before pull, without crediting any destination."""
+    present, missing = [], []
+    for env in due:
         if mailfolder.present(mail_dir, env):
-            confirmed.append(env)
+            present.append((env["to_node"], mailfolder.path(env)))
         else:
-            unconfirmed.append(env)
-    if before_pull:
-        # Only a sibling of a recovery candidate needs a second lookup.
-        nodes = {env["to_node"] for env in confirmed}
-        unconfirmed = [env for env in unconfirmed
-                       if env["to_node"] in nodes and not _absent(mail_dir, env)]
-    deferred = {env["to_node"] for env in unconfirmed}
-    return [env for env in confirmed if env["to_node"] not in deferred], deferred
+            missing.append(env)
+    nodes = {node for node, _ in present}
+    deferred = {env["to_node"] for env in missing
+                if env["to_node"] in nodes and not _absent(mail_dir, env)}
+    staged = set()
+    if deferred:
+        # Leave unstaged siblings alone. A failed commit may have staged an
+        # older file that would block the merge and expire before the next pass.
+        candidates = [path for node, path in present if node in deferred]
+        _, names = git._run("commit", ["diff", "--cached", "--name-only", "-z", "--"] + candidates)
+        staged = set(names.split("\0"))
+    return [path for node, path in present if node not in deferred or path in staged]
 
 
 def _pass(store, mail_dir, use_git):
@@ -148,14 +152,15 @@ def _pass(store, mail_dir, use_git):
     git = gitmail.Git(mail_dir, node, store.root) if use_git else None
     if git:
         git.check()
-        recovered, _ = _confirmed(mail_dir, due, before_pull=True)
-        git.commit([mailfolder.path(env) for env in recovered])
+        git.commit(_recovery_paths(git, mail_dir, due))
         git.pull()
     entries = mailfolder.read(mail_dir, node, settled)
     written, unwritten = mailfolder.write(mail_dir, due)
     if git:
-        written, deferred = _confirmed(mail_dir, written)
-        unwritten.update({node: "unwritable" for node in deferred})
+        for env in written:
+            if not mailfolder.present(mail_dir, env):
+                unwritten[env["to_node"]] = "unwritable"
+        written = [env for env in written if env["to_node"] not in unwritten]
         paths = [mailfolder.path(env) for env in written]
         git.commit(paths)
         git.push()
