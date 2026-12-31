@@ -44,6 +44,9 @@ def diagnose(message):
                 line.encode(encoding, errors)
             except UnicodeEncodeError:
                 line = line.encode(encoding, "backslashreplace").decode(encoding)
+            except LookupError:
+                # The stream keeps its encoder even if its alias was unregistered.
+                pass
         sys.stderr.write(line)
         sys.stderr.flush()
     except UnicodeError:

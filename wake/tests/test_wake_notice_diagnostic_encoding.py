@@ -1,5 +1,6 @@
 """Reject bad --notice values without running tmux or reading a request."""
 import argparse
+import codecs
 from contextlib import redirect_stderr
 import io
 from pathlib import Path
@@ -53,6 +54,36 @@ class NoticeDiagnosticEncoding(unittest.TestCase):
                     ("ascii", value), ("ascii", "e"),
                     ("utf-8", value), ("utf-8", "e"),
                 ])
+
+    def test_utf8_stream_outlives_its_encoding_alias(self):
+        raw = io.BytesIO()
+        if hasattr(codecs, "unregister"):
+            def alias(name):
+                if name == "utf8mb4":
+                    return codecs.lookup("utf-8")
+
+            codecs.register(alias)
+            try:
+                stream = io.TextIOWrapper(raw, encoding="utf8mb4")
+            finally:
+                codecs.unregister(alias)
+        else:
+            # Python 3.9 cannot unregister codecs. Expose the same stale name.
+            class AliasedUTF8(io.TextIOWrapper):
+                encoding = "utf8mb4"
+
+            stream = AliasedUTF8(raw, encoding="utf-8")
+
+        with stream, redirect_stderr(stream):
+            with self.assertRaises(LookupError):
+                codecs.lookup(stream.encoding)
+            for value in ("é", "e", "x" * 280 + "é"):
+                with self.subTest(value=value):
+                    start = raw.tell()
+                    self.reject(value)
+                    self.assertIs(sys.stderr, stream)
+                    expected = (self.diagnostic(value) + "\n").encode("utf-8")
+                    self.assertEqual(raw.getvalue()[start:], expected)
 
     def test_unencodable_fallback_leaves_stderr_usable(self):
         # CP864 cannot encode the ASCII percent sign, even after escaping the accent.
