@@ -87,3 +87,20 @@ class NoticeDiagnosticEncoding(unittest.TestCase):
                                  "exit status 2: " + line[:200])
                 err.seek(0)
                 self.assertEqual(err.read(), line + "\n")
+
+    def test_codec_errors_preserve_exit_and_later_diagnostics(self):
+        # IDNA treats everything before the dot as one label. With the
+        # diagnostic prefix, the accented version can raise plain UnicodeError.
+        cases = (("idna", "cafe.fr"), ("idna", "café.fr"), ("undefined", "é"))
+        for encoding, value in cases:
+            raw = io.BytesIO()
+            with self.subTest(encoding=encoding, value=value):
+                with io.TextIOWrapper(raw, encoding="utf-8") as stream, redirect_stderr(stream):
+                    stream.reconfigure(encoding=encoding, errors="strict")
+                    self.reject(value)
+                    self.assertIs(sys.stderr, stream)
+                    stream.reconfigure(encoding="utf-8", errors="strict")
+                    start = raw.tell()
+                    self.reject("é")
+                    expected = (self.diagnostic("é") + "\n").encode("utf-8")
+                    self.assertEqual(raw.getvalue()[start:], expected)

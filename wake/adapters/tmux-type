@@ -40,8 +40,9 @@ def diagnose(message):
         except UnicodeEncodeError:
             sys.stderr.write(line.encode("ascii", "backslashreplace").decode("ascii"))
         sys.stderr.flush()
-    except UnicodeEncodeError:
-        # Even ASCII can fail on some streams. Leave stderr available for later messages.
+    except UnicodeError:
+        # Some codecs raise plain UnicodeError or reject even the ASCII fallback.
+        # Leave stderr available for later messages.
         return
     except OSError:
         # A retry at interpreter shutdown would replace the exit status with 120.
