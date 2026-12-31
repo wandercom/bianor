@@ -1,7 +1,11 @@
 """Copying a diagnostic preserves edits to its argument tuple."""
 
 import copy
+from pathlib import Path
 import random
+import subprocess
+import sys
+from textwrap import dedent
 import unittest
 
 from wake.errors import GitError, StoreError, shown
@@ -39,6 +43,61 @@ class DiagnosticArgs(unittest.TestCase):
             with self.subTest(clone=clone.__name__):
                 self.check_copy(clone, exc, ("edited",),
                                 {"error": "git", "step": "pull", "message": "edited"})
+
+    def test_deep_metadata(self):
+        # Run at module scope so unittest's stack frames don't consume the
+        # recursion budget needed to copy all 496 dictionaries.
+        script = dedent("""
+            import copy
+            import json
+            import unittest
+            from wake.errors import GitError, shown
+
+            exc = GitError("pull", "x")
+            exc.args = ("edited",)
+            depth = 496
+            exc.details = json.loads('{"a":' * depth + '0' + '}' * depth)
+            snapshot = copy.deepcopy(exc)
+
+            check = unittest.TestCase()
+            check.assertEqual(snapshot.args, ("edited",))
+            check.assertEqual(shown(snapshot), {
+                "error": "git", "step": "pull", "message": "edited"})
+            check.assertEqual(shown(snapshot), copy.deepcopy(shown(exc)))
+            original, copied = exc.details, snapshot.details
+            for _ in range(depth):
+                check.assertIsNot(copied, original)
+                original, copied = original["a"], copied["a"]
+            check.assertEqual(copied, 0)
+
+            # A direct argument fits one level deeper than a value in __dict__.
+            edited = GitError("pull", "x")
+            edited.args = ({"a": exc.details},)
+            snapshot = copy.deepcopy(edited)
+            check.assertIsNot(snapshot.args[0], edited.args[0])
+            check.assertEqual(shown(snapshot), copy.deepcopy(shown(edited)))
+        """)
+        result = subprocess.run([sys.executable, "-B", "-c", script],
+                                cwd=Path(__file__).resolve().parents[2],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr[-1000:])
+
+    def test_deepcopy_preserves_shared_references(self):
+        exc = GitError("pull", "x")
+        exc.details = {"notes": ["edited"], "source": exc}
+        exc.args = ("failure", exc.details["notes"])
+        exc.details["saved"] = exc.args
+        exc.details["notes"].append(exc.details["saved"])
+        snapshot = copy.deepcopy(exc)
+        self.assertIs(snapshot.details["source"], snapshot)
+        self.assertIs(snapshot.args[1], snapshot.details["notes"])
+        self.assertIs(snapshot.args[1][-1], snapshot.details["saved"])
+        self.assertIs(snapshot.details["saved"][1], snapshot.args[1])
+        # Preserve tuple identity wherever the runtime exposes it through args.
+        self.assertEqual(snapshot.args is snapshot.details["saved"],
+                         exc.args is exc.details["saved"])
+        self.assertIsNot(snapshot.args[1], exc.args[1])
+        self.assertEqual(shown(snapshot), shown(exc))
 
     def test_previous_dictionary_state(self):
         for message, state in (("saved", {"step": "push"}),

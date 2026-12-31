@@ -1,5 +1,7 @@
 """Exceptions that the command line turns into exit codes."""
 
+from copy import deepcopy
+
 
 class UsageError(Exception):
     """The caller gave something invalid; exit code 2."""
@@ -26,6 +28,19 @@ class GitError(Exception):
     def __reduce__(self):
         """Restore edited args separately from the two constructor arguments."""
         return type(self), (self.step, ""), (self.args, self.__dict__)
+
+    def __deepcopy__(self, memo):
+        """Copy each argument and the metadata at their original nesting depth."""
+        snapshot = type(self)(self.step, "")
+        memo[id(self)] = snapshot
+        args = self.args
+        args_id = id(args)
+        if args_id not in memo:
+            items = [deepcopy(arg, memo) for arg in args]
+            # A cycle through an argument may already have copied the tuple.
+            memo.setdefault(args_id, tuple(items))
+        snapshot.__setstate__((memo[args_id], deepcopy(self.__dict__, memo)))
+        return snapshot
 
     def __setstate__(self, state):
         """On PyPy, updating __dict__ alone leaves the exception message blank."""
