@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from copy import deepcopy
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -114,6 +115,40 @@ class OrchardHolders(unittest.TestCase):
 
     def test_one_line_history_with_wrapped_body(self):
         self.check_valid([self.plums])
+
+    def test_restored_labels_before_timed_handoff(self):
+        pending, _ = lifecycle.new_request(
+            self.plums["id"], None, "grower", ["rowPlums.", "tray", "bin", "shed"],
+            self.plums["subject"], self.plums["body"], 60, None, NOW)
+        current = deepcopy(pending)
+        current["holders"][-1]["bot"] = "row\n\nPlums."
+        queued = deepcopy(pending)
+        queued["to"][1] = "tr\u2028ay"
+        later = deepcopy(pending)
+        later["to"][2] = "bin\r"
+
+        overdue = NOW + timedelta(seconds=61)
+        for source, row in (("current", current), ("next", queued), ("later", later)):
+            with self.subTest(source=source):
+                for instant in (NOW, overdue):
+                    with patch.object(clock, "now", return_value=instant):
+                        self.check_rejected([row])
+
+        self.restore([pending])
+        with patch.object(clock, "now", return_value=overdue):
+            moved = commands.status(self.store, pending["id"])["request"]
+        self.assertEqual(moved["to"], "tray")
+
+        # Reopen directly so a second status call can't repeat an unsaved timeout.
+        self.original = self.path.read_bytes()
+        with Store(self.root).transaction() as data:
+            reopened = lifecycle.view(data["requests"][0])
+        self.assertEqual(reopened, moved)
+        self.assertEqual(reopened["body"], pending["body"])
+        self.check_preview("orchard")
+        header, message = self.render(reopened)
+        self.assertEqual(header.splitlines()[-1], "Handed on from: rowPlums.")
+        self.assertEqual(opening(message), pending["subject"])
 
     def test_staged_and_batch_restores_then_recovery(self):
         for reverse in (False, True):

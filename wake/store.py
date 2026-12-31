@@ -55,6 +55,19 @@ def _has_state_shape(data):
             and isinstance(data.get("events"), list))
 
 
+def _holder_labels(req):
+    # A hand-over moves the current holder into the "Handed on from:" line
+    # and copies the next holder from the request's route.
+    holders = req.get("holders")
+    if isinstance(holders, list):
+        for holder in holders:
+            if isinstance(holder, dict):
+                yield holder.get("bot")
+    route = req.get("to")
+    if isinstance(route, list):
+        yield from route
+
+
 def _request_error(requests):
     seen = set()
     for req in requests:
@@ -68,14 +81,9 @@ def _request_error(requests):
             return "duplicate request id"
         seen.add(rid)
 
-        # The earlier holders share a single "Handed on from:" header line.
-        holders = req.get("holders")
-        if not isinstance(holders, list):
-            continue
-        for holder in holders[:-1]:
-            bot = holder.get("bot") if isinstance(holder, dict) else None
+        for bot in _holder_labels(req):
             if isinstance(bot, str) and bot and bot.splitlines() != [bot]:
-                return "multiline previous holder label"
+                return "multiline holder label"
     return None
 
 
