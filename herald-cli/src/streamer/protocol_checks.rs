@@ -154,6 +154,10 @@ async fn auth_errors_preserve_reason_and_distinguish_unexpected_replies() {
             "auth rejected: expired",
         ),
         (
+            json!({"type":"auth_error","reason":"invalid API key"}),
+            "auth rejected: invalid API key",
+        ),
+        (
             json!({"type":"ack_ok","message_id":"early"}),
             "unexpected auth response",
         ),
