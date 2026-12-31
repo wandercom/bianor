@@ -13,7 +13,10 @@ when that run exited 0; 1 otherwise (reason on stderr); 2 on bad options.
 """
 import argparse
 import codecs
+import ctypes
+import errno
 import os
+import select
 import shutil
 import signal
 import subprocess
@@ -47,224 +50,228 @@ class Args(argparse.ArgumentParser):
         sys.exit(2)
 
 
-def process_ids(parent=None):
-    import ctypes
-    libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
-    size = 2048
-    while True:
-        pids = (ctypes.c_int * size)()
-        if parent is None:
-            count = libproc.proc_listallpids(pids, ctypes.sizeof(pids))
+class LinuxWorkers:
+    """A subreaper adopts detached workers, even while it is stopped."""
+
+    def __init__(self, owner):
+        self.owner_id = owner
+        if owner == os.getpid():
+            libc = ctypes.CDLL(None, use_errno=True)
+            enabled = ctypes.c_int()
+            if (libc.prctl(36, 1, 0, 0, 0) != 0 or  # PR_SET_CHILD_SUBREAPER
+                    libc.prctl(37, ctypes.byref(enabled), 0, 0, 0) != 0 or
+                    not enabled.value):
+                raise OSError("cannot adopt queue workers")
+        self.path = "/proc/%d/task/%d/children" % (owner, owner)
+        self.children()
+        # The adapter may have to signal children of the stopped supervisor.
+        # Verify pidfd support before allowing the invocation to start.
+        fd = os.pidfd_open(owner)
+        try:
+            signal.pidfd_send_signal(fd, 0)
+        finally:
+            os.close(fd)
+
+    def children(self):
+        with open(self.path) as handle:
+            return set(map(int, handle.read().split()))
+
+    def kill_workers(self):
+        # Each death brings the next generation directly under the subreaper.
+        # Pin the PID before rechecking membership, and ignore zombies (a
+        # stopped supervisor cannot reap those until it resumes).
+        found = False
+        for pid in self.children():
+            try:
+                fd = os.pidfd_open(pid)
+                try:
+                    if pid in self.children() and not select.select([fd], [], [], 0)[0]:
+                        signal.pidfd_send_signal(fd, signal.SIGKILL)
+                        found = True
+                finally:
+                    os.close(fd)
+            except ProcessLookupError:
+                continue
+        return found
+
+
+class DarwinWorkers:
+    """Workers attributed to one private, still-live queue supervisor.
+
+    A Darwin fork notification doesn't include the child's PID. An
+    intermediate parent can exit before we see it, and an orphan's exec
+    can replace its parent ID with 1. Kernel responsibility survives both.
+    """
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.libc = ctypes.CDLL(None)
+        # Resolve the signal API and verify isolation before opening the gate.
+        self.send = self.libc.proc_signal_with_audittoken
+        self.responsible = self.libc.responsibility_get_uniqueid_responsible_for_pid
+        self.responsible.restype = ctypes.c_uint64
+        self.owner_id, _ = self.identity(owner)
+        if not self.owner_id or self.responsible(owner) != self.owner_id:
+            raise OSError("cannot isolate queue workers")
+
+    def identity(self, pid):
+        # PROC_PIDUNIQIDENTIFIERINFO: UUID, unique ID, parent ID, exec version.
+        info = (ctypes.c_uint64 * 7)()
+        size = ctypes.sizeof(info)
+        if self.libc.proc_pidinfo(pid, 17, 0, info, size) == size:
+            return info[2], info[4] & 0xffffffff
+        return None, None
+
+    def process_ids(self):
+        size = 2048
+        while True:
+            pids = (ctypes.c_int * size)()
+            count = self.libc.proc_listallpids(pids, ctypes.sizeof(pids))
             if count <= 0:
                 raise OSError("cannot list processes")
-        else:
-            count = libproc.proc_listchildpids(parent, pids, ctypes.sizeof(pids))
-            if count <= 0:
-                return []
-        if count < size:
-            return pids[:count]
-        size *= 2
+            if count < size:
+                return pids[:count]
+            size *= 2
+
+    def kill_workers(self):
+        found = False
+        for pid in self.process_ids():
+            if pid <= 1 or pid == self.owner or self.responsible(pid) != self.owner_id:
+                continue
+            found = True
+            _, version = self.identity(pid)
+            if version is None or self.responsible(pid) != self.owner_id:
+                continue
+            # Ask the kernel to check PID and version at signal time. If
+            # the PID is reused or exec races us, look again next pass.
+            token = (ctypes.c_uint32 * 8)()
+            token[5], token[7] = pid, version
+            error = self.send(token, signal.SIGKILL)
+            if error not in (0, errno.ESRCH):
+                raise OSError(error, os.strerror(error))
+        return found
 
 
-def pipe_owner(reader):
-    # Darwin pipe_fdinfo ends with the two handles and a status word.
-    # Retain our copy of the EOF-only stdin so its handle cannot be reused.
-    import ctypes
-    libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
-    info = (ctypes.c_uint64 * 23)()
-    handle = os.fstat(reader).st_ino
-
-    def matches(pid, fd=0):
-        size = libproc.proc_pidfdinfo(pid, fd, 6, info, ctypes.sizeof(info))
-        return size == ctypes.sizeof(info) and info[20] == handle
-
-    if not handle or not matches(os.getpid(), reader):
-        raise OSError("cannot identify queue pipe")
-    # Keep a second reference across exec. A worker can redirect all three
-    # standard streams while the fork monitor is descheduled.
-    return lambda pid: matches(pid, reader) or matches(pid)
-
-
-def enable_subreaper():
-    import ctypes
-    libc = ctypes.CDLL(None, use_errno=True)
-    enabled = ctypes.c_int()
-    if (libc.prctl(36, 1, 0, 0, 0) != 0 or  # PR_SET_CHILD_SUBREAPER
-            libc.prctl(37, ctypes.byref(enabled), 0, 0, 0) != 0 or
-            not enabled.value):
-        raise OSError("cannot adopt queue workers")
-    children = "/proc/thread-self/children"
-    with open(children) as handle:
-        handle.read()
-    return children
-
-
-def reap_workers(children, limit):
-    # Only signal our own children. Killing and reaping each generation
-    # brings even double-forked, new-session workers under the subreaper.
-    while time.monotonic() < limit:
-        try:
-            while os.waitpid(-1, os.WNOHANG)[0]:
-                pass
-        except ChildProcessError:
+def stop_workers(workers):
+    limit = time.monotonic() + 1
+    empty = False
+    while True:
+        found = workers.kill_workers()
+        # A parent can exit mid-snapshot after forking a new worker.
+        if empty and not found:
             return
-        with open(children) as handle:
-            for pid in map(int, handle.read().split()):
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+        if time.monotonic() >= limit:
+            if found:
+                raise OSError("cannot stop queue workers")
+            return
+        empty = not found
         time.sleep(.01)
 
 
-def birth_identity(pid):
-    import ctypes
-    libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
-    # PROC_PIDUNIQIDENTIFIERINFO: UUID, unique ID, original parent's
-    # unique ID. The latter survives reparenting to launchd and exec.
-    info = (ctypes.c_uint64 * 7)()
-    if libproc.proc_pidinfo(pid, 17, 0, info, 56) == 56:
-        return info[2], info[3]
-    return None, None
+def track_workers(owner):
+    if sys.platform == "linux":
+        return LinuxWorkers(owner)
+    if sys.platform == "darwin":
+        return DarwinWorkers(owner)
+    raise OSError("cannot track queue workers on this platform")
 
 
-def observe(root):
-    # Run outside the adapter so suspending it cannot suspend fork collection.
-    import select
-    # A group cancellation must leave the observer alive until pipe EOF.
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    events = select.kqueue()
-    known = set()
-    uid, _ = birth_identity(root)
-    if not uid:
-        return
-    known.add(uid)
-    events.control([select.kevent(0, filter=select.KQ_FILTER_READ,
-                                  flags=select.KQ_EV_ADD)], 0)
-
-    def watch(pid):
-        try:
-            events.control([select.kevent(pid, filter=select.KQ_FILTER_PROC,
-                            flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_FORK)], 0)
-        except OSError:
-            pass  # Already exited. Its birth identity is still useful.
-
-    def record(parent):
-        for pid in process_ids(parent):
-            if pid <= 0:
-                continue
-            uid, origin = birth_identity(pid)
-            if uid and origin in known and uid not in known:
-                known.add(uid)
-                watch(pid)
-                record(pid)
-
-    events.control([select.kevent(root, filter=select.KQ_FILTER_PROC,
-                                  flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_FORK)], 0)
-    print(uid, flush=True)  # The adapter holds the exec gate until this point.
-    while True:
-        for event in events.control(None, 32):
-            if event.filter == select.KQ_FILTER_READ:
-                print(*known)
-                return
-            if event.fflags & select.KQ_NOTE_FORK:
-                record(event.ident)
+SUPERVISE = "import runpy,sys; runpy.run_path(sys.argv[1])['supervise'](*sys.argv[2:])"
+ISOLATE = "import runpy,sys; runpy.run_path(sys.argv[1])['exec_owner'](sys.argv[1:])"
 
 
-def track_forks(root, marker, deadline):
-    import ctypes
-    import select
-    libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
-    script = "import runpy, sys; runpy.run_path(sys.argv[1])['observe'](int(sys.argv[2]))"
-    observer = subprocess.Popen(
-        [sys.executable, "-I", "-S", "-c", script, __file__, str(root)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+def exec_owner(args):
+    """Give just this invocation its own Darwin responsibility identity."""
+    libc = ctypes.CDLL(None)
+    attrs = ctypes.c_void_p()
+    ref = ctypes.byref(attrs)
+
+    def check(error):
+        if error:
+            raise OSError(error, os.strerror(error))
+
+    check(libc.posix_spawnattr_init(ref))
     try:
-        remaining = max(0, deadline - time.monotonic())
-        if not select.select([observer.stdout], [], [], remaining)[0]:
-            raise subprocess.TimeoutExpired(observer.args, TIMEOUT)
-        ready = observer.stdout.readline()
-        if not ready:
-            raise OSError("cannot observe queue forks")
-        root_id = int(ready)
-    except BaseException:
-        observer.kill()
-        observer.communicate()
-        raise
-
-    def finish():
-        try:
-            data, _ = observer.communicate(timeout=.5)
-        except subprocess.TimeoutExpired:
-            observer.kill()
-            observer.communicate()
-            data = b""
-        known = {root_id, *map(int, data.split())}
-
-        # A double fork can complete between two observations. Only check
-        # new orphans whose original parent was born after this invocation.
-        # KERN_PROCARGS2 retains the exec environment across fork/setsid
-        # even when the worker closes every descriptor.
-        token = b"\0WAKE_QUEUE_INVOCATION=" + marker.encode("ascii") + b"\0"
-        libc = ctypes.CDLL(None)
-        capacity = os.sysconf("SC_ARG_MAX")
-
-        def tagged_orphan(pid):
-            info = (ctypes.c_uint32 * 16)()
-            if (libproc.proc_pidinfo(pid, 13, 0, info, 64) != 64 or
-                    info[1] != 1 or info[9] != os.geteuid()):
-                return False
-            mib = (ctypes.c_int * 3)(1, 49, pid)
-            data = ctypes.create_string_buffer(capacity)
-            size = ctypes.c_size_t(capacity)
-            return (libc.sysctl(mib, 3, data, ctypes.byref(size), None, 0) == 0
-                    and token in data.raw[:size.value])
-
-        def belongs(pid):
-            uid, origin = birth_identity(pid)
-            if not uid:
-                return False
-            if uid in known or origin in known:
-                return True
-            if root_id and origin > root_id and tagged_orphan(pid):
-                return birth_identity(pid)[0] == uid
-            return False
-        return belongs
-    return finish
-
-
-def stop_session(proc, children, matches, finish, shared_session):
-    limit = time.monotonic() + 1
-    try:
-        if shared_session:
-            # The runner owns this group, which includes the adapter itself.
-            proc.kill()
-        else:
-            os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
-    try:
-        if not children:
-            session = os.getpid() if shared_session else proc.pid
-            belongs = finish() if finish else lambda pid: False
-            while time.monotonic() < limit:
-                found = False
-                for pid in process_ids():
-                    if pid <= 0 or pid in (proc.pid, os.getpid()):
-                        continue
-                    try:
-                        if matches(pid) or belongs(pid) or os.getsid(pid) == session:
-                            os.kill(pid, signal.SIGKILL)
-                            found = True
-                    except (ProcessLookupError, PermissionError):
-                        continue
-                if not found:
-                    break
-                time.sleep(.01)
+        # POSIX_SPAWN_SETEXEC replaces the gated launcher in place. Without
+        # disclaim, unrelated jobs launched from the same terminal can share
+        # a responsible process.
+        check(libc.posix_spawnattr_setflags(ref, 0x0040))
+        check(libc.responsibility_spawnattrs_setdisclaim(ref, 1))
+        command = [sys.executable, "-I", "-S", "-c", SUPERVISE, *args]
+        argv = (ctypes.c_char_p * (len(command) + 1))(*map(os.fsencode, command))
+        env = (ctypes.c_char_p * (len(os.environb) + 1))(
+            *(key + b"=" + value for key, value in os.environb.items()))
+        check(libc.posix_spawn(None, argv[0], None, ref, argv, env))
     finally:
-        proc.wait(timeout=max(.01, limit - time.monotonic()))
-    if children:
-        reap_workers(children, limit)
+        libc.posix_spawnattr_destroy(ref)
+
+
+def supervise(gate, deadline, *argv):
+    # Keep the owner alive on a group SIGTERM. Exec resets this handler in
+    # the queue child. Only the adapter decides when to release the owner.
+    signal.signal(signal.SIGTERM, lambda *_: None)
+    workers = track_workers(os.getpid())
+    gate = int(gate)
+    proc = subprocess.Popen(
+        [sys.executable, "-I", "-S", "-c", START, str(gate), *argv],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        pass_fds=(gate,))
+    os.close(gate)
+    print(workers.owner_id, flush=True)
+    try:
+        out, err = proc.communicate(timeout=max(0, float(deadline) - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        # The adapter itself might be stopped. Enforce the same deadline here.
+        stop_workers(workers)
+        proc.wait(timeout=1)
+        # Hold the identity until the adapter finishes its own sweep.
+        os.read(0, 1)
+    else:
+        # Keep ownership through cancellation, even if the command has exited.
+        # Only send the captured streams after the adapter accepts the result.
+        print(proc.returncode, flush=True)
+        if os.read(0, 1) == b'1':
+            sys.stdout.buffer.write(out)
+            sys.stderr.buffer.write(err)
+    # Reap exited orphans adopted by the Linux subreaper.
+    try:
+        while os.waitpid(-1, os.WNOHANG)[0]:
+            pass
+    except ChildProcessError:
+        pass
+
+
+def stop_supervisor(proc, workers, runner_timeout):
+    try:
+        if workers:
+            stop_workers(workers)
+            proc.stdin.close()
+            if not runner_timeout:
+                # Resume a stopped supervisor only after killing its workers,
+                # so it can collect their exit statuses before we return.
+                proc.send_signal(signal.SIGCONT)
+            # The worker deadline has already been enforced. The runner owns
+            # the final five seconds if its adapter job is still suspended.
+            proc.wait(timeout=5 if runner_timeout else 1)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            proc.wait(timeout=1)
+        proc.stdin.close()
+        proc.stdout.close()
+        proc.stderr.close()
+
+
+def read_status(proc, deadline):
+    remaining = max(0, deadline - time.monotonic())
+    if not select.select([proc.stdout], [], [], remaining)[0]:
+        raise subprocess.TimeoutExpired(proc.args, TIMEOUT)
+    line = proc.stdout.readline()
+    if not line:
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(proc.args, TIMEOUT)
+        raise OSError("cannot supervise queue workers")
+    return int(line)
 
 
 # Popen must return a child PID before the queue can perform any work.
@@ -280,7 +287,14 @@ os.execvp(sys.argv[2], sys.argv[2:])
 
 
 def run(argv, deadline):
-    proc = finish = children = matches = None
+    """Gate exec on a verified supervisor and keep it alive through cleanup.
+
+    The supervisor reports its identity, then the command status. The adapter
+    releases the gate after the first report and accepts the captured output
+    after the second. Either process can enforce the deadline if the other
+    one is stopped.
+    """
+    proc = workers = None
     cancelled = waiting = False
 
     def terminate(signum, frame):
@@ -290,7 +304,7 @@ def run(argv, deadline):
             if waiting:
                 raise SystemExit(128 + signum)
 
-    def check_start():
+    def check_deadline():
         if cancelled:
             raise SystemExit(128 + signal.SIGTERM)
         if time.monotonic() >= deadline:
@@ -298,47 +312,40 @@ def run(argv, deadline):
 
     previous = signal.signal(signal.SIGTERM, terminate)
     try:
-        check_start()
-        reader, writer = os.pipe()
-        os.close(writer)
-        with os.fdopen(reader, "rb") as source:
-            env = None
-            if sys.platform == "linux":
-                children = enable_subreaper()
-            elif sys.platform == "darwin":
-                matches = pipe_owner(source.fileno())
-                marker = os.urandom(24).hex()
-                env = dict(os.environ, WAKE_QUEUE_INVOCATION=marker)
-            else:
-                raise OSError("cannot track queue workers on this platform")
-            gate, release = os.pipe()
-            try:
-                check_start()
-                # The runner starts us as a session leader. Keep its killpg
-                # effective even if SIGSTOP prevents our own timeout cleanup.
-                # Standalone callers may share a group with unrelated jobs.
-                shared_session = os.getsid(0) == os.getpid()
-                proc = subprocess.Popen(
-                    [sys.executable, "-I", "-S", "-c", START, str(gate), *argv],
-                    stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    start_new_session=not shared_session, env=env,
-                    pass_fds=(gate, reader) if matches else (gate,))
-                check_start()
-                if matches:
-                    finish = track_forks(proc.pid, marker, deadline)
-                waiting = True
-                check_start()
-                os.write(release, b"1")
-                out, err = proc.communicate(timeout=deadline - time.monotonic())
-                return subprocess.CompletedProcess(argv, proc.returncode, out, err)
-            finally:
-                waiting = False
-                os.close(release)
-                os.close(gate)
-                if proc is not None and proc.returncode is None:
-                    stop_session(proc, children, matches, finish, shared_session)
-                elif finish:
-                    finish()
+        check_deadline()
+        gate, release = os.pipe()
+        try:
+            # Keep the runner's killpg effective even if the adapter is
+            # stopped. Standalone callers can share a group with other jobs.
+            shared_session = os.getsid(0) == os.getpid()
+            bootstrap = ISOLATE if sys.platform == "darwin" else SUPERVISE
+            check_deadline()
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-S", "-c", bootstrap, __file__,
+                 str(gate), str(deadline), *argv],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                start_new_session=not shared_session, pass_fds=(gate,))
+            waiting = True
+            check_deadline()
+            owner_id = read_status(proc, deadline)
+            workers = track_workers(proc.pid)
+            if owner_id != workers.owner_id:
+                raise OSError("queue supervisor changed")
+            check_deadline()
+            os.write(release, b"1")
+            status = read_status(proc, deadline)
+            check_deadline()
+            out, err = proc.communicate(b"1", timeout=deadline - time.monotonic())
+            if proc.returncode:
+                raise OSError("cannot read queue result")
+            return subprocess.CompletedProcess(argv, status, out, err)
+        finally:
+            waiting = False
+            os.close(release)
+            os.close(gate)
+            if proc is not None and proc.returncode is None:
+                runner_timeout = shared_session and not cancelled and time.monotonic() >= deadline
+                stop_supervisor(proc, workers, runner_timeout)
     finally:
         signal.signal(signal.SIGTERM, previous)
         if cancelled:

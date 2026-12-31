@@ -1,6 +1,7 @@
 """Cancellation of local fake queue invocations."""
 import fcntl
 import os
+import runpy
 import signal
 import subprocess
 import sys
@@ -19,6 +20,11 @@ if '--help' in sys.argv:
     sys.exit(0)
 mode = sys.argv[-1]
 home = Path(__file__).parent
+if mode == 'neighbor':
+    with (home / 'hold').open() as lock:
+        (home / 'waiting').touch()
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    sys.exit(0)
 if mode == 'suspended':
     with (home / 'lock').open('w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -28,7 +34,17 @@ if mode == 'suspended':
     sys.exit(0)
 if mode.startswith('paused'):
     adapter = os.getppid()
-    os.kill(adapter, signal.SIGSTOP)
+    if mode == 'paused-clean-group':
+        # Leave the adapter's job before the test suspends the whole job.
+        if os.getpgrp() != os.getpid():
+            os.setsid()
+        (home / 'detached').touch()
+        signal.alarm(5)
+        while not (home / 'fork').exists():
+            time.sleep(.01)
+        signal.alarm(0)
+    else:
+        os.kill(adapter, signal.SIGSTOP)
     time.sleep(.1)
     if os.fork():
         os.wait()
@@ -46,7 +62,7 @@ if mode.startswith('paused'):
         time.sleep(.2)
         os.kill(adapter, signal.SIGCONT)
     if mode.startswith('paused-clean'):
-        worker = 'timeout-worker' if mode.endswith('timeout') else 'worker'
+        worker = 'timeout-worker' if mode.endswith(('timeout', 'suspended')) else 'worker'
         os.execve(sys.executable, [sys.executable, __file__, worker], {})
 elif mode == 'slow':
     if os.fork():
@@ -94,18 +110,31 @@ class Cancellation(WakeCase):
         env = self.options["env"]
         env["PATH"] = str(self.home) + os.pathsep + env["PATH"]
 
+    def wait_for(self, proc, marker, deadline):
+        while not (self.home / marker).exists():
+            self.assertIsNone(proc.poll())
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+
     def cancel(self, mode):
-        with subprocess.Popen(ARGV, stdin=subprocess.PIPE, **self.options) as proc:
+        group = mode == "paused-clean-group"
+        with subprocess.Popen(ARGV, stdin=subprocess.PIPE, start_new_session=group,
+                              **self.options) as proc:
             proc.stdin.write(mode.encode())
             proc.stdin.close()
             deadline = time.monotonic() + 5
+            stopped_group = False
             try:
-                while not (self.home / "ready").exists():
-                    self.assertIsNone(proc.poll())
-                    self.assertLess(time.monotonic(), deadline)
-                    time.sleep(.01)
+                if group:
+                    self.wait_for(proc, "detached", deadline)
+                    os.killpg(proc.pid, signal.SIGSTOP)
+                    stopped_group = True
+                    (self.home / "fork").touch()
+                self.wait_for(proc, "ready", deadline)
             finally:
-                if mode in ("paused", "paused-closed", "paused-clean"):
+                if stopped_group:
+                    os.killpg(proc.pid, signal.SIGCONT)
+                elif mode in ("paused", "paused-closed", "paused-clean"):
                     proc.send_signal(signal.SIGCONT)
             proc.terminate()
             status = proc.wait(timeout=5)
@@ -126,6 +155,18 @@ class Cancellation(WakeCase):
 
     def test_paused_clean_exec(self):
         self.cancel("paused-clean")
+
+    def test_clean_exec_while_entire_adapter_job_is_stopped(self):
+        # A second invocation of the very same executable must be left alone.
+        with subprocess.Popen(ARGV, stdin=subprocess.PIPE, **self.options) as other:
+            with (self.home / "hold").open("w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                other.stdin.write(b"neighbor")
+                other.stdin.close()
+                self.wait_for(other, "waiting", time.monotonic() + 5)
+                self.cancel("paused-clean-group")
+                self.assertIsNone(other.poll())
+            self.assertEqual(other.wait(timeout=5), 0)
 
     def test_paused_clean_exec_timeout(self):
         self.detached_timeout("paused-clean-timeout")
@@ -156,6 +197,18 @@ class Cancellation(WakeCase):
         with (self.home / "lock").open() as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         time.sleep(3)
+        self.assertFalse((self.home / "sent").exists())
+
+    def test_detached_worker_with_suspended_adapter(self):
+        # The queue parent stays stopped. The worker leaves the runner's
+        # group and would send at 27s, between the queue and runner deadlines.
+        with patch.dict(os.environ, self.options["env"], clear=True):
+            result = runner.run(ARGV, "paused-clean-suspended", "demo", ARGV[0],
+                                str(self.home))
+        self.assertEqual(result, (False, "timed out after 30 seconds"))
+        self.assertTrue((self.home / "ready").exists())
+        with (self.home / "lock").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.assertFalse((self.home / "sent").exists())
 
     def test_detached_timeout(self):
@@ -198,3 +251,35 @@ if '--message' in sys.argv:
                               timeout=5, **self.options)
         self.assertEqual(proc.returncode, -signal.SIGTERM)
         self.assertFalse((self.home / "sent").exists())
+
+    def test_linux_rechecks_child_after_opening_pidfd(self):
+        # A readable pidfd means exit. Simulate that with a pipe at EOF,
+        # and a PID that leaves the child list just as its pidfd is opened.
+        workers = runpy.run_path(ARGV[0])["LinuxWorkers"]
+        owner = os.getpid() + 1
+        live, exited, reused = owner + 1, owner + 2, owner + 3
+        children = {live, exited, reused}
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        self.addCleanup(os.close, writer)
+        eof, closed = os.pipe()
+        os.close(closed)
+        self.addCleanup(os.close, eof)
+        pinned = {}
+        signals = []
+
+        def pin(pid):
+            fd = os.dup(eof if pid == exited else reader)
+            pinned[fd] = pid
+            if pid == reused:
+                children.remove(pid)
+            return fd
+
+        def send(fd, sig):
+            signals.append((pinned[fd], sig))
+
+        with patch.object(workers, "children", lambda _: children.copy()), \
+                patch.object(os, "pidfd_open", pin, create=True), \
+                patch.object(signal, "pidfd_send_signal", send, create=True):
+            self.assertTrue(workers(owner).kill_workers())
+        self.assertEqual(signals, [(owner, 0), (live, signal.SIGKILL)])
