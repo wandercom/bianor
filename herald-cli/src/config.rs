@@ -188,9 +188,10 @@ fn validate_duration(value: &str, field: &str) -> Result<(), String> {
         .parse::<u64>()
         .ok()
         .and_then(|n| n.checked_mul(multiplier))
+        .filter(|&seconds| seconds > 0)
         .ok_or_else(|| {
             format!(
-                "invalid {field} {value:?}, expected whole seconds or a number followed by s, m or h"
+                "invalid {field} {value:?}, expected a positive integer optionally followed by s, m or h"
             )
         })?;
     Ok(())
