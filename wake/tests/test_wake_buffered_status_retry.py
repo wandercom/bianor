@@ -79,18 +79,28 @@ class BufferedStatusRetry(unittest.TestCase):
         self.settings = self.stream_settings()
 
     def stream_settings(self):
-        return (self.out.buffer, self.out.encoding, self.out.errors, self.out.line_buffering,
-                self.out.write_through, fcntl.fcntl(self.raw, fcntl.F_GETFL),
-                self.out.buffer.write, vars(self.out.buffer).get("write"),
+        if isinstance(self.out, codecs.StreamWriter):
+            stream = self.out.stream
+            settings = (self.out.errors,)
+        else:
+            stream = self.out.buffer
+            settings = (self.out.encoding, self.out.errors, self.out.line_buffering,
+                        self.out.write_through)
+        return (stream, *settings, fcntl.fcntl(self.raw, fcntl.F_GETFL),
+                stream.write, vars(stream).get("write"),
                 self.raw.write, vars(self.raw).get("write"))
 
     def read_status(self, group):
-        argv = [CLI, "--root", str(self.home / group), "status", RID]
+        result = self.run_command(self.home / group, "status", RID)
+        self.assertEqual(self.stream_settings(), self.settings)
+        return result
+
+    def run_command(self, root, *args):
+        argv = [CLI, "--root", str(root), *args]
         with patch.object(sys, "argv", argv), patch.object(sys, "path", sys.path[:]), \
                 redirect_stdout(self.out), redirect_stderr(io.StringIO()) as err, \
                 self.assertRaises(SystemExit) as stopped:
             runpy.run_path(CLI, run_name="__main__")
-        self.assertEqual(self.stream_settings(), self.settings)
         for path, original in self.states.items():
             files = {entry.name: entry.read_bytes() for entry in path.parent.iterdir()}
             self.assertEqual(files, {"state.json": original, "lock": b""})
@@ -198,3 +208,59 @@ class BufferedStatusRetry(unittest.TestCase):
         self.start_paired_stream()
         self.boundary("ochre", "blue", 0)
         self.boundary("ochre", "blue", 37)
+
+    def test_utf8_codec_writer_retries(self):
+        # codecs.StreamWriter exposes the same BufferedWriter as .stream.
+        self.out = codecs.getwriter("utf-8")(io.BufferedWriter(self.raw))
+        self.addCleanup(self.out.close)
+        self.settings = self.stream_settings()
+        with self.subTest(pipe="full"):
+            self.blocked("ochre", "blue")
+        with self.subTest(pipe="exact fit"):
+            self.boundary("ochre", "blue", 0)
+        with self.subTest(pipe="partial"):
+            self.boundary("ochre", "blue", 37)
+
+    def test_redirected_stdout_keeps_initial_signature(self):
+        # A file opened before redirection starts at byte zero. Both the
+        # writable control and a retry after zero delivered bytes need a BOM.
+        for encoding in ("utf-16", "utf-32"):
+            expected = self.lines["blue"].decode("utf-8").encode(encoding)
+            for blocked in (False, True):
+                with self.subTest(encoding=encoding, blocked=blocked), \
+                        tempfile.TemporaryFile("w", encoding=encoding, dir=self.home) as self.out:
+                    os.dup2(self.raw.fileno(), self.out.fileno())
+                    self.settings = self.stream_settings()
+                    if blocked:
+                        filler = self.fill()
+                        code, output, stderr = self.read_status("ochre")
+                        self.assertEqual(output, filler)
+                    self.assertEqual(self.read_status("blue"), (0, expected, ""))
+                    if blocked:
+                        self.assertEqual((code, stderr), (1, ""))
+
+    def test_writable_binary_capture(self):
+        self.start_stream()
+        self.success("ochre")
+        captured = io.BytesIO()
+        with patch.object(self.out.buffer, "write", captured.write):
+            self.settings = self.stream_settings()
+            code, pipe, stderr = self.read_status("blue")
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual((captured.getvalue(), pipe), (self.lines["blue"], b""))
+
+    def test_blocked_local_carry_keeps_stdout_for_status(self):
+        self.start_stream()
+        root, mail = self.home / "local", self.home / "mail"
+        root.mkdir()
+        mail.mkdir()
+        state = {"bots": {}, "events": [], "requests": [], "node": "shelf"}
+        (root / "state.json").write_bytes(json.dumps(state).encode())
+        filler = self.fill()
+        # Keep any discarded output in the private fixture too.
+        with patch.object(os, "devnull", str(self.home / "discard")):
+            result = self.run_command(root, "carry", "--mail", str(mail))
+            retry = self.run_command(self.home / "blue", "status", RID)
+        self.assertEqual(result, (1, filler, ""))
+        self.assertEqual(retry, (0, self.lines["blue"], ""))
+        self.assertEqual(self.stream_settings(), self.settings)
