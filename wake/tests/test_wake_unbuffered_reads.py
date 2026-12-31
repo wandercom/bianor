@@ -212,7 +212,7 @@ class UnbufferedReads(unittest.TestCase):
         self.assertEqual(state["requests"][0]["state"], "delivered")
 
     def test_empty_root(self):
-        for encoding in ("utf-8", "utf-8-sig", "utf-16", "utf-32", "ascii", "iso2022_jp"):
+        for encoding in ("utf-8", "utf-8-sig", "utf-16", "utf-32", "ascii", "iso2022_jp", "idna"):
             with self.subTest(encoding=encoding):
                 root = self.home / encoding
                 root.mkdir(mode=0o700)
@@ -222,6 +222,49 @@ class UnbufferedReads(unittest.TestCase):
                 self.assertEqual(ordinary.stdout.decode(encoding), STATUS.decode())
                 empty = Fixture(root, None, ordinary.stdout)
                 self.exercise(("status",), empty, empty)
+
+    def test_buffered_stdout_also_finishes_status(self):
+        # Buffering bytes below the encoder doesn't release its pending text.
+        del self.env["PYTHONUNBUFFERED"]
+        self.env["PYTHONIOENCODING"] = "idna"
+        empty = Fixture(self.home, None, STATUS)
+        self.exercise(("status",), empty, empty)
+
+    def test_buffered_encoder_finishes_log(self):
+        # The fractional timestamp and dotted bot keep every IDNA label short
+        # enough to encode, but the last label is held until finalization.
+        self.env["BIANOR_WAKE_NOW"] = "2030-01-01T00:00:00.125Z"
+        cli = [CLI, "--root", self.home]
+        for args in (["register", "a.b", "--wake", "listener"],
+                     ["send", "--from", "author", "--to", "a.b",
+                      "--subject", "lunar", "--body", "review"]):
+            child = self.execute(cli + args, subprocess.PIPE)
+            self.assertEqual(child.returncode, 0, child.stderr)
+            self.assertTrue(json.loads(child.stdout)["ok"])
+
+        state = (self.home / "state.json").read_bytes()
+        event, = json.loads(state)["events"]
+        line = json.dumps({"ok": True, "events": [event]}) + "\n"
+        self.assertEqual(line.encode("idna"), line.encode("ascii"))
+        fixture = Fixture(self.home, state, line.encode("ascii"))
+        self.env["PYTHONIOENCODING"] = "idna"
+        for args in (("log",), ("log", event["request"])):
+            with self.subTest(args=args):
+                filler = self.fill()
+                self.assertEqual(self.read_pipe(fixture, args, False), (1, filler))
+                self.assertEqual(self.read_pipe(fixture, args, False), (0, fixture.line))
+
+    def test_unencodable_log_fails_before_writing(self):
+        args = ("log",)
+        _, fixture = self.cases[0, args]
+        with self.assertRaises(UnicodeError):
+            fixture.line.decode("ascii").encode("idna")
+        for encoding in ("idna", "undefined"):
+            with self.subTest(encoding=encoding):
+                self.env["PYTHONIOENCODING"] = encoding
+                self.assertEqual(self.read_pipe(fixture, args, False), (1, b""))
+        self.env["PYTHONIOENCODING"] = "utf-8"
+        self.assertEqual(self.read_pipe(fixture, args, False), (0, fixture.line))
 
     def test_stdout_becomes_nonblocking_while_waiting_for_lock(self):
         root = self.home / "locked"
