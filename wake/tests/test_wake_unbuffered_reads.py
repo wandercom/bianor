@@ -1,4 +1,5 @@
 """A successful unbuffered read must deliver the whole JSON line."""
+import codecs
 import fcntl
 import io
 import json
@@ -37,10 +38,10 @@ class UnbufferedReads(unittest.TestCase):
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
         self.home = Path(home.name)
-        # The launcher finds python3 via env, even when the test runner was
-        # invoked through a versioned symlink in a different directory.
-        python_bin = Path(sys.executable).resolve().parent
-        self.env = dict(PATH=str(python_bin) + os.pathsep + os.defpath,
+        # The launcher's env python3 must use this interpreter even when its
+        # installation only supplies a versioned executable.
+        (self.home / "python3").symlink_to(sys.executable)
+        self.env = dict(PATH=home.name + os.pathsep + os.defpath,
                         HOME=home.name, TMPDIR=home.name, BIANOR_WAKE_NOW=NOW,
                         PYTHONUNBUFFERED="1", PYTHONDONTWRITEBYTECODE="1",
                         PYTHONNOUSERSITE="1", PYTHONUTF8="1")
@@ -119,7 +120,9 @@ class UnbufferedReads(unittest.TestCase):
     def read_pipe(self, fixture, args, replay):
         argv = [CLI, "--root", str(fixture.root), *args]
         if replay:
+            original_write = sys.stdout.buffer.write
             code, stderr = self.run_launcher(argv)
+            self.assertEqual(sys.stdout.buffer.write, original_write)
         else:
             child = self.execute(argv, self.writer)
             code, stderr = child.returncode, child.stderr.decode()
@@ -277,12 +280,33 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 self.exercise(args, *pair)
 
     def test_seeded_reads(self):
+        self.run_replay("replay")
+
+    def test_shared_stdout_keeps_one_bom(self):
+        self.env["PYTHONIOENCODING"] = "utf-8-sig"
+        self.run_replay("replay_shared_stdout")
+
+    def run_replay(self, method):
         # Bound the entire replay in one unbuffered interpreter, even if a write hangs.
         child = subprocess.run(
             [sys.executable, "-B", "-m", "unittest",
-             "wake.tests.test_wake_unbuffered_reads.UnbufferedReads.replay"],
+             f"wake.tests.test_wake_unbuffered_reads.UnbufferedReads.{method}"],
             env=self.env, cwd=REPO, capture_output=True, timeout=20)
         self.assertEqual(child.returncode, 0, child.stderr.decode()[:2000])
+
+    def replay_shared_stdout(self):
+        os.dup2(self.writer.fileno(), sys.stdout.fileno())
+        prefix = codecs.BOM_UTF8
+        for size in SIZES:
+            # A second BOM corrupts the JSON stream and overflows an exact-fit log.
+            for step, command in enumerate(("status", "status", "log")):
+                with self.subTest(size=size, step=step, command=command):
+                    args = (command,)
+                    _, control = self.cases[size, args]
+                    code, line = self.read_pipe(control, args, replay=True)
+                    self.assertEqual(code, 0)
+                    self.assertEqual(line, prefix + control.line)
+                prefix = b""
 
     def replay(self):
         os.dup2(self.writer.fileno(), sys.stdout.fileno())

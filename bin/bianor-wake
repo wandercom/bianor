@@ -11,29 +11,37 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(program)))
 from wake.cli import main  # noqa: E402
 
 
-class _CheckedRaw(io.FileIO):
-    def write(self, data):
-        # TextIOWrapper reports all characters written even when unbuffered
-        # FileIO writes only a prefix or returns None for a full pipe.
-        count = super().write(data)
-        if count != len(data):
-            raise BrokenPipeError("incomplete stdout write")
-        return count
-
-
 class _CheckedStdout:
     def __init__(self, out):
-        # Only check JSON text writes. wait uses the original binary stream
-        # so delivery._write_all can retry the remainder of a short write.
-        self.buffer = out.buffer
-        self._text = io.TextIOWrapper(
-            _CheckedRaw(out.fileno(), "wb", closefd=False),
-            encoding=out.encoding, errors=out.errors,
-            line_buffering=out.line_buffering, write_through=True,
-        )
+        self._text = out
 
     def __getattr__(self, name):
         return getattr(self._text, name)
+
+    def write(self, text):
+        # Keep stdout's encoder state (including any BOM already written).
+        # TextIOWrapper ignores short raw writes, so check the count underneath
+        # it only while writing text. wait handles its own binary retries.
+        raw = self._text.buffer
+        write = raw.write
+        overridden = "write" in vars(raw)
+
+        def checked_write(data):
+            count = write(data)
+            if count != len(data):
+                raise BrokenPipeError("incomplete stdout write")
+            return count
+
+        raw.write = checked_write
+        try:
+            count = self._text.write(text)
+            self._text.flush()
+            return count
+        finally:
+            if overridden:
+                raw.write = write
+            else:
+                del raw.write
 
 
 out = sys.stdout
