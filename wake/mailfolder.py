@@ -6,7 +6,7 @@ the directories of other nodes. Nothing here changes, renames or removes an
 envelope. All paths are opened relative to an open directory, so a link that
 is swapped in between a check and its use is not followed.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import errno
 import os
 import secrets
@@ -230,9 +230,11 @@ def _temporary(fd, name, data):
         finally:
             # Keep the inode open through cleanup so it cannot be reused.
             # A same-user writer can still swap the name between lstat and unlink.
-            current = os.lstat(name, dir_fd=fd)
-            if os.path.samestat(opened, current):
-                os.unlink(name, dir_fd=fd)
+            # Cleanup cannot undo publication or replace the original write error.
+            with suppress(OSError):
+                current = os.lstat(name, dir_fd=fd)
+                if os.path.samestat(opened, current):
+                    os.unlink(name, dir_fd=fd)
 
 
 @contextmanager

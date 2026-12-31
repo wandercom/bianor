@@ -73,6 +73,22 @@ class MailWrites(unittest.TestCase):
         survivor, = self.files()
         self.assertEqual(survivor.read_bytes(), b"other writer")
 
+    def test_cleanup_error_preserves_publication(self):
+        lstat = os.lstat
+        final = self.east / "sample.json"
+
+        def fail_cleanup(name, **kwargs):
+            if str(name).startswith(".sample.json."):
+                self.assertEqual(final.read_bytes(), self.data)
+                raise OSError(errno.EIO, "cleanup stat failed")
+            return lstat(name, **kwargs)
+
+        with patch.object(os, "lstat", fail_cleanup):
+            self.assertEqual(mailfolder.write(self.mail, [self.env]), ([self.env], {}))
+        temporary, = self.files() - {final}
+        self.assertTrue(temporary.samefile(final))
+        self.assertEqual(final.read_bytes(), self.data)
+
     def test_restrictive_umask(self):
         previous = os.umask(0o177)
         try:
