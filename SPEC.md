@@ -850,7 +850,7 @@ No authentication required — the returned API key is the credential.
 
 ### Account Management
 
-Both hosted and self-hosted relays reject `POST /account/tier`. The other routes in this list are specific to `herald-tools`.
+Both hosted and self-hosted relays always return HTTP 403 Forbidden for `POST /account/tier`. The other routes in this list are specific to `herald-tools`.
 
 ```
 POST   /account/endpoints          — create endpoint
