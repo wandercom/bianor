@@ -61,6 +61,9 @@ def _request_id_error(requests):
         rid = req.get("id") if isinstance(req, dict) else None
         if not isinstance(rid, str):
             return "non-text request id"
+        # Even a trailing line break changes the ID copied from the Request header.
+        if rid and rid.splitlines() != [rid]:
+            return "multiline request id"
         if rid in seen:
             return "duplicate request id"
         seen.add(rid)
