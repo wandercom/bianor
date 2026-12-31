@@ -96,8 +96,8 @@ def tick_with_events(store, program, stop=None):
 
     ``serve`` decides "changed" from the events: a hand-over by time has no
     attempt, and it is exactly what serve exists to apply. ``stop``, if given,
-    is looked at between attempts: once true no further wake command is
-    started (one already running is never cut).
+    is checked between attempts and again after saving each claim. A command
+    already running always finishes.
     """
     added = []
     with _recorded(store, added) as data:
@@ -109,7 +109,7 @@ def tick_with_events(store, program, stop=None):
     for rid in candidates:
         if stop is not None and stop():
             break
-        outcome = _attempt(store, rid, added, program)
+        outcome = _attempt(store, rid, added, program, stop)
         if outcome:
             attempts.append(outcome)
     with _recorded(store, added) as data:
@@ -117,7 +117,7 @@ def tick_with_events(store, program, stop=None):
     return {"ok": True, "attempts": attempts}, added
 
 
-def _attempt(store, rid, added, program):
+def _attempt(store, rid, added, program, stop):
     """Claim, run and settle one wake attempt; the lock is not held while it runs."""
     token = secrets.token_hex(8)
     with _recorded(store, added) as data:
@@ -137,6 +137,13 @@ def _attempt(store, rid, added, program):
         bot = lifecycle.holder(req)
         block = text.render(req, bot, now, program, store.root)
         lifecycle.claim_attempt(req, token, time.time())
+    if stop is not None and stop():
+        # Shutdown may have arrived while saving. Release only our own claim.
+        with store.transaction() as data:
+            req = commands.find(data, rid)
+            if req is not None and req["claim"] and req["claim"]["token"] == token:
+                req["claim"] = None
+        return None
     ok, detail = runner.run(argv, block, rid, program, store.root)
     with _recorded(store, added) as data:
         now = clock.now()
