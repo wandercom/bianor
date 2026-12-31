@@ -61,7 +61,7 @@ pub async fn ingest_webhook(
     let delivery = delivery_digest(&headers);
 
     // Compute unique message ID
-    let message_id = crypto::message_id(&endpoint, received_at, &body);
+    let message_id = ingest_message_id(&endpoint, received_at, &body, delivery.as_deref());
 
     // Load per-customer config (encryption mode, retention override)
     let customer_config = auth::load_customer_config(&mut conn, &customer_id).await?;
@@ -133,6 +133,20 @@ pub async fn ingest_webhook(
             "received_at_ns": received_at.to_string(),
         })),
     ))
+}
+
+fn ingest_message_id(
+    endpoint: &str,
+    received_at: u128,
+    body: &[u8],
+    delivery: Option<&str>,
+) -> String {
+    // Concurrent requests can share a timestamp. A colon cannot occur in a
+    // validated endpoint, so tagged inputs stay distinct from untagged ones.
+    match delivery {
+        Some(digest) => crypto::message_id(&format!(":{digest}:{endpoint}"), received_at, body),
+        None => crypto::message_id(endpoint, received_at, body),
+    }
 }
 
 const DELIVERY_HEADERS: [&str; 4] = [
@@ -225,6 +239,22 @@ async fn lookup_tier(conn: &mut redis::aio::MultiplexedConnection, customer_id: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinct_deliveries_at_the_same_instant_have_separate_message_ids() {
+        let id = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("webhook-id", value.parse().unwrap());
+            ingest_message_id(
+                "account/inbox",
+                123,
+                b"yes",
+                delivery_digest(&headers).as_deref(),
+            )
+        };
+        assert_ne!(id("first"), id("second"));
+        assert_ne!(id("first"), id(""));
+    }
 
     #[test]
     fn delivery_identity_uses_the_first_nonempty_header() {
