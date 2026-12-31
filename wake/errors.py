@@ -6,6 +6,10 @@ from copy import deepcopy
 class UsageError(Exception):
     """The caller gave something invalid; exit code 2."""
 
+    def __setstate__(self, state):
+        """The constructor already restored args. An "args" key is metadata."""
+        self.__dict__.update(state)
+
 
 class StoreError(Exception):
     """State could not be read or written; exit code 1."""
