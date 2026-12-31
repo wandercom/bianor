@@ -31,6 +31,24 @@ class DiagnosticArgs(unittest.TestCase):
         self.assertEqual(exc.args, args)
         self.assertEqual(shown(exc), expected)
 
+    def test_arguments_are_separate_from_metadata(self):
+        exc = GitError("pull", "original")
+        # Command metadata can have its own "args" key in the instance dictionary.
+        vars(exc)["args"] = ["--ff-only"]
+        for clone in (copy.copy, copy.deepcopy):
+            with self.subTest(clone=clone.__name__):
+                self.check_copy(clone, exc, ("edited",),
+                                {"error": "git", "step": "pull", "message": "edited"})
+
+    def test_previous_dictionary_state(self):
+        for message, state in (("saved", {"step": "push"}),
+                               ("", {"step": "push", "args": ("saved",)})):
+            with self.subTest(state=state):
+                exc = GitError("push", message)
+                exc.__setstate__(state)
+                self.assertEqual(exc.args, ("saved",))
+                self.assertEqual(vars(exc), {"step": "push"})
+
     def test_edited_arguments(self):
         edits = (
             ((), ""),

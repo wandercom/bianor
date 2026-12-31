@@ -24,8 +24,18 @@ class GitError(Exception):
         self.step = step
 
     def __reduce__(self):
-        """Let BaseException.__setstate__ restore args of any length after construction."""
-        return type(self), (self.step, ""), {**self.__dict__, "args": self.args}
+        """Restore edited args separately from the two constructor arguments."""
+        return type(self), (self.step, ""), (self.args, self.__dict__)
+
+    def __setstate__(self, state):
+        """On PyPy, updating __dict__ alone leaves the exception message blank."""
+        if isinstance(state, dict):  # Older pickles used a plain dictionary.
+            attributes = state.copy()
+            args = attributes.pop("args", self.args)
+        else:
+            args, attributes = state
+        self.args = args
+        self.__dict__.update(attributes)
 
 
 def shown(exc):
