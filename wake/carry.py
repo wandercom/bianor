@@ -5,9 +5,8 @@ The order of a pass is what makes it safe to fail anywhere:
 1. Take the pass lock, so two passes on one root never run over each other.
 2. Under the state lock: apply due hand-overs and work out which envelopes
    must be written. Nothing is marked.
-3. Git mode: commit files left by an earlier pass only for destinations
-   whose due envelopes are all present, then pull. A staged file would
-   stop a merge.
+3. Git mode: commit files left by an earlier pass, then pull. New envelopes
+   without files must not strand a staged sibling that would stop a merge.
 4. Read this node's entries. No lock is held: a mounted share can hang.
 5. Write the envelopes that are due. A name that is already there counts. A
    destination directory that cannot be written into is skipped and reported;
@@ -100,11 +99,41 @@ def _pass_lock(root, stop):
         time.sleep(serve.SLICE)
 
 
-def _confirmed(mail_dir, envelopes):
-    """Return envelopes safe to commit and the nodes with any unconfirmed file."""
-    deferred = {env["to_node"] for env in envelopes
-                if not mailfolder.present(mail_dir, env)}
-    return [env for env in envelopes if env["to_node"] not in deferred], deferred
+def _absent(mail_dir, env):
+    """Check for a missing name without following a destination symlink.
+
+    ``present`` returns False for both missing files and I/O errors. Only a
+    definite absence can be ignored while recovering an older sibling.
+    """
+    node, name = os.path.split(mailfolder.path(env))
+    try:
+        fd = os.open(os.path.join(mail_dir, node), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.lstat(name, dir_fd=fd)
+        except FileNotFoundError:
+            return True
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    return False
+
+
+def _confirmed(mail_dir, envelopes, *, before_pull=False):
+    """Defer a whole destination on a failed probe, ignoring new names only before pull."""
+    confirmed, unconfirmed = [], []
+    for env in envelopes:
+        if mailfolder.present(mail_dir, env):
+            confirmed.append(env)
+        else:
+            unconfirmed.append(env)
+    if before_pull:
+        # Only a sibling of a recovery candidate needs a second lookup.
+        nodes = {env["to_node"] for env in confirmed}
+        unconfirmed = [env for env in unconfirmed
+                       if env["to_node"] in nodes and not _absent(mail_dir, env)]
+    deferred = {env["to_node"] for env in unconfirmed}
+    return [env for env in confirmed if env["to_node"] not in deferred], deferred
 
 
 def _pass(store, mail_dir, use_git):
@@ -119,8 +148,7 @@ def _pass(store, mail_dir, use_git):
     git = gitmail.Git(mail_dir, node, store.root) if use_git else None
     if git:
         git.check()
-        # New files can be absent here. Only report failures after writing.
-        recovered, _ = _confirmed(mail_dir, due)
+        recovered, _ = _confirmed(mail_dir, due, before_pull=True)
         git.commit([mailfolder.path(env) for env in recovered])
         git.pull()
     entries = mailfolder.read(mail_dir, node, settled)

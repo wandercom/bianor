@@ -118,15 +118,90 @@ class GitCarrySkippedPath(unittest.TestCase):
         mailfolder.write(self.mail, [reef, bank])
         self.send("reef", "compass")
         due = self.due()
-        with patch.object(gitmail, "Git", autospec=True) as git:
+        lstat = os.lstat
+
+        def fail_before_pull(name, **kwargs):
+            if name == due[-1]["id"] + ".json" and not git.return_value.pull.called:
+                raise OSError("temporary I/O failure")
+            return lstat(name, **kwargs)
+
+        # An I/O error cannot establish that the sibling is new. Defer reef
+        # until the write and its confirmation can both succeed.
+        with patch.object(gitmail, "Git", autospec=True) as git, \
+                patch.object(os, "lstat", fail_before_pull):
             result = carry._pass(self.store, self.mail, use_git=True)
         git.return_value.assert_has_calls([call.commit([mailfolder.path(bank)]), call.pull()])
-        # The new file was missing before pull, but can be confirmed after writing.
         git.return_value.commit.assert_called_with([mailfolder.path(env) for env in due])
         git.return_value.push.assert_called_once_with()
         self.assertEqual(result["written"], [env["id"] for env in due])
         self.assertEqual(result["unwritten"], [])
         self.assertEqual(self.due(), [])
+
+    def test_staged_retry_with_a_new_request_for_the_same_destination(self):
+        self.send("reef")
+        self.send("bank")
+        original = self.due()
+        staged = set()
+
+        def fail_after_add(paths):
+            if paths:
+                staged.update(paths)
+                raise GitError("commit", "failed after staging")
+
+        with patch.object(gitmail, "Git", autospec=True) as git:
+            git.return_value.commit.side_effect = fail_after_add
+            with self.assertRaises(GitError):
+                carry._pass(self.store, self.mail, use_git=True)
+            git.return_value.push.assert_not_called()
+        self.assertEqual(staged, {mailfolder.path(env) for env in original})
+        self.assertEqual(self.carried(), [])
+        self.assertEqual(self.due(), original)
+
+        self.send("reef", "compass")
+        due = self.due()
+
+        def divergent_pull():
+            # Upstream advanced while the two older files were staged.
+            if staged:
+                raise GitError("pull", "staged files prevent a merge")
+            self.assertFalse((self.mail / mailfolder.path(due[-1])).exists())
+
+        with patch.object(gitmail, "Git", autospec=True) as git:
+            retry = git.return_value
+            retry.commit.side_effect = staged.difference_update
+            retry.pull.side_effect = divergent_pull
+            result = carry._pass(self.store, self.mail, use_git=True)
+        self.assertEqual(retry.method_calls, [
+            call.check(), call.commit([mailfolder.path(env) for env in original]),
+            call.pull(), call.commit([mailfolder.path(env) for env in due]), call.push(),
+        ])
+        for env in due:
+            self.assertEqual((self.mail / mailfolder.path(env)).read_bytes(), envelope.encode(env))
+        self.assertEqual(result["written"], [env["id"] for env in due])
+        self.assertEqual(result["unwritten"], [])
+        self.assertEqual(self.due(), [])
+        self.assertEqual(self.carried(), [(env["request"], env["id"]) for env in due])
+
+    def test_failed_probe_preserves_incoming_mail_and_other_write_errors(self):
+        commands.peer(self.store, "cove", True)
+        for node in ("reef", "bank", "cove"):
+            self.send(node)
+        reef, bank, cove = self.due()
+        (self.mail / "cove").write_bytes(b"not a directory")
+        commands.register(self.store, "fin", "listener", None)
+        incoming = envelope.request("bank", "quay", "r-0011223344", 1, "fin",
+                                    "2030-01-01T00:00:00Z", "sender", "chart", "review",
+                                    "2030-01-01T00:05:00Z")
+        mailfolder.write(self.mail, [incoming])
+
+        with self.fail_probe(reef):
+            result = self.git_pass(bank)
+        self.assertEqual(result["taken"], [incoming["id"]])
+        self.assertEqual(result["written"], [bank["id"]])
+        self.assertEqual(result["unwritten"], [{"node": "cove", "reason": "not-a-directory"},
+                                               {"node": "reef", "reason": "unwritable"}])
+        self.assertEqual(self.due(), [reef, cove])
+        self.assertEqual(self.carried(), [(bank["request"], bank["id"])])
 
     def test_plain_folder_needs_no_git_confirmation(self):
         self.send("reef")
