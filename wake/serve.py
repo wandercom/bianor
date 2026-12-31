@@ -6,6 +6,7 @@ import os
 import signal
 import sys
 import time
+from contextlib import ExitStack
 
 from . import delivery, errors
 
@@ -70,6 +71,7 @@ def loop(every, out, step):
     the code in a plain variable (no lock, so it cannot deadlock against the
     thread it interrupts, and it does not raise, so a step is never cut inside
     a transaction); the loop sleeps in short slices and looks at it.
+    The caller's signal handlers are restored when the loop exits.
     """
     code = []
 
@@ -77,20 +79,25 @@ def loop(every, out, step):
         if not code:
             code.append(0 if signum == signal.SIGTERM else 130)
 
-    signal.signal(signal.SIGTERM, on_signal)
-    signal.signal(signal.SIGINT, on_signal)
-    while not code:
-        try:
-            line = step(lambda: bool(code))
-            if line is not None:
-                _line(out, line)
-        except BrokenPipeError:
-            discard_stdout(out)
-            return 1  # the report could not be written
-        except Exception as exc:  # never a traceback, never stop the loop
-            sys.stderr.write(json.dumps(errors.shown(exc)) + "\n")
-            sys.stderr.flush()
-        until = time.monotonic() + every
-        while not code and time.monotonic() < until:
-            time.sleep(min(SLICE, max(0.0, until - time.monotonic())))
+    with ExitStack() as restore:
+        # Install SIGINT first and restore it last so Ctrl-C cannot
+        # interrupt either change to the SIGTERM handler.
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            restore.callback(signal.signal, signum, signal.getsignal(signum))
+            signal.signal(signum, on_signal)
+
+        while not code:
+            try:
+                line = step(lambda: bool(code))
+                if line is not None:
+                    _line(out, line)
+            except BrokenPipeError:
+                discard_stdout(out)
+                return 1  # the report could not be written
+            except Exception as exc:  # never a traceback, never stop the loop
+                sys.stderr.write(json.dumps(errors.shown(exc)) + "\n")
+                sys.stderr.flush()
+            until = time.monotonic() + every
+            while not code and time.monotonic() < until:
+                time.sleep(min(SLICE, max(0.0, until - time.monotonic())))
     return code[0]
