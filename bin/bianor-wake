@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Command line entry point for bianor-wake; see docs/WAKE.md."""
 import codecs
+import gc
 import io
 import os
 import sys
@@ -10,6 +11,26 @@ program = os.path.realpath(__file__)
 sys.path.insert(0, os.path.dirname(os.path.dirname(program)))
 
 from wake.cli import main  # noqa: E402
+
+
+def _paired_writer(pair):
+    # BufferedRWPair exposes neither the write end nor a file descriptor.
+    for child in gc.get_referents(pair):
+        if type(child) is io.BufferedWriter:
+            return child
+
+    # Older CPython omits both ends from GC traversal. Read only the built-in
+    # pair's own storage and match identities against live BufferedWriters.
+    # Never turn an address from the pair into a Python object.
+    if (type(pair) is io.BufferedRWPair and sys.implementation.name == "cpython"
+            and sys.version_info < (3, 12)):
+        import ctypes
+        size = io.BufferedRWPair.__basicsize__ // ctypes.sizeof(ctypes.c_void_p)
+        refs = set((ctypes.c_void_p * size).from_address(id(pair)))
+        for child in gc.get_objects():
+            if type(child) is io.BufferedWriter and id(child) in refs:
+                return child
+    raise BrokenPipeError("cannot check paired stdout")
 
 
 class _CheckedStdout:
@@ -30,17 +51,28 @@ class _CheckedStdout:
     def _write_line(self, text):
         # TextIOWrapper ignores short raw writes. Check only JSON text writes,
         # since wait handles its own binary retries.
-        buffer = self._text.buffer
-        original_write = buffer.write
-        if isinstance(buffer, io.BufferedWriter):
-            # Flush earlier output before bypassing the byte buffer for this line.
-            self._text.flush()
-            raw_write = buffer.raw.write
-        else:
-            raw_write = original_write
+        # Finish any earlier output before isolating this line.
+        self._text.flush()
+        buffer = raw = self._text.buffer
+        while isinstance(raw, (io.BufferedWriter, io.BufferedRWPair)):
+            # A pair may itself wrap an already buffered file. Flushing the
+            # outer writer only moves earlier bytes into that inner buffer.
+            if raw is not buffer:
+                raw.flush()
+            if isinstance(raw, io.BufferedRWPair):
+                raw = _paired_writer(raw)
+            raw = raw.raw
+        raw_write = raw.write
+        written = 0
 
         def checked_write(data):
-            count = raw_write(data)
+            nonlocal written
+            try:
+                count = raw_write(data)
+            except BlockingIOError as exc:
+                written += getattr(exc, "characters_written", 0)
+                raise BrokenPipeError("blocked stdout write") from exc
+            written += count or 0
             if count != len(data):
                 raise BrokenPipeError("incomplete stdout write")
             return count
@@ -51,14 +83,30 @@ class _CheckedStdout:
             checked_write(text.encode(self._text.encoding, self._text.errors))
             return len(text)
 
-        # Keep stdout's encoder state (including any BOM already written).
+        # TextIOWrapper advances its encoder before calling the byte writer.
+        # If no bytes get out, the first successful line still needs its BOM.
+        encoder = next((obj for obj in gc.get_referents(self._text)
+                        if isinstance(obj, codecs.IncrementalEncoder)), None)
+        if encoder is not None:
+            state = encoder.getstate()
+
         # Intercept above BufferedWriter so it can't retry a failed line later.
         overridden = "write" in vars(buffer)
-        buffer.write = checked_write
+        original_write = buffer.write
         try:
+            buffer.write = checked_write
             count = self._text.write(text)
             self._text.flush()
             return count
+        except BaseException:
+            if not written:
+                if encoder is not None:
+                    encoder.setstate(state)
+                # An interrupt between write and flush can strand this line
+                # in TextIOWrapper itself. Discard it before restoring write.
+                buffer.write = len
+                self._text.flush()
+            raise
         finally:
             if overridden:
                 buffer.write = original_write
@@ -68,7 +116,7 @@ class _CheckedStdout:
 
 out = sys.stdout
 stream = getattr(out, "buffer", None)
-if isinstance(stream, (io.FileIO, io.BufferedWriter)):
+if isinstance(stream, (io.FileIO, io.BufferedWriter, io.BufferedRWPair)):
     encoding = getattr(out, "encoding", None)
     buffered = encoding and issubclass(codecs.getincrementalencoder(encoding),
                                       codecs.BufferedIncrementalEncoder)

@@ -174,3 +174,27 @@ class BufferedStatusRetry(unittest.TestCase):
                     else:
                         extra = 0 if action == "fit" else rng.randint(1, 256)
                         self.boundary(first, second, extra)
+
+    def test_first_blocked_write_preserves_signature(self):
+        self.start_stream(encoding="utf-8-sig")
+        filler = self.fill()
+        self.assertEqual(self.read_status("ochre"), (1, filler, ""))
+        # No signature reached the pipe. The first delivered line still needs it.
+        self.success("blue", codecs.BOM_UTF8)
+        self.success("blue")
+
+    def start_paired_stream(self):
+        # A notebook can expose both ends of the pipe through one text stream.
+        pair = io.BufferedRWPair(self.reader, self.raw)
+        self.out = io.TextIOWrapper(pair, encoding="utf-8")
+        self.addCleanup(self.out.close)
+        self.settings = self.stream_settings()
+
+    def test_blocked_paired_stream(self):
+        self.start_paired_stream()
+        self.blocked("ochre", "blue")
+
+    def test_partial_paired_stream(self):
+        self.start_paired_stream()
+        self.boundary("ochre", "blue", 0)
+        self.boundary("ochre", "blue", 37)
