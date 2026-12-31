@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Type the request on stdin into one tmux pane as a bracketed paste, then Enter.
 
-    tmux-type --socket NAME|PATH --target PANE
+    tmux-type --socket NAME|PATH --target PANE [--notice]
+
+With --notice, ignore stdin and send only a command to read the waiting request.
 
 PANE is a pane id (%3) or SESSION:WINDOW.PANE (session by exact name, window
 and pane by index). Typing into the wrong pane is the damaging failure, so the
@@ -47,7 +49,8 @@ class Tmux:
         self.deadline = time.monotonic() + BUDGET
         self.env = {k: v for k, v in os.environ.items() if k != "TMUX"}
 
-    def run(self, *args, data=None):
+    def run(self, *args, data=b""):
+        # Never let a tmux client inherit the unread request in notice mode.
         left = min(PER_CALL, self.deadline - time.monotonic())
         if left <= 0:
             raise Refused("out of time")
@@ -168,15 +171,42 @@ def clean(raw):
     return text.rstrip("\n")
 
 
+def notice():
+    """Use only the local id and paths supplied by wake.runner."""
+    rid = os.environ.get("BIANOR_WAKE_REQUEST", "")
+    if not re.fullmatch(r"r-[0-9a-f]{10}", rid):  # wake.lifecycle.fresh_id
+        raise ValueError("missing or invalid BIANOR_WAKE_REQUEST")
+    program = os.environ.get("BIANOR_WAKE_BIN", "")
+    root = os.environ.get("BIANOR_WAKE_ROOT", "")
+    if not program or not root:
+        raise ValueError("BIANOR_WAKE_BIN and BIANOR_WAKE_ROOT are required")
+
+    # Use the same single-line shell quoting as the reply commands.
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from wake.text import _quote_path
+    if program.endswith("\n") or root.endswith("\n"):
+        # Command substitution strips trailing newlines. Protect them as in wake.text.render.
+        paths = f"{_quote_path(program + '_')} {_quote_path(root + '_')}"
+        command = f'(set -- {paths}; "${{1%_}}" --root "${{2%_}}" status {rid})'
+    else:
+        command = f"{_quote_path(program)} --root {_quote_path(root)} status {rid}"
+    return f"Bianor request {rid} is waiting. Read it with `{command}`."
+
+
 def main():
     parser = Args(prog="tmux-type", allow_abbrev=False)
     parser.add_argument("--socket", required=True)
     parser.add_argument("--target", required=True)
+    parser.add_argument("--notice", action="store_true", help="send only a request notice")
     opts = parser.parse_args()
     try:
-        text = clean(sys.stdin.buffer.read().decode("utf-8"))
+        text = notice() if opts.notice else clean(sys.stdin.buffer.read().decode("utf-8"))
     except UnicodeDecodeError:
         sys.stderr.write("tmux-type: stdin is not UTF-8\n")
+        return 1
+    except ValueError as exc:
+        sys.stderr.write("tmux-type: %s\n" % exc)
         return 1
     if not text.strip():
         sys.stderr.write("tmux-type: nothing to type (empty request)\n")

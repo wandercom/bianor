@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Hand the request on stdin to a running Codex session with ``codex queue``.
 
-    codex-queue --thread ID
+    codex-queue --thread ID [--notice]
+
+With --notice, ignore stdin and send only a command to read the waiting request.
 
 ID is a session UUID or exact session name, passed through unchanged. The
 installed Codex "has" the queue when ``codex queue --help`` exits 0; that one
@@ -343,16 +345,44 @@ def run(argv, deadline):
             os.kill(os.getpid(), signal.SIGTERM)
 
 
+def notice():
+    """Use only the local id and paths supplied by wake.runner."""
+    import re
+    rid = os.environ.get("BIANOR_WAKE_REQUEST", "")
+    if not re.fullmatch(r"r-[0-9a-f]{10}", rid):  # wake.lifecycle.fresh_id
+        raise ValueError("missing or invalid BIANOR_WAKE_REQUEST")
+    program = os.environ.get("BIANOR_WAKE_BIN", "")
+    root = os.environ.get("BIANOR_WAKE_ROOT", "")
+    if not program or not root:
+        raise ValueError("BIANOR_WAKE_BIN and BIANOR_WAKE_ROOT are required")
+
+    # Use the same single-line shell quoting as the reply commands.
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from wake.text import _quote_path
+    if program.endswith("\n") or root.endswith("\n"):
+        # Command substitution strips trailing newlines. Protect them as in wake.text.render.
+        paths = f"{_quote_path(program + '_')} {_quote_path(root + '_')}"
+        command = f'(set -- {paths}; "${{1%_}}" --root "${{2%_}}" status {rid})'
+    else:
+        command = f"{_quote_path(program)} --root {_quote_path(root)} status {rid}"
+    return f"Bianor request {rid} is waiting. Read it with `{command}`."
+
+
 def main():
     parser = Args(prog="codex-queue", allow_abbrev=False)
     parser.add_argument("--thread", required=True)
+    parser.add_argument("--notice", action="store_true", help="send only a request notice")
     opts = parser.parse_args()
     if not opts.thread:
         parser.error("--thread must not be empty")
     try:
-        raw = sys.stdin.buffer.read().decode("utf-8")
+        raw = notice() if opts.notice else sys.stdin.buffer.read().decode("utf-8")
     except UnicodeDecodeError:
         diagnose("stdin is not UTF-8")
+        return 1
+    except ValueError as exc:
+        diagnose(str(exc))
         return 1
     text = "".join(c for c in raw if c == "\n" or unicodedata.category(c) != "Cc").rstrip("\n")
     if not text.strip():
