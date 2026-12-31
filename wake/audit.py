@@ -24,7 +24,7 @@ import pwd
 import sys
 from datetime import datetime, timezone
 
-from . import clock, errors, lifecycle, text
+from . import clock, errors, lifecycle, store, text
 from .errors import StoreError, UsageError
 
 SETTINGS_SCHEMA = "bianor-audit/1"
@@ -104,7 +104,9 @@ def _state(name, root):
     path = os.path.join(root, "state.json")
     try:
         with open(path, encoding="utf-8") as handle:
-            data = json.load(handle)
+            # Check even fields audit never displays, including overflowing exponents.
+            data = json.load(handle, parse_float=store._finite_float,
+                             parse_constant=store._finite_float)
     except (OSError, ValueError, RecursionError) as exc:
         raise StoreError("cannot read root %s: %s" % (name, exc))
     if not isinstance(data, dict) or not {"bots", "requests", "events"} <= set(data):
