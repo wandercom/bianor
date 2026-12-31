@@ -14,6 +14,7 @@ failure (reason on stderr), 2 on bad options.
 """
 import argparse
 import codecs
+import encodings
 import fcntl
 import hashlib
 import os
@@ -32,29 +33,43 @@ TURN_RESERVE = 6.0  # budget kept back, once we hold the turn, for the tmux call
 ENTER_GAP = 0.3     # lets a TUI finish the paste before it sees Enter
 
 
+def _diagnostic_line(stream, message):
+    line = "tmux-type: %s\n" % message
+    writer = stream.writer if isinstance(stream, codecs.StreamReaderWriter) else stream
+    if isinstance(writer, codecs.StreamWriter) and hasattr(writer, "codec"):
+        # Multibyte writers expose their stateless codec, often without a name.
+        codec = writer.codec
+    else:
+        # Only probe standard encodings. A registered alias can be reassigned
+        # while the open stream still uses its original encoder.
+        name = getattr(stream, "encoding", None)
+        codec = encodings.search_function(name.lower()) if isinstance(name, str) else None
+    if codec is None:
+        return line
+
+    errors = getattr(writer, "errors", None) or "strict"
+    try:
+        handler = codecs.lookup_error(errors)
+    except LookupError:
+        return line
+    # A failed write can leave a stateful encoder out of sync. Probe only
+    # rejecting handlers so a caller's replacement handler runs just once.
+    if handler is codecs.strict_errors or (
+            type(handler) is BuiltinFunctionType
+            and handler.__name__ in ("surrogateescape", "surrogatepass")):
+        try:
+            codec.encode(line, errors)
+        except UnicodeEncodeError:
+            escaped, _ = codec.encode(line, "backslashreplace")
+            line, _ = codec.decode(escaped)
+    return line
+
+
 def diagnose(message):
     if sys.stderr is None or getattr(sys.stderr, "closed", False):
         return
     try:
-        line = "tmux-type: %s\n" % message
-        encoding = getattr(sys.stderr, "encoding", None)
-        if encoding:
-            errors = getattr(sys.stderr, "errors", None) or "strict"
-            try:
-                # A failed write can leave a stateful encoder out of sync.
-                # Probe only the standard rejecting handlers, even under aliases.
-                # A caller's replacement handler may record each error.
-                handler = codecs.lookup_error(errors)
-                if handler is codecs.strict_errors or (
-                        type(handler) is BuiltinFunctionType
-                        and handler.__name__ in ("surrogateescape", "surrogatepass")):
-                    line.encode(encoding, errors)
-            except UnicodeEncodeError:
-                line = line.encode(encoding, "backslashreplace").decode(encoding)
-            except LookupError:
-                # The stream keeps its encoder even if its alias was unregistered.
-                pass
-        sys.stderr.write(line)
+        sys.stderr.write(_diagnostic_line(sys.stderr, message))
         sys.stderr.flush()
     except UnicodeError:
         # Some codecs reject backslashreplace. Do not retry on the live stream.

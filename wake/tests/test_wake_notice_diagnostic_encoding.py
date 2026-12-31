@@ -76,28 +76,39 @@ class NoticeDiagnosticEncoding(unittest.TestCase):
             self.assertIs(sys.stderr, stream)
             self.assertEqual((stream.encoding, stream.errors), ("ascii", policy))
 
-    def test_utf8_stream_outlives_its_encoding_alias(self):
+    def check_utf8_alias(self, alias, replacement=None):
         raw = io.BytesIO()
         if hasattr(codecs, "unregister"):
-            def alias(name):
-                if name == "utf8mb4":
+            def utf8_alias(name):
+                if name == alias:
                     return codecs.lookup("utf-8")
 
-            codecs.register(alias)
+            codecs.register(utf8_alias)
             try:
-                stream = io.TextIOWrapper(raw, encoding="utf8mb4")
+                stream = io.TextIOWrapper(raw, encoding=alias)
             finally:
-                codecs.unregister(alias)
+                codecs.unregister(utf8_alias)
         else:
             # Python 3.9 cannot unregister codecs. Expose the same stale name.
             class AliasedUTF8(io.TextIOWrapper):
-                encoding = "utf8mb4"
+                encoding = alias
 
             stream = AliasedUTF8(raw, encoding="utf-8")
 
         with stream, redirect_stderr(stream):
-            with self.assertRaises(LookupError):
-                codecs.lookup(stream.encoding)
+            self.assertEqual(stream.encoding, alias)
+            if replacement is None:
+                with self.assertRaises(LookupError):
+                    codecs.lookup(stream.encoding)
+            else:
+                def new_alias(name):
+                    if name == alias:
+                        return codecs.lookup(replacement)
+
+                codecs.register(new_alias)
+                if hasattr(codecs, "unregister"):
+                    self.addCleanup(codecs.unregister, new_alias)
+                self.assertEqual(codecs.lookup(stream.encoding).name, replacement)
             for value in ("é", "e", "x" * 280 + "é"):
                 with self.subTest(value=value):
                     start = raw.tell()
@@ -105,6 +116,12 @@ class NoticeDiagnosticEncoding(unittest.TestCase):
                     self.assertIs(sys.stderr, stream)
                     expected = (self.diagnostic(value) + "\n").encode("utf-8")
                     self.assertEqual(raw.getvalue()[start:], expected)
+
+    def test_utf8_stream_outlives_its_encoding_alias(self):
+        self.check_utf8_alias("utf8mb4")
+
+    def test_utf8_stream_keeps_its_encoder_when_alias_is_reassigned(self):
+        self.check_utf8_alias("notice_reassigned_encoding", replacement="ascii")
 
     def test_unencodable_fallback_leaves_stderr_usable(self):
         # CP864 cannot encode the ASCII percent sign, even after escaping the accent.
@@ -187,3 +204,19 @@ class NoticeDiagnosticEncoding(unittest.TestCase):
             self.assertIs(sys.stderr, stream)
             lines = raw.getvalue().decode("ascii").splitlines(keepends=True)
             self.assertIn(self.diagnostic("cafe.fr") + "\n", lines)
+
+    def test_iso2022_kr_writer_keeps_the_next_korean_diagnostic_readable(self):
+        writer = codecs.getwriter("iso2022_kr")
+        reader = codecs.getreader("iso2022_kr")
+        for wrapped in (False, True):
+            raw = io.BytesIO()
+            stream = (codecs.StreamReaderWriter(raw, reader, writer, errors="strict")
+                      if wrapped else writer(raw, errors="strict"))
+            with self.subTest(wrapped=wrapped), stream, redirect_stderr(stream):
+                self.reject("가é")
+                self.reject("가")
+                self.assertIs(sys.stderr, stream)
+                self.assertEqual(stream.errors, "strict")
+                lines = raw.getvalue().decode("iso2022_kr").splitlines(keepends=True)
+                self.assertEqual(lines[-1:], [self.diagnostic("가") + "\n"])
+                self.assertEqual(lines[:-1], [self.diagnostic("가é").replace("é", r"\xe9") + "\n"])
