@@ -13,6 +13,7 @@ for the session's answer. Exit 0 only if both succeeded, 1 on refusal or
 failure (reason on stderr), 2 on bad options.
 """
 import argparse
+import codecs
 import fcntl
 import hashlib
 import os
@@ -22,6 +23,7 @@ import stat
 import subprocess
 import sys
 import time
+from types import BuiltinFunctionType
 import unicodedata
 
 BUDGET = 25.0       # all tmux calls together; tick kills an adapter at 30 s
@@ -37,11 +39,16 @@ def diagnose(message):
         line = "tmux-type: %s\n" % message
         encoding = getattr(sys.stderr, "encoding", None)
         if encoding:
-            # A failed write can leave a stateful encoder out of sync. Try the
-            # stream's error policy on a separate encoder before writing once.
             errors = getattr(sys.stderr, "errors", None) or "strict"
             try:
-                line.encode(encoding, errors)
+                # A failed write can leave a stateful encoder out of sync.
+                # Probe only the standard rejecting handlers, even under aliases.
+                # A caller's replacement handler may record each error.
+                handler = codecs.lookup_error(errors)
+                if handler is codecs.strict_errors or (
+                        type(handler) is BuiltinFunctionType
+                        and handler.__name__ in ("surrogateescape", "surrogatepass")):
+                    line.encode(encoding, errors)
             except UnicodeEncodeError:
                 line = line.encode(encoding, "backslashreplace").decode(encoding)
             except LookupError:

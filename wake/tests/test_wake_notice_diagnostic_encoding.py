@@ -55,6 +55,27 @@ class NoticeDiagnosticEncoding(unittest.TestCase):
                     ("utf-8", value), ("utf-8", "e"),
                 ])
 
+    def test_registered_error_handler_runs_once_per_replacement(self):
+        records = []
+
+        def annotate(error):
+            records.append(error.object[error.start:error.end])
+            return f"[{len(records)}]", error.end
+
+        # Error handler names are process-wide, so use this test's own name.
+        policy = self.id()
+        codecs.register_error(policy, annotate)
+        raw = io.BytesIO()
+        with io.TextIOWrapper(raw, encoding="utf-8") as stream, redirect_stderr(stream):
+            stream.reconfigure(encoding="ascii", errors=policy)
+            for value in ("é", "e", "Ω"):
+                self.reject(value)
+            self.assertEqual(records, ["é", "Ω"])
+            expected = "".join(self.diagnostic(v) + "\n" for v in ("[1]", "e", "[2]"))
+            self.assertEqual(raw.getvalue(), expected.encode("ascii"))
+            self.assertIs(sys.stderr, stream)
+            self.assertEqual((stream.encoding, stream.errors), ("ascii", policy))
+
     def test_utf8_stream_outlives_its_encoding_alias(self):
         raw = io.BytesIO()
         if hasattr(codecs, "unregister"):
@@ -139,7 +160,9 @@ class NoticeDiagnosticEncoding(unittest.TestCase):
     def test_iso2022_kr_keeps_the_next_korean_diagnostic_readable(self):
         # A failed write after 가 can lose the character set designation.
         # Decode the whole stream because the encoder only sends it once.
-        cases = (("é", "strict"), ("가é", "strict"),
+        strict_alias = self.id()
+        codecs.register_error(strict_alias, codecs.strict_errors)
+        cases = (("é", "strict"), ("가é", "strict"), ("가é", strict_alias),
                  ("가é", "surrogateescape"), ("가é", "surrogatepass"))
         for first, errors in cases:
             raw = io.BytesIO()
