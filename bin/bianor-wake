@@ -30,15 +30,17 @@ class _CheckedStdout:
     def _write_line(self, text):
         # TextIOWrapper ignores short raw writes. Check only JSON text writes,
         # since wait handles its own binary retries.
-        raw = self._text.buffer
-        if isinstance(raw, io.BufferedWriter):
-            # Don't leave a blocked line for Python to retry at shutdown.
+        buffer = self._text.buffer
+        original_write = buffer.write
+        if isinstance(buffer, io.BufferedWriter):
+            # Flush earlier output before bypassing the byte buffer for this line.
             self._text.flush()
-            raw = raw.raw
-        write = raw.write
+            raw_write = buffer.raw.write
+        else:
+            raw_write = original_write
 
         def checked_write(data):
-            count = write(data)
+            count = raw_write(data)
             if count != len(data):
                 raise BrokenPipeError("incomplete stdout write")
             return count
@@ -50,17 +52,18 @@ class _CheckedStdout:
             return len(text)
 
         # Keep stdout's encoder state (including any BOM already written).
-        overridden = "write" in vars(raw)
-        raw.write = checked_write
+        # Intercept above BufferedWriter so it can't retry a failed line later.
+        overridden = "write" in vars(buffer)
+        buffer.write = checked_write
         try:
             count = self._text.write(text)
             self._text.flush()
             return count
         finally:
             if overridden:
-                raw.write = write
+                buffer.write = original_write
             else:
-                del raw.write
+                del buffer.write
 
 
 out = sys.stdout
@@ -70,9 +73,8 @@ if isinstance(stream, (io.FileIO, io.BufferedWriter)):
     buffered = encoding and issubclass(codecs.getincrementalencoder(encoding),
                                       codecs.BufferedIncrementalEncoder)
     # A duplicate can make stdout nonblocking while a command waits for the
-    # state lock. Check unbuffered writes regardless of the initial flags.
-    if buffered or isinstance(stream, io.FileIO):
-        out = _CheckedStdout(out, buffered_encoder=buffered)
+    # state lock. Check writes regardless of the initial flags.
+    out = _CheckedStdout(out, buffered_encoder=buffered)
 
 with redirect_stdout(out):
     sys.exit(main(program=program))
