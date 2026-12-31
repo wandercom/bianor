@@ -23,6 +23,10 @@ class GitError(Exception):
         super().__init__(message)
         self.step = step
 
+    def __reduce__(self):
+        """Include the step for reconstruction while keeping only the message in args."""
+        return type(self), (self.step, *self.args), self.__dict__
+
 
 def shown(exc):
     """The JSON object printed on stderr for a failed pass or a failed step of a loop."""
