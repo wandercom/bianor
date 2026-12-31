@@ -55,7 +55,23 @@ def _has_state_shape(data):
             and isinstance(data.get("events"), list))
 
 
-def _request_id_error(requests):
+def _holder_labels(req):
+    # A hand-over moves the current holder into the "Handed on from:" line
+    # and copies the next holder from the request's route.
+    holders = req.get("holders")
+    if isinstance(holders, list):
+        for holder in holders:
+            if isinstance(holder, dict):
+                yield holder.get("bot")
+            elif isinstance(holder, list):
+                # lifecycle.view also accepts turns stored as arrays of field pairs.
+                yield dict(holder).get("bot")
+    route = req.get("to")
+    if isinstance(route, list):
+        yield from route
+
+
+def _request_error(requests):
     seen = set()
     for req in requests:
         rid = req.get("id") if isinstance(req, dict) else None
@@ -67,6 +83,13 @@ def _request_id_error(requests):
         if rid in seen:
             return "duplicate request id"
         seen.add(rid)
+
+        try:
+            for bot in _holder_labels(req):
+                if isinstance(bot, str) and bot and bot.splitlines() != [bot]:
+                    return "multiline holder label"
+        except (TypeError, ValueError):
+            return "malformed holder record"
     return None
 
 
@@ -83,7 +106,7 @@ def peek_node(root):
             data = decoder.decode(handle.read())
     except (OSError, ValueError, RecursionError):
         return None
-    if not _has_state_shape(data) or _request_id_error(data["requests"]):
+    if not _has_state_shape(data) or _request_error(data["requests"]):
         return None
     name = data.get("node")
     return name if is_node(name) else None
@@ -137,7 +160,7 @@ class Store:
         name = data.get("node")
         if name is not None and not is_node(name):
             raise StoreError("%s has an invalid node name" % self._state)
-        error = _request_id_error(data["requests"])
+        error = _request_error(data["requests"])
         if error:
             raise StoreError("%s has a %s" % (self._state, error))
         return data
