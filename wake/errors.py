@@ -6,6 +6,19 @@ from copy import deepcopy
 class UsageError(Exception):
     """The caller gave something invalid; exit code 2."""
 
+    def __deepcopy__(self, memo):
+        """Copy args as one tuple so annotations can refer back to it."""
+        snapshot = type(self)()
+        memo[id(self)] = snapshot
+        args = self.args
+        # As in GitError, copy nested arguments before entering the tuple copier.
+        if id(args) not in memo:
+            for arg in args:
+                memo[id(arg)] = deepcopy(arg, memo)
+        snapshot.args = deepcopy(args, memo)
+        snapshot.__dict__ = deepcopy(self.__dict__, memo)
+        return snapshot
+
     def __setstate__(self, state):
         """The constructor already restored args. An "args" key is metadata."""
         self.__dict__.update(state)

@@ -2,7 +2,11 @@
 
 import copy
 from itertools import product
+from pathlib import Path
 import random
+import subprocess
+import sys
+from textwrap import dedent
 import unittest
 
 from wake import clock, lifecycle
@@ -42,6 +46,46 @@ class DiaryUsageCopy(unittest.TestCase):
         self.assertEqual(exc.args, args)
         self.assertEqual(vars(exc), metadata)
         self.assertEqual(shown(exc), expected)
+
+    def test_deepcopy_preserves_argument_cycle(self):
+        for exc in (UsageError("limit"), self.deadline_error()):
+            with self.subTest(message=str(exc)):
+                vars(exc)["args"] = [""]
+                exc.notes = ["edited"]
+                exc.args += (exc.notes,)
+                exc.notes.append(exc.args)
+
+                record = copy.deepcopy(shown(exc))
+                snapshot = copy.deepcopy(exc)
+                self.assertEqual(shown(snapshot), record)
+                self.assertIs(snapshot.args[1], snapshot.notes)
+                self.assertIs(snapshot.notes[-1], snapshot.args)
+                self.assertIsNot(snapshot.notes, exc.notes)
+                self.assertEqual(vars(snapshot)["args"], [""])
+                self.assertIsNot(vars(snapshot)["args"], vars(exc)["args"])
+
+    def test_deepcopy_nested_argument(self):
+        # Match the module-level recursion budget in test_wake_diagnostic_args.
+        script = dedent("""
+            import copy
+            import unittest
+            from wake.errors import UsageError, shown
+
+            detail = "limit"
+            for _ in range(497):
+                detail = {"note": detail}
+            exc = UsageError(detail)
+            vars(exc)["args"] = [""]
+            snapshot = copy.deepcopy(exc)
+
+            check = unittest.TestCase()
+            check.assertIsNot(snapshot.args[0], detail)
+            check.assertEqual(shown(snapshot), copy.deepcopy(shown(exc)))
+        """)
+        result = subprocess.run([sys.executable, "-B", "-c", script],
+                                cwd=Path(__file__).resolve().parents[2],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr[-1000:])
 
     def test_diary_snapshots(self):
         methods = (copy.copy, copy.deepcopy)
