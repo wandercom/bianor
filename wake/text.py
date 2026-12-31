@@ -78,7 +78,8 @@ def clean(text, keep_newline=False):
 
 # Adapters drop controls other than LF. Escape every Cc allowed in a path
 # (all except NUL), along with the command delimiter and Unicode line separators.
-_PATH_ESCAPES = re.compile(r"[`\x01-\x1f\x7f-\x9f" + LINE_SEPARATORS + r"]+")
+# UTF-8 cannot encode the surrogate escapes Python uses for raw filesystem bytes.
+_PATH_ESCAPES = re.compile(r"[`\x01-\x1f\x7f-\x9f\udc80-\udcff" + LINE_SEPARATORS + r"]+")
 
 
 def _quote_path(path):
