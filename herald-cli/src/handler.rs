@@ -6,11 +6,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
-const GRACE: Duration = Duration::from_millis(25);
-
 use crate::client::QueueMessage;
 use crate::config::{parse_duration, FailureAction, Handler, HookConfig, HookStdinMode, StdinMode};
 use crate::error::CliError;
+
+#[cfg(unix)]
+const GRACE: Duration = Duration::from_millis(25);
 
 /// Result of running a handler on a message.
 pub struct HandlerResult {
@@ -19,63 +20,85 @@ pub struct HandlerResult {
     pub permanent_failure: bool,
 }
 
-// An explicitly ignored TERM cannot trigger cleanup. Waiting out the grace
-// period in that case only lets the child continue its original work.
-// If the disposition is unavailable, allow the normal cleanup interval.
-#[cfg(target_os = "linux")]
-fn ignores_term(pid: u32) -> bool {
-    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
-        return false;
-    };
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("SigIgn:"))
-        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
-        .is_some_and(|mask| mask & (1 << 14) != 0)
-}
-
-#[cfg(target_os = "macos")]
-fn ignores_term(pid: u32) -> bool {
-    extern "C" {
-        fn sysctl(
-            name: *mut i32,
-            count: u32,
-            old: *mut std::ffi::c_void,
-            len: *mut usize,
-            new: *mut std::ffi::c_void,
-            new_len: usize,
-        ) -> i32;
-    }
-    // Darwin's 64-bit sys/sysctl.h ABI: CTL_KERN, KERN_PROC, KERN_PROC_PID.
-    // Only interpret kp_proc.p_sigignore for the known kinfo_proc layout.
-    const IGNORE_OFFSET: usize = 232;
-    let mut mib = [1, 14, 1, pid as i32];
-    let mut info = [0u32; 648 / 4];
-    let mut len = std::mem::size_of_val(&info);
-    // SAFETY: both buffers are live for the call, with lengths in MIB
-    // elements and output bytes respectively. A null new value is read-only.
-    let rc = unsafe {
-        sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as u32,
-            info.as_mut_ptr().cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    rc == 0 && len == std::mem::size_of_val(&info) && info[IGNORE_OFFSET / 4] & (1 << 14) != 0
-}
-
 #[cfg(unix)]
-fn request_termination(pid: u32) -> bool {
+fn signal_child(pid: u32, signal: i32) -> bool {
     extern "C" {
         fn kill(pid: i32, signal: i32) -> i32;
     }
     // SAFETY: the caller still owns the unreaped child. Only address its
-    // positive PID, never a process group. SIGTERM is 15 on Unix.
+    // positive PID, never a process group.
     let pid = pid as i32;
-    pid > 0 && unsafe { kill(pid, 15) == 0 }
+    pid > 0 && unsafe { kill(pid, signal) == 0 }
+}
+
+// A returning TERM trap can interrupt sleep and run the next instruction
+// immediately. Confirm the stop before queuing TERM, since the kernel can
+// deliver two pending signals in a different order.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn stop_child(pid: u32) -> bool {
+    // siginfo_t fits in 128 bytes with 8-byte alignment on the supported
+    // targets. Only the leading si_signo is needed to detect a wait event.
+    #[repr(C, align(8))]
+    struct ChildInfo {
+        signo: i32,
+        rest: [u8; 124],
+    }
+    extern "C" {
+        fn waitid(kind: i32, id: u32, info: *mut ChildInfo, options: i32) -> i32;
+    }
+
+    // signal.h and sys/wait.h for the CLI targets in SPEC.md.
+    #[cfg(target_os = "macos")]
+    const SIGSTOP: i32 = 17;
+    #[cfg(target_os = "linux")]
+    const SIGSTOP: i32 = match std::env::consts::ARCH.as_bytes() {
+        b"mips" | b"mips64" | b"mips32r6" | b"mips64r6" => 23,
+        b"sparc" | b"sparc64" => 17,
+        _ => 19,
+    };
+    const P_PID: i32 = 1;
+    const WNOHANG: i32 = 1;
+    const WEXITED: i32 = 4;
+    #[cfg(target_os = "macos")]
+    const WAIT_FLAGS: i32 = 8 | 0x20; // WSTOPPED | WNOWAIT
+    #[cfg(target_os = "linux")]
+    const WAIT_FLAGS: i32 = 2 | 0x01000000; // WSTOPPED | WNOWAIT
+
+    if !signal_child(pid, SIGSTOP) {
+        return false;
+    }
+    loop {
+        let mut info = ChildInfo {
+            signo: 0,
+            rest: [0; 124],
+        };
+        // SAFETY: info is a live, aligned output buffer. WNOWAIT leaves
+        // ownership and reaping exclusively with Tokio's Child.
+        let rc = unsafe { waitid(P_PID, pid, &mut info, WAIT_FLAGS | WEXITED | WNOHANG) };
+        if rc != 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return false;
+        }
+        if rc == 0 && info.signo != 0 {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+#[cfg(unix)]
+async fn request_termination(pid: u32, allow_cleanup: bool) -> bool {
+    if !allow_cleanup {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if !matches!(timeout(GRACE, stop_child(pid)).await, Ok(true)) {
+            return false;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        return false;
+    }
+    signal_child(
+        pid,
+        tokio::signal::unix::SignalKind::terminate().as_raw_value(),
+    )
 }
 
 // Keep ownership across the timeout so we can signal and reap the direct child.
@@ -84,6 +107,7 @@ async fn wait_for_output(
     mut child: Child,
     input: &str,
     limit: Duration,
+    allow_cleanup: bool,
 ) -> std::io::Result<Option<Output>> {
     let stdin = child.stdin.take();
     let mut out = child.stdout.take().expect("stdout is piped");
@@ -118,13 +142,7 @@ async fn wait_for_output(
     if child.try_wait()?.is_none() {
         #[cfg(unix)]
         if let Some(pid) = child.id().filter(|_| result.is_err()) {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let ignored = ignores_term(pid);
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            let ignored = false;
-
-            if request_termination(pid)
-                && !ignored
+            if request_termination(pid, allow_cleanup).await
                 && matches!(timeout(GRACE, child.wait()).await, Ok(Ok(_)))
             {
                 // Even a clean exit after SIGTERM is a timeout.
@@ -145,6 +163,10 @@ async fn wait_for_output(
 }
 
 /// Execute a handler for a received message.
+///
+/// A handler whose TERM trap performs cleanup and exits can opt into 25 ms
+/// of execution after timeout with a literal `HERALD_SIGTERM_CLEANUP=1` in
+/// its own `env` map. Other handlers and hooks stay stopped during grace.
 pub async fn run_handler(handler: &Handler, msg: &QueueMessage) -> Result<HandlerResult, CliError> {
     run_handler_with_timeout(handler, msg, parse_duration(&handler.timeout)).await
 }
@@ -210,7 +232,13 @@ async fn run_handler_with_timeout(
         .spawn()
         .map_err(|e| CliError::Handler(format!("failed to spawn '{}': {e}", handler.command)))?;
 
-    let result = wait_for_output(child, &stdin_content, timeout_dur).await;
+    // Only the literal, local handler configuration can opt into running
+    // cleanup code. Never take this decision from a rendered message value.
+    let allow_cleanup = handler
+        .env
+        .get("HERALD_SIGTERM_CLEANUP")
+        .is_some_and(|v| v == "1");
+    let result = wait_for_output(child, &stdin_content, timeout_dur, allow_cleanup).await;
 
     match result {
         Ok(Some(output)) => {
@@ -297,7 +325,7 @@ async fn run_hook_with_timeout(
         .spawn()
         .map_err(|e| CliError::Hook(format!("failed to spawn '{}': {e}", hook.command)))?;
 
-    let result = wait_for_output(child, &stdin_content, hook_timeout).await;
+    let result = wait_for_output(child, &stdin_content, hook_timeout, false).await;
 
     match result {
         Ok(Some(output)) if output.status.success() => Ok(()),
@@ -357,16 +385,23 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn handler_gets_full_timeout_before_sigterm() {
-        let handler: Handler = serde_json::from_value(serde_json::json!({
+        // Keep ordinary runs short. The wall-clock run exercises the real
+        // default, including the interval beyond the previous 269 s cap.
+        let full = std::env::var_os("HERALD_TEST_FULL_TIMEOUT").is_some();
+        let seconds = if full { 300 } else { 1 };
+        let mut handler: Handler = serde_json::from_value(serde_json::json!({
             "command": "perl",
-            "args": ["-e", "sleep 3"],
-            "timeout": "1s"
+            "args": ["-e", format!("sleep {}", seconds + 2)]
         }))
         .unwrap();
+        assert_eq!(parse_duration(&handler.timeout), Duration::from_secs(300));
+        if !full {
+            handler.timeout = "1s".into();
+        }
         let start = tokio::time::Instant::now();
         let result = run_handler(&handler, &test_msg()).await.unwrap();
         assert!(!result.success);
-        assert!(start.elapsed() >= Duration::from_secs(1));
+        assert!(start.elapsed() >= Duration::from_secs(seconds));
     }
 
     #[cfg(unix)]
@@ -423,18 +458,167 @@ mod tests {
             sleep 3;
             print "late";
         "#;
-        let handler: Handler = serde_json::from_value(serde_json::json!({
+        let mut handler: Handler = serde_json::from_value(serde_json::json!({
             "command": "perl",
             "args": ["-e", script, marker],
             "timeout": "1s"
         }))
         .unwrap();
+        // A trap alone cannot tell the parent whether the child plans to
+        // clean up or resume its interrupted work.
+        let result = run_handler(&handler, &test_msg()).await.unwrap();
+        let trace = std::fs::read_to_string(&marker).unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        assert_eq!(trace, "ready ");
+        assert!(!result.success);
+        assert!(!result.permanent_failure);
+
+        handler
+            .env
+            .insert("HERALD_SIGTERM_CLEANUP".into(), "1".into());
         let result = run_handler(&handler, &test_msg()).await.unwrap();
         let trace = std::fs::read_to_string(&marker).unwrap();
         std::fs::remove_file(marker).unwrap();
         assert_eq!(trace, "ready TERM clean");
         assert!(!result.success);
         assert!(!result.permanent_failure);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_that_overruns_grace_is_killed_before_permanent_failure() {
+        let marker = std::env::temp_dir().join(format!("slow-cleanup-{}", std::process::id()));
+        assert!(!marker.exists());
+        let script = r#"
+            open STDOUT, '>', $ARGV[0] or die $!;
+            $| = 1;
+            $SIG{TERM} = sub { print "TERM"; sleep 2; print " late"; exit 0 };
+            sleep 3;
+        "#;
+        let handler: Handler = serde_json::from_value(serde_json::json!({
+            "command": "perl",
+            "args": ["-e", script, marker],
+            "env": {"HERALD_SIGTERM_CLEANUP": "1"},
+            "timeout": "1s",
+            "on_failure": "nack_permanent"
+        }))
+        .unwrap();
+        let start = tokio::time::Instant::now();
+        let result = run_handler(&handler, &test_msg()).await.unwrap();
+        let elapsed = start.elapsed();
+        let trace = std::fs::read_to_string(&marker).unwrap();
+        std::fs::remove_file(marker).unwrap();
+        assert!(!result.success && result.permanent_failure);
+        assert_eq!(trace, "TERM");
+        assert!(elapsed >= Duration::from_secs(1) + GRACE);
+        assert!(elapsed < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_queues_sigterm_before_force_kill() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut child = Command::new("perl")
+            .args(["-e", "$| = 1; print 'R'; sleep 5"])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        assert_eq!(child.stdout.take().unwrap().read_u8().await.unwrap(), b'R');
+        let pid = child.id().unwrap();
+        assert!(timeout(GRACE, request_termination(pid, false))
+            .await
+            .unwrap());
+        // Resume only this test child to observe which signal was pending.
+        // In normal operation the stopped child stays stopped until KILL.
+        assert!(child.try_wait().unwrap().is_none());
+        let sent = Command::new("/bin/kill")
+            .arg("-CONT")
+            .arg(pid.to_string())
+            .status()
+            .await
+            .unwrap();
+        assert!(sent.success());
+        let status = timeout(Duration::from_secs(1), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.signal(), Some(15));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn blocked_sigterm_does_not_extend_the_work_deadline() {
+        let marker = std::env::temp_dir().join(format!("blocked-term-{}", std::process::id()));
+        assert!(!marker.exists());
+        let script = r#"
+            use POSIX qw(SIGTERM SIG_BLOCK sigprocmask sigpending);
+            alarm 5;
+            sigprocmask(SIG_BLOCK, POSIX::SigSet->new(SIGTERM)) or die $!;
+            my $pending = POSIX::SigSet->new();
+            open STDOUT, '>', $ARGV[0] or die $!;
+            $| = 1;
+            print "ready";
+            do {
+                select undef, undef, undef, 0.001;
+                sigpending($pending) or die $!;
+            } until $pending->ismember(SIGTERM);
+            print " resumed";
+        "#;
+        // Even if the rendered value is "1", a message cannot authorize
+        // the child to continue running during shutdown.
+        let handler: Handler = serde_json::from_value(serde_json::json!({
+            "command": "perl",
+            "args": ["-e", script, marker],
+            "env": {"HERALD_SIGTERM_CLEANUP": "{{.body}}"},
+            "timeout": "1s"
+        }))
+        .unwrap();
+        let mut msg = test_msg();
+        msg.body = base64::engine::general_purpose::STANDARD.encode("1");
+        let result = run_handler(&handler, &msg).await.unwrap();
+        let trace = std::fs::read_to_string(&marker).unwrap();
+        std::fs::remove_file(marker).unwrap();
+        assert!(!result.success && !result.permanent_failure);
+        assert_eq!(trace, "ready");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retry_does_not_see_work_resumed_by_sigterm() {
+        let path = std::env::temp_dir().join(format!("retry-after-term-{}", std::process::id()));
+        assert!(!path.exists());
+        // Use the same command and message twice. On redelivery the command
+        // reports the state left by the first attempt.
+        let script = r#"
+            if (-e $ARGV[0]) {
+                open my $state, '<', $ARGV[0] or die $!;
+                print scalar <$state>;
+                exit 0;
+            }
+            $SIG{TERM} = sub { return };
+            open my $state, '>', $ARGV[0] or die $!;
+            print $state "started";
+            close $state or die $!;
+            sleep 3;
+            open my $late, '>>', $ARGV[0] or die $!;
+            print $late " finished";
+        "#;
+        let handler: Handler = serde_json::from_value(serde_json::json!({
+            "command": "perl",
+            "args": ["-e", script, path],
+            "timeout": "1s"
+        }))
+        .unwrap();
+        let mut msg = test_msg();
+        let first = run_handler(&handler, &msg).await.unwrap();
+        msg.deliver_count += 1;
+        let retry = run_handler(&handler, &msg).await.unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(!first.success && !first.permanent_failure);
+        assert!(retry.success);
+        assert_eq!(retry.stdout, "started");
     }
 
     #[cfg(unix)]
@@ -585,17 +769,25 @@ mod tests {
     async fn timeout_stops_hook() {
         let marker = std::env::temp_dir().join(format!("hook-{}", std::process::id()));
         assert!(!marker.exists());
+        let full = std::env::var_os("HERALD_TEST_FULL_TIMEOUT").is_some();
+        let seconds = if full { 30 } else { 1 };
         let hook = HookConfig {
             command: "/bin/sh".into(),
             args: vec![
                 "-c".into(),
-                "sleep 2; echo late > \"$1\"".into(),
+                format!(r#"sleep {}; echo late > "$1""#, seconds + 1),
                 "hook".into(),
                 marker.to_string_lossy().into_owned(),
             ],
             stdin: HookStdinMode::None,
         };
-        let result = run_hook_with_timeout(&hook, "", "", Duration::from_secs(1)).await;
+        let start = tokio::time::Instant::now();
+        let result = if full {
+            run_hook(&hook, "", "").await
+        } else {
+            run_hook_with_timeout(&hook, "", "", Duration::from_secs(1)).await
+        };
+        assert!(start.elapsed() >= Duration::from_secs(seconds));
         assert!(matches!(result, Err(CliError::Hook(msg)) if msg.contains("timed out")));
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(!marker.exists(), "timed-out hook continued running");
