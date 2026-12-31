@@ -121,6 +121,20 @@ class Queue(WakeCase):
                 self.assertTrue(diagnostic.startswith("codex-queue: "), diagnostic)
                 self.assertIn(reason, diagnostic)
 
+    def test_validation_utf16_stderr_closed_pipe(self):
+        self.options["env"]["PYTHONIOENCODING"] = "utf-16"
+        path = self.options["env"]["PATH"]
+        self.assertEqual(shutil.which("codex", path=path), str(self.program))
+        for code, args in [(1, ["--thread", "demo"]), (2, [])]:
+            with self.subTest(args=args):
+                reader, writer = os.pipe()
+                with os.fdopen(writer, "wb") as stream:
+                    os.close(reader)  # Ensure the first diagnostic write fails.
+                    p = subprocess.run([QUEUE, *args], input=b" ", stderr=stream,
+                                       timeout=10, **self.options)
+                self.assertEqual(p.returncode, code)
+                self.assertFalse((self.home / "calls").exists())
+
     def test_validation_stderr_append(self):
         self.options["env"]["PYTHONIOENCODING"] = "utf-16"
         path = self.options["env"]["PATH"]
