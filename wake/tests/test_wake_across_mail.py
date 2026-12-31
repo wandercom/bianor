@@ -55,6 +55,24 @@ class Mail(Across):
             prefix + ["decline", copy, "--bot", "X", "--reason", "TEXT"],
             prefix + ["done", copy, "--bot", "X", "--result", "TEXT"]])
 
+    def test_carry_closed_reader_writes_request_once(self):
+        rid = self.issue()
+        carry = self.launch("a", "carry", "--mail", self.mail)
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as pipe:
+            carry["stdout"] = pipe
+            result = subprocess.run(**carry, timeout=20)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stderr, b"")
+
+        # The report failed after the envelope and its event were committed.
+        self.wire("b", rid, "request", sender="sender", subject="review", body=BODY)
+        events = self.events("a", rid)
+        self.assertEqual([event["kind"] for event in events], ["sent", "carried"])
+        self.assertEqual(events[-1]["detail"], f"a.{rid}.1.request")
+        self.idle("a")
+
     def test_listener(self):
         """Catch rewritten mail, duplicate delivery, wrong reply paths or lost results."""
         self.listen("b")
