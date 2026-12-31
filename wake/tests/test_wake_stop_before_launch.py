@@ -1,5 +1,8 @@
 """Shutdown on either side of a wake command's launch."""
 from contextlib import contextmanager
+import os
+import signal
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -96,3 +99,31 @@ class StopBeforeLaunch(unittest.TestCase):
             self.assert_delivered_once(*self.tick())
             run.assert_called_once()
         self.assertTrue(self.stopped)
+
+    def test_stop_inside_runner_still_records_timeout(self):
+        def wait(timeout=None):
+            if timeout is None:  # Reap the child after the timeout.
+                return -signal.SIGKILL
+            self.assertEqual(timeout, 30)
+            self.stopped = True
+            raise subprocess.TimeoutExpired("command", timeout)
+
+        with patch.object(subprocess, "Popen") as start, patch.object(os, "killpg") as kill:
+            child = start.return_value
+            child.wait.side_effect = wait
+            result, added = self.tick()
+            start.assert_called_once()
+            kill.assert_called_once_with(child.pid, signal.SIGKILL)
+
+        self.assertTrue(self.stopped)
+        detail = "timed out after 30 seconds"
+        self.assertEqual(result["attempts"], [
+            {"request": self.rid, "bot": "worker", "ok": False, "detail": detail}])
+        self.assertEqual([(e["kind"], e["detail"]) for e in added],
+                         [("wake-attempt-failed", detail)])
+        with self.store.transaction() as data:
+            req, = data["requests"]
+            self.assertEqual(req["state"], "sent")
+            self.assertIsNone(req["claim"])
+            self.assertEqual(req["attempts"], 1)
+            self.assertEqual(data["events"][1:], added)

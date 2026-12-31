@@ -96,8 +96,9 @@ def tick_with_events(store, program, stop=None):
 
     ``serve`` decides "changed" from the events: a hand-over by time has no
     attempt, and it is exactly what serve exists to apply. ``stop``, if given,
-    is checked between attempts and again after saving each claim. A command
-    already running always finishes.
+    is checked between attempts and again after saving each claim. Shutdown
+    does not interrupt a running command. The runner's 30-second timeout
+    still applies.
     """
     added = []
     with _recorded(store, added) as data:
