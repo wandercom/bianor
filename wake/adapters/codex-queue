@@ -25,25 +25,29 @@ TIMEOUT = 25
 
 
 def diagnose(message):
+    # Another parser can clear stderr while we check the stream.
+    stream = sys.stderr
     try:
-        if sys.stderr is None or getattr(sys.stderr, "closed", False):
+        if stream is None or getattr(stream, "closed", False):
             return
     except ValueError:
         # After detach(), both .closed and the shutdown flush raise ValueError.
-        sys.stderr = None
+        if sys.stderr is stream:
+            sys.stderr = None
         return
     try:
         line = "codex-queue: %s\n" % message
         # TextIOWrapper suppresses the BOM on pipes. Encode the single
         # diagnostic as a complete stream, leaving file offsets to the wrapper.
-        if not sys.stderr.seekable() and codecs.lookup(sys.stderr.encoding).name == "utf-16":
-            sys.stderr.buffer.write(line.encode("utf-16", sys.stderr.errors))
+        if not stream.seekable() and codecs.lookup(stream.encoding).name == "utf-16":
+            stream.buffer.write(line.encode("utf-16", stream.errors))
         else:
-            sys.stderr.write(line)
-        sys.stderr.flush()
+            stream.write(line)
+        stream.flush()
     except OSError:
         # Prevent a shutdown flush from retrying the failed write and exiting 120.
-        sys.stderr = None
+        if sys.stderr is stream:
+            sys.stderr = None
 
 
 class Args(argparse.ArgumentParser):

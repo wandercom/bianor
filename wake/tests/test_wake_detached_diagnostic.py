@@ -7,6 +7,7 @@ import runpy
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from wake import runner
 
@@ -39,6 +40,39 @@ class DetachedDiagnostic(unittest.TestCase):
                     # A detached stderr would turn exit 2 into 120 at shutdown.
                     self.assertIsNone(sys.stderr)
                 self.assertEqual(buffer.getvalue(), b"")
+
+    def test_interleaved_parsers_share_detached_stderr(self):
+        first = Args(prog="codex-queue", allow_abbrev=False)
+        first.add_argument("--thread", required=True)
+
+        class SharedSys:
+            def __getattr__(shared, name):
+                value = getattr(sys, name)
+                if name == "stderr":
+                    # Pause the first read while the other parser clears stderr.
+                    # Subsequent reads use the shared attribute directly.
+                    shared.stderr = value
+                    self.reject(CASES[1][0])
+                    self.assertIsNone(shared.stderr)
+                    if rebound is not None:
+                        shared.stderr = rebound
+                return value
+
+        for rebound in (None, io.StringIO()):
+            with self.subTest(rebound=rebound), io.BytesIO() as buffer:
+                shared = SharedSys()
+                stream = io.TextIOWrapper(buffer, encoding="utf-8")
+                stream.write("previous entry\n")
+                with redirect_stderr(stream), patch.dict(Args.error.__globals__, sys=shared):
+                    stream.detach()
+                    with self.assertRaises(SystemExit) as stopped:
+                        first.parse_args(CASES[0][0])
+                    self.assertEqual(stopped.exception.code, 2)
+                    self.assertIs(shared.stderr, rebound)
+                    if rebound is not None:
+                        self.reject(CASES[1][0])
+                        self.assertEqual(rebound.getvalue(), CASES[1][1])
+                self.assertEqual(buffer.getvalue(), b"previous entry\n")
 
     def test_rebind_after_detach(self):
         for argv, line in CASES:
