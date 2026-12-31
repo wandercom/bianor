@@ -33,7 +33,7 @@ _KEYS = {"schema", "roots", "admins", "readers", "looks", "runs_as"}
 _PLAIN = ("handed-on", "delivered", "timed-out", "carried", "late-answer")
 KINDS = ("sent", "handed-on", "delivered", "acknowledged", "declined", "done", "timed-out",
          "unclaimed", "wake-attempt-failed", "wake-failed", "carried", "late-answer",
-         "envelope-taken", "envelope-refused", "envelope-unwritten")
+         "envelope-taken", "envelope-refused", "envelope-unwritten", "signing-failed")
 # On a copy these repeat, or guess at, what the root that sent the request decides.
 _SENDER_DECIDES = ("sent", "handed-on", "timed-out", "unclaimed")
 # These happen where the bot is and reach the sender's root later.
