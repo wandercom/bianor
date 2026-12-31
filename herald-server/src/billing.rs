@@ -10,7 +10,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use hmac::{Hmac, Mac};
-use serde::Deserialize;
+use redis::AsyncCommands;
 use serde_json::json;
 use sha2::Sha256;
 
@@ -47,64 +47,64 @@ fn tier_price_label(tier: &str) -> &'static str {
 }
 
 // =============================================================================
-// Tier Upgrade (Redis — used by both Stripe webhook and API)
+// Tier changes from signed Stripe events and the local set-tier command
 // =============================================================================
 
-/// Upgrade a customer's tier in Redis. Updates both tier:{customer_id}
-/// and the account JSON in apikey:{api_key}.
+/// Validated arguments for the relay operator's local command.
+pub struct TierChangeRequest<'a> {
+    pub customer_id: &'a str,
+    pub tier: Tier,
+}
+
+fn tier_name(tier: Tier) -> &'static str {
+    match tier {
+        Tier::Free => "free",
+        Tier::Standard => "standard",
+        Tier::Pro => "pro",
+        Tier::Enterprise => "enterprise",
+    }
+}
+
+/// Change an existing account's tier and its ingestion limit together.
 pub async fn upgrade_tier(
     conn: &mut redis::aio::MultiplexedConnection,
     customer_id: &str,
     new_tier: Tier,
 ) -> Result<(), HeraldError> {
-    let tier_str = match new_tier {
-        Tier::Free => "free",
-        Tier::Standard => "standard",
-        Tier::Pro => "pro",
-        Tier::Enterprise => "enterprise",
-    };
-
-    // Update tier key
-    let _: () = redis::cmd("SET")
-        .arg(format!("tier:{customer_id}"))
-        .arg(tier_str)
-        .query_async(conn)
-        .await?;
-
-    // Also update account JSON if api key exists
-    let api_key: Option<String> = redis::cmd("GET")
-        .arg(format!("customer_apikey:{customer_id}"))
-        .query_async(conn)
-        .await?;
-
-    if let Some(key) = api_key {
-        let account_json = serde_json::json!({
-            "customer_id": customer_id,
-            "tier": tier_str,
-        });
-        let _: () = redis::cmd("SET")
-            .arg(format!("apikey:{key}"))
-            .arg(account_json.to_string())
-            .query_async(conn)
-            .await?;
+    let unknown = || HeraldError::NotFound("unknown account".into());
+    let api_key: Option<String> = conn.get(format!("customer_apikey:{customer_id}")).await?;
+    let api_key = api_key.filter(|key| !key.is_empty()).ok_or_else(unknown)?;
+    let account_key = format!("apikey:{api_key}");
+    let stored: Option<String> = conn.get(&account_key).await?;
+    let mut account: serde_json::Value = serde_json::from_str(&stored.ok_or_else(unknown)?)
+        .map_err(|_| HeraldError::Internal("invalid account record".into()))?;
+    if account["customer_id"].as_str() != Some(customer_id) {
+        return Err(unknown());
     }
 
-    tracing::info!(
-        customer_id = %customer_id,
-        tier = %tier_str,
-        "tier updated"
-    );
+    // Preserve created_at and any other account fields. MSET publishes both
+    // views of the tier in one write, after validating the reverse mapping.
+    let tier = tier_name(new_tier);
+    account["tier"] = tier.into();
+    let _: () = conn
+        .mset(&[
+            (account_key, account.to_string()),
+            (format!("tier:{customer_id}"), tier.to_string()),
+        ])
+        .await?;
 
+    tracing::info!(tier, "tier updated");
     Ok(())
 }
 
-fn parse_tier(s: &str) -> Result<Tier, HeraldError> {
+/// Parse the tier names shared by checkout metadata and the local command.
+pub fn parse_tier(s: &str) -> Result<Tier, HeraldError> {
     match s {
         "free" => Ok(Tier::Free),
         "standard" => Ok(Tier::Standard),
         "pro" => Ok(Tier::Pro),
         "enterprise" => Ok(Tier::Enterprise),
-        _ => Err(HeraldError::BadRequest(format!("invalid tier: {s}"))),
+        _ => Err(HeraldError::BadRequest("invalid tier".into())),
     }
 }
 
@@ -120,16 +120,13 @@ pub async fn get_billing(
     let mut conn = state.redis.clone();
     let account = auth::lookup_account(&mut conn, &key).await?;
 
-    let stripe_key = state.config.stripe_api_key.as_ref().ok_or_else(|| {
-        HeraldError::Internal("billing not configured".into())
-    })?;
+    let stripe_key = state
+        .config
+        .stripe_api_key
+        .as_ref()
+        .ok_or_else(|| HeraldError::Internal("billing not configured".into()))?;
 
-    let current_tier = match account.tier {
-        Tier::Free => "free",
-        Tier::Standard => "standard",
-        Tier::Pro => "pro",
-        Tier::Enterprise => "enterprise",
-    };
+    let current_tier = tier_name(account.tier);
 
     // Build upgrade options (only tiers above current)
     let all_tiers = ["standard", "pro", "enterprise"];
@@ -176,35 +173,9 @@ pub async fn get_billing(
     })))
 }
 
-// =============================================================================
-// POST /account/tier — API-based tier change (for Signet/admin)
-// =============================================================================
-
-#[derive(Deserialize)]
-pub struct TierChangeRequest {
-    pub tier: String,
-}
-
-pub async fn set_tier(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<impl IntoResponse, HeraldError> {
-    let key = auth::extract_bearer_from_headers(&headers)?;
-    let mut conn = state.redis.clone();
-    let account = auth::lookup_account(&mut conn, &key).await?;
-
-    let req: TierChangeRequest = serde_json::from_slice(&body)
-        .map_err(|e| HeraldError::BadRequest(format!("invalid request: {e}")))?;
-
-    let new_tier = parse_tier(&req.tier)?;
-    upgrade_tier(&mut conn, &account.customer_id, new_tier).await?;
-
-    Ok(Json(json!({
-        "customer_id": account.customer_id,
-        "tier": req.tier,
-        "updated": true,
-    })))
+/// Reserve POST /account/tier so it can never fall through to webhook ingestion.
+pub async fn set_tier() -> StatusCode {
+    StatusCode::FORBIDDEN
 }
 
 // =============================================================================
@@ -216,9 +187,11 @@ pub async fn stripe_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, HeraldError> {
-    let webhook_secret = state.config.stripe_webhook_secret.as_ref().ok_or_else(|| {
-        HeraldError::Internal("stripe webhook secret not configured".into())
-    })?;
+    let webhook_secret = state
+        .config
+        .stripe_webhook_secret
+        .as_ref()
+        .ok_or_else(|| HeraldError::Internal("stripe webhook secret not configured".into()))?;
 
     // Verify Stripe signature
     let sig_header = headers
@@ -247,7 +220,11 @@ pub async fn stripe_webhook(
 
             let new_tier = parse_tier(tier)?;
             upgrade_tier(&mut conn, customer_id, new_tier).await?;
-            tracing::info!(customer_id = customer_id, tier = tier, "stripe checkout completed — tier upgraded");
+            tracing::info!(
+                customer_id = customer_id,
+                tier = tier,
+                "stripe checkout completed — tier upgraded"
+            );
         }
         "customer.subscription.deleted" => {
             // Subscription cancelled (failed payments, manual cancel, etc.)
@@ -255,7 +232,10 @@ pub async fn stripe_webhook(
             let subscription = &event["data"]["object"];
             if let Some(customer_id) = subscription["metadata"]["herald_customer_id"].as_str() {
                 upgrade_tier(&mut conn, customer_id, Tier::Free).await?;
-                tracing::info!(customer_id = customer_id, "subscription deleted — downgraded to free");
+                tracing::info!(
+                    customer_id = customer_id,
+                    "subscription deleted — downgraded to free"
+                );
             }
         }
         _ => {
@@ -299,18 +279,17 @@ async fn create_checkout_session(
         .await
         .map_err(|e| HeraldError::Internal(format!("stripe request failed: {e}")))?;
 
+    let status = resp.status();
     let body: serde_json::Value = resp
         .json()
         .await
         .map_err(|e| HeraldError::Internal(format!("stripe response parse failed: {e}")))?;
 
+    // An error message from the provider can echo the supplied credentials.
     body["url"]
         .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| {
-            let err = body["error"]["message"].as_str().unwrap_or("unknown error");
-            HeraldError::Internal(format!("stripe checkout failed: {err}"))
-        })
+        .map(str::to_owned)
+        .ok_or_else(|| HeraldError::Internal(format!("stripe checkout failed (HTTP {status})")))
 }
 
 /// Verify Stripe webhook signature (v1 scheme).
@@ -331,9 +310,8 @@ fn verify_stripe_signature(
         }
     }
 
-    let ts = timestamp.ok_or_else(|| {
-        HeraldError::Unauthorized("missing timestamp in stripe signature".into())
-    })?;
+    let ts = timestamp
+        .ok_or_else(|| HeraldError::Unauthorized("missing timestamp in stripe signature".into()))?;
 
     if signatures.is_empty() {
         return Err(HeraldError::Unauthorized("missing v1 signature".into()));
@@ -350,6 +328,8 @@ fn verify_stripe_signature(
     if signatures.iter().any(|s| *s == expected) {
         Ok(())
     } else {
-        Err(HeraldError::Unauthorized("stripe signature mismatch".into()))
+        Err(HeraldError::Unauthorized(
+            "stripe signature mismatch".into(),
+        ))
     }
 }
