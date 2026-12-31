@@ -1,0 +1,89 @@
+"""Reject bad --notice values without running tmux or reading a request."""
+import argparse
+from contextlib import redirect_stderr
+import io
+from pathlib import Path
+import random
+import runpy
+import sys
+import tempfile
+import unittest
+
+from wake import runner
+
+ADAPTER = Path(__file__).resolve().parents[1] / "adapters/tmux-type"
+Args = runpy.run_path(str(ADAPTER))["Args"]
+
+
+class NoticeDiagnosticEncoding(unittest.TestCase):
+    def setUp(self):
+        self.parser = Args(prog="tmux-type", allow_abbrev=False)
+        self.reference = argparse.ArgumentParser(prog="tmux-type", exit_on_error=False)
+        for parser in (self.parser, self.reference):
+            parser.add_argument("--notice", action="store_true")
+
+    def diagnostic(self, value):
+        # Get this Python version's wording independently of the adapter.
+        with self.assertRaises(argparse.ArgumentError) as error:
+            self.reference.parse_args(["--notice=" + value])
+        return "tmux-type: " + str(error.exception)
+
+    def reject(self, value):
+        with self.assertRaises(SystemExit) as stopped:
+            self.parser.parse_args(["--notice=" + value])
+        self.assertEqual(stopped.exception.code, 2)
+
+    def check_sequence(self, cases):
+        raw = io.BytesIO()
+        with io.TextIOWrapper(raw, encoding="utf-8") as stream, redirect_stderr(stream):
+            for encoding, value in cases:
+                stream.reconfigure(encoding=encoding, errors="strict")
+                start = raw.tell()
+                self.reject(value)
+                self.assertIs(sys.stderr, stream)
+                self.assertEqual((stream.encoding, stream.errors), (encoding, "strict"))
+                output = raw.getvalue()[start:]
+                line = self.diagnostic(value) + "\n"
+                self.assertEqual(output, line.encode(encoding, "backslashreplace"))
+
+    def test_ascii_failure_then_ascii_and_utf8_controls(self):
+        for value in ("é", "x" * 280 + "é"):
+            with self.subTest(length=len(value)):
+                self.check_sequence([
+                    ("ascii", value), ("ascii", "e"),
+                    ("utf-8", value), ("utf-8", "e"),
+                ])
+
+    def test_unencodable_fallback_leaves_stderr_usable(self):
+        # CP864 cannot encode the ASCII percent sign, even after escaping the accent.
+        raw = io.BytesIO()
+        with io.TextIOWrapper(raw, encoding="cp864") as stream, redirect_stderr(stream):
+            self.reject("é%")
+            start = raw.tell()
+            self.reject("e")
+            self.assertEqual(raw.getvalue()[start:], (self.diagnostic("e") + "\n").encode("cp864"))
+
+    def test_repeated_rejections_across_encoding_changes(self):
+        for seed in range(10):
+            rng = random.Random(seed)
+            values = ["", "e", "é", "x" * 280 + "é"]
+            values.extend("x" * (n - 1) + suffix
+                          for n in (199, 200, 201) for suffix in ("e", "é"))
+            cases = [(enc, value) for enc in ("ascii", "utf-8") for value in values] * 2
+            rng.shuffle(cases)
+            self.parser.description = "café " * 80 if seed % 2 else ""
+            with self.subTest(seed=seed):
+                self.check_sequence(cases)
+
+    def test_only_the_runner_excerpt_is_limited_to_200_characters(self):
+        for length in (199, 200, 201):
+            value = "x" * (length - len(self.diagnostic("é"))) + "é"
+            line = self.diagnostic(value)
+            with self.subTest(length=length), tempfile.TemporaryFile("w+", encoding="utf-8") as err:
+                self.assertEqual(len(line), length)
+                with redirect_stderr(err):
+                    self.reject(value)
+                self.assertEqual(runner._with_reason("exit status 2", err),
+                                 "exit status 2: " + line[:200])
+                err.seek(0)
+                self.assertEqual(err.read(), line + "\n")

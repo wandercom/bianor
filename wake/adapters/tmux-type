@@ -34,8 +34,15 @@ def diagnose(message):
     if sys.stderr is None or getattr(sys.stderr, "closed", False):
         return
     try:
-        sys.stderr.write("tmux-type: %s\n" % message)
+        line = "tmux-type: %s\n" % message
+        try:
+            sys.stderr.write(line)
+        except UnicodeEncodeError:
+            sys.stderr.write(line.encode("ascii", "backslashreplace").decode("ascii"))
         sys.stderr.flush()
+    except UnicodeEncodeError:
+        # Even ASCII can fail on some streams. Leave stderr available for later messages.
+        return
     except OSError:
         # A retry at interpreter shutdown would replace the exit status with 120.
         sys.stderr = None
