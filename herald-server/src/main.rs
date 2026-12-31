@@ -14,6 +14,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::Router;
+use redis::aio::MultiplexedConnection;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
@@ -58,24 +59,26 @@ async fn run() -> Result<(), &'static str> {
         .skip(1)
         .map(|arg| arg.into_string().map_err(|_| "invalid command argument"))
         .collect::<Result<Vec<_>, _>>()?;
-    let change = parse_command(&args)?;
-    let config = Config::from_env();
+    execute(&args, connect_redis).await
+}
 
-    let redis_client =
-        redis::Client::open(config.redis_url.as_str()).map_err(|_| "invalid Redis URL")?;
-    let redis = redis_client
+async fn connect_redis(url: &str) -> Result<MultiplexedConnection, &'static str> {
+    redis::Client::open(url)
+        .map_err(|_| "invalid Redis URL")?
         .get_multiplexed_async_connection()
         .await
-        .map_err(|_| "failed to connect to Redis")?;
-    execute(AppState { redis, config }, change).await
+        .map_err(|_| "failed to connect to Redis")
 }
 
 async fn execute(
-    mut state: AppState,
-    change: Option<TierChangeRequest<'_>>,
+    args: &[String],
+    connect: impl AsyncFnOnce(&str) -> Result<MultiplexedConnection, &'static str>,
 ) -> Result<(), &'static str> {
-    if let Some(change) = change {
-        return billing::upgrade_tier(&mut state.redis, change.customer_id, change.tier)
+    if let Some(change) = parse_command(args)? {
+        // Match Config::from_env's Redis default without loading server secrets.
+        let url = std::env::var("HERALD_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1/".into());
+        let mut redis = connect(&url).await?;
+        return billing::upgrade_tier(&mut redis, change.customer_id, change.tier)
             .await
             .map_err(|err| match err {
                 HeraldError::NotFound(_) => "unknown account",
@@ -83,6 +86,9 @@ async fn execute(
             });
     }
 
+    let config = Config::from_env();
+    let redis = connect(&config.redis_url).await?;
+    let state = AppState { redis, config };
     tracing::info!(listen_addr = %state.config.listen_addr, "starting herald-server");
 
     // Start the reaper background task
@@ -197,10 +203,39 @@ mod tier_behavior {
     const SIGNING_SECRET: &str = "fixture-signing-secret";
     const CREATED: i64 = 1_700_000_123;
 
-    // Exercise the real router and Redis client without opening a network socket.
-    // Only string reads and writes are needed before the ingestion size check.
+    async fn add_account(conn: &mut MultiplexedConnection, key: &str, customer: &str) {
+        auth::register_account(conn, key, customer, config::Tier::Free, CREATED)
+            .await
+            .unwrap();
+    }
+
+    async fn mapping(state: &AppState, customer: &str) -> Option<String> {
+        state
+            .redis
+            .clone()
+            .get(format!("customer_apikey:{customer}"))
+            .await
+            .unwrap()
+    }
+
     async fn fixture() -> AppState {
+        let mut state = legacy_fixture().await;
+        let _: () = state
+            .redis
+            .set("customer_apikey:sample", ACCOUNT_KEY)
+            .await
+            .unwrap();
+        state
+    }
+
+    // Exercise the real router and Redis client without opening a network socket.
+    // Start with the forward account only, as after an interrupted registration.
+    async fn legacy_fixture() -> AppState {
         use tokio::io::AsyncWriteExt;
+
+        fn bulk(s: &str) -> String {
+            format!("${}\r\n{s}\r\n", s.len())
+        }
 
         let (client, mut server) = tokio::io::duplex(4096);
         tokio::spawn(async move {
@@ -210,10 +245,42 @@ mod tier_behavior {
                 let args: Vec<String> = redis::from_redis_value(&value).unwrap();
                 let reply = match args[0].as_str() {
                     "CLIENT" => "+OK\r\n".to_owned(),
-                    "GET" => match records.get(&args[1]) {
-                        Some(s) => format!("${}\r\n{s}\r\n", s.len()),
-                        None => "$-1\r\n".to_owned(),
-                    },
+                    "SCAN" => {
+                        assert_eq!(args[2..4], ["MATCH", "apikey:*"]);
+                        let mut keys: Vec<_> = records
+                            .keys()
+                            .filter(|k| k.starts_with("apikey:"))
+                            .collect();
+                        keys.sort();
+                        // One result per page exercises the full cursor loop.
+                        let i: usize = args[1].parse().unwrap();
+                        let next = if i + 1 < keys.len() { i + 1 } else { 0 };
+                        format!("*2\r\n{}*1\r\n{}", bulk(&next.to_string()), bulk(keys[i]))
+                    }
+                    "GET" | "MGET" => {
+                        let mut reply = if args[0] == "MGET" {
+                            format!("*{}\r\n", args.len() - 1)
+                        } else {
+                            String::new()
+                        };
+                        for key in &args[1..] {
+                            match records.get(key) {
+                                Some(value) => reply.push_str(&bulk(value)),
+                                None => reply.push_str("$-1\r\n"),
+                            }
+                        }
+                        reply
+                    }
+                    "SETNX" => {
+                        if let std::collections::hash_map::Entry::Vacant(slot) =
+                            records.entry(args[1].clone())
+                        {
+                            slot.insert(args[2].clone());
+                            ":1\r\n".into()
+                        } else {
+                            ":0\r\n".into()
+                        }
+                    }
                     "SET" | "MSET" => {
                         for pair in args[1..].chunks(2) {
                             records.insert(pair[0].clone(), pair[1].clone());
@@ -230,19 +297,7 @@ mod tier_behavior {
                 .await
                 .unwrap();
         tokio::spawn(driver);
-        auth::register_account(
-            &mut redis,
-            ACCOUNT_KEY,
-            "sample",
-            config::Tier::Free,
-            CREATED,
-        )
-        .await
-        .unwrap();
-        let _: () = redis
-            .set("customer_apikey:sample", ACCOUNT_KEY)
-            .await
-            .unwrap();
+        add_account(&mut redis, ACCOUNT_KEY, "sample").await;
         AppState {
             redis,
             config: Config {
@@ -275,11 +330,21 @@ mod tier_behavior {
     }
 
     async fn check_response(app: &Router, request: Request<Body>, status: StatusCode) {
-        let response = any_service(app.clone()).call(request, ()).await;
-        assert_eq!(response.status(), status);
-        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let (parts, body) = any_service(app.clone())
+            .call(request, ())
+            .await
+            .into_parts();
+        assert_eq!(parts.status, status);
+        let body = to_bytes(body, 4096).await.unwrap();
         for secret in [ACCOUNT_KEY, REGISTER_SECRET, SIGNING_SECRET] {
             assert!(!String::from_utf8_lossy(&body).contains(secret));
+        }
+        if status == StatusCode::FORBIDDEN {
+            assert_eq!(parts.headers["content-type"], "application/json");
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["type"], "invalid_request");
+            assert_eq!(body["error"]["code"], "bad_request");
+            assert!(!body["error"]["message"].as_str().unwrap().is_empty());
         }
     }
 
@@ -301,6 +366,7 @@ mod tier_behavior {
                 let body = Body::from(json!({"tier": tier}).to_string());
                 check_response(&app, request.body(body).unwrap(), StatusCode::FORBIDDEN).await;
                 assert_eq!(stored(state).await, before);
+                assert!(mapping(state, "sample").await.as_deref() == Some(ACCOUNT_KEY));
             }
         }
     }
@@ -319,7 +385,7 @@ mod tier_behavior {
     async fn paid_accounts_cannot_downgrade_over_http() {
         let state = fixture().await;
         let args = ["set-tier".into(), "sample".into(), "enterprise".into()];
-        execute(state.clone(), parse_command(&args).unwrap())
+        execute(&args, async |_| Ok(state.redis.clone()))
             .await
             .unwrap();
         assert_http_tier_changes_forbidden(&state).await;
@@ -365,7 +431,7 @@ mod tier_behavior {
             .with_subscriber(relay.clone())
             .await;
         let args = ["set-tier".into(), "sample".into(), "pro".into()];
-        execute(state, parse_command(&args).unwrap())
+        execute(&args, async |_| Ok(state.redis))
             .with_subscriber(command)
             .await
             .unwrap();
@@ -390,25 +456,82 @@ mod tier_behavior {
             .unwrap()
     }
 
+    fn checkout_events() -> [(serde_json::Value, &'static str); 2] {
+        let form = billing::checkout_params("https://relay.invalid", "sample", "pro", "price_test");
+        assert_eq!(form["mode"], "subscription");
+        let checkout = json!({
+            "type": "checkout.session.completed",
+            "data": {"object": {
+                "client_reference_id": form["client_reference_id"],
+                "metadata": {"herald_tier": form["metadata[herald_tier]"]}
+            }}
+        });
+        let deletion = json!({
+            "type": "customer.subscription.deleted",
+            "data": {"object": {"metadata": {
+                "herald_customer_id": form["subscription_data[metadata][herald_customer_id]"]
+            }}}
+        });
+        [(checkout, "pro"), (deletion, "free")]
+    }
+
     #[tokio::test]
     async fn only_signed_events_change_tiers_and_keep_creation_time() {
         let state = fixture().await;
         let app = router(state.clone());
-        let checkout = json!({
-            "type": "checkout.session.completed",
-            "data": {"object": {"client_reference_id": "sample", "metadata": {"herald_tier": "pro"}}}
-        });
-        let deletion = json!({
-            "type": "customer.subscription.deleted",
-            "data": {"object": {"metadata": {"herald_customer_id": "sample"}}}
-        });
-        for (event, tier) in [(checkout, "pro"), (deletion, "free")] {
+        for (event, tier) in checkout_events() {
             let before = stored(&state).await;
             check_response(&app, webhook(&event, "wrong"), StatusCode::UNAUTHORIZED).await;
             assert_eq!(stored(&state).await, before);
             check_response(&app, webhook(&event, SIGNING_SECRET), StatusCode::OK).await;
             assert_tier(&state, tier).await;
         }
+    }
+
+    #[tokio::test]
+    async fn signed_checkout_repairs_a_missing_reverse_mapping() {
+        let state = legacy_fixture().await;
+        let mut conn = state.redis.clone();
+        add_account(&mut conn, "another-key", "other").await;
+        let app = router(state.clone());
+        let [(checkout, _), (deletion, _)] = checkout_events();
+        let before = stored(&state).await;
+        check_response(&app, webhook(&checkout, "wrong"), StatusCode::UNAUTHORIZED).await;
+        assert_eq!(stored(&state).await, before);
+        assert!(mapping(&state, "sample").await.is_none());
+
+        check_response(&app, webhook(&checkout, SIGNING_SECRET), StatusCode::OK).await;
+        assert_tier(&state, "pro").await;
+        assert!(mapping(&state, "sample").await.as_deref() == Some(ACCOUNT_KEY));
+        assert!(mapping(&state, "other").await.is_none());
+        assert_eq!(
+            auth::lookup_account(&mut conn, "another-key")
+                .await
+                .unwrap()
+                .tier,
+            config::Tier::Free
+        );
+        check_response(&app, webhook(&deletion, SIGNING_SECRET), StatusCode::OK).await;
+        assert_tier(&state, "free").await;
+    }
+
+    #[tokio::test]
+    async fn ambiguous_accounts_are_never_backfilled_or_updated() {
+        let state = legacy_fixture().await;
+        let mut conn = state.redis.clone();
+        add_account(&mut conn, "second-key", "sample").await;
+        let before = stored(&state).await;
+        let args = ["set-tier".into(), "sample".into(), "enterprise".into()];
+        assert!(execute(&args, async |_| Ok(conn.clone())).await.is_err());
+        assert_eq!(stored(&state).await, before);
+        assert!(mapping(&state, "sample").await.is_none());
+        assert_eq!(
+            auth::lookup_account(&mut conn, "second-key")
+                .await
+                .unwrap()
+                .tier,
+            config::Tier::Free
+        );
     }
 
     #[test]
@@ -430,7 +553,7 @@ mod tier_behavior {
         let state = fixture().await;
         for tier in ["standard", "pro", "enterprise", "free"] {
             let args = ["set-tier".into(), "sample".into(), tier.into()];
-            execute(state.clone(), parse_command(&args).unwrap())
+            execute(&args, async |_| Ok(state.redis.clone()))
                 .await
                 .unwrap();
             assert_tier(&state, tier).await;
@@ -443,13 +566,19 @@ mod tier_behavior {
         let before = stored(&state).await;
         let invalid = ["set-tier".into(), "sample".into(), "unknown".into()];
         assert!(parse_command(&invalid).is_err());
+        assert!(
+            execute(&invalid, async |_| panic!("invalid tier reached Redis"))
+                .await
+                .is_err()
+        );
         let missing = ["set-tier".into(), "missing".into(), "pro".into()];
         assert_eq!(
-            execute(state.clone(), parse_command(&missing).unwrap()).await,
+            execute(&missing, async |_| Ok(state.redis.clone())).await,
             Err("unknown account")
         );
         let orphan: Option<String> = state.redis.clone().get("tier:missing").await.unwrap();
         assert!(orphan.is_none());
+        assert!(mapping(&state, "missing").await.is_none());
         assert_eq!(stored(&state).await, before);
     }
 }

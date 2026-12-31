@@ -1,8 +1,9 @@
 //! Stripe billing integration for Herald tiers.
 //!
 //! Stripe handles: receipts, failed payment emails, dunning, retries.
-//! Herald handles: tier upgrade on checkout.session.completed,
-//! tier downgrade on customer.subscription.deleted.
+//! Signed checkout and cancellation events change tiers. Relay operators
+//! can also run `herald-server set-tier CUSTOMER_ID TIER` on the relay.
+//! `POST /account/tier` is reserved and always responds with HTTP 403.
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -65,6 +66,56 @@ fn tier_name(tier: Tier) -> &'static str {
     }
 }
 
+// Registration writes the account and its reverse mapping separately. On a
+// missing mapping, look for one unambiguous account, never a tier record alone.
+async fn legacy_api_key(
+    conn: &mut redis::aio::MultiplexedConnection,
+    customer_id: &str,
+) -> Result<Option<String>, HeraldError> {
+    #[derive(serde::Deserialize)]
+    struct Owner {
+        customer_id: String,
+    }
+
+    let mut cursor = 0_u64;
+    let mut found = None;
+    loop {
+        let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("MATCH")
+            .arg("apikey:*")
+            .arg("COUNT")
+            .arg(100)
+            .query_async(conn)
+            .await?;
+        if !keys.is_empty() {
+            let records: Vec<Option<Vec<u8>>> = conn.mget(&keys).await?;
+            for (key, record) in keys.iter().zip(records) {
+                let Some(api_key) = key.strip_prefix("apikey:").filter(|k| !k.is_empty()) else {
+                    continue;
+                };
+                let Some(owner) =
+                    record.and_then(|bytes| serde_json::from_slice::<Owner>(&bytes).ok())
+                else {
+                    continue;
+                };
+                if owner.customer_id != customer_id {
+                    continue;
+                }
+                // SCAN may return the same key more than once.
+                if found.as_deref().is_some_and(|other| other != api_key) {
+                    return Err(HeraldError::Internal("ambiguous account mapping".into()));
+                }
+                found = Some(api_key.to_owned());
+            }
+        }
+        if next == 0 {
+            return Ok(found);
+        }
+        cursor = next;
+    }
+}
+
 /// Change an existing account's tier and its ingestion limit together.
 pub async fn upgrade_tier(
     conn: &mut redis::aio::MultiplexedConnection,
@@ -72,14 +123,26 @@ pub async fn upgrade_tier(
     new_tier: Tier,
 ) -> Result<(), HeraldError> {
     let unknown = || HeraldError::NotFound("unknown account".into());
-    let api_key: Option<String> = conn.get(format!("customer_apikey:{customer_id}")).await?;
-    let api_key = api_key.filter(|key| !key.is_empty()).ok_or_else(unknown)?;
+    let reverse_key = format!("customer_apikey:{customer_id}");
+    let mapping: Option<String> = conn.get(&reverse_key).await?;
+    let missing_mapping = mapping.is_none();
+    let api_key = match mapping {
+        Some(key) if !key.is_empty() => key,
+        Some(_) => return Err(unknown()),
+        None => legacy_api_key(conn, customer_id)
+            .await?
+            .ok_or_else(unknown)?,
+    };
     let account_key = format!("apikey:{api_key}");
     let stored: Option<String> = conn.get(&account_key).await?;
     let mut account: serde_json::Value = serde_json::from_str(&stored.ok_or_else(unknown)?)
         .map_err(|_| HeraldError::Internal("invalid account record".into()))?;
     if account["customer_id"].as_str() != Some(customer_id) {
         return Err(unknown());
+    }
+    // Never overwrite a mapping created while the scan was running.
+    if missing_mapping && !conn.set_nx::<_, _, bool>(&reverse_key, &api_key).await? {
+        return Err(HeraldError::Internal("account mapping changed".into()));
     }
 
     // Preserve created_at and any other account fields. MSET publishes both
@@ -174,8 +237,15 @@ pub async fn get_billing(
 }
 
 /// Reserve POST /account/tier so it can never fall through to webhook ingestion.
-pub async fn set_tier() -> StatusCode {
-    StatusCode::FORBIDDEN
+pub async fn set_tier() -> impl IntoResponse {
+    // HeraldError has no Forbidden variant. Keep its invalid_request envelope
+    // and let the outer Axum status override the default 400.
+    (
+        StatusCode::FORBIDDEN,
+        HeraldError::BadRequest(
+            "tier changes require a signed payment or a local relay command".into(),
+        ),
+    )
 }
 
 // =============================================================================
@@ -250,6 +320,29 @@ pub async fn stripe_webhook(
 // Stripe Helpers
 // =============================================================================
 
+/// Stripe keeps Checkout Session and Subscription metadata separate.
+pub(super) fn checkout_params(
+    base_url: &str,
+    customer_id: &str,
+    tier: &str,
+    price_id: &str,
+) -> std::collections::BTreeMap<&'static str, String> {
+    std::collections::BTreeMap::from([
+        ("mode", "subscription".into()),
+        ("client_reference_id", customer_id.into()),
+        ("line_items[0][price]", price_id.into()),
+        ("line_items[0][quantity]", "1".into()),
+        ("metadata[herald_tier]", tier.into()),
+        ("metadata[herald_customer_id]", customer_id.into()),
+        (
+            "subscription_data[metadata][herald_customer_id]",
+            customer_id.into(),
+        ),
+        ("success_url", format!("{base_url}/docs?upgraded={tier}")),
+        ("cancel_url", format!("{base_url}/docs")),
+    ])
+}
+
 /// Create a Stripe Checkout session for upgrading to a paid tier.
 async fn create_checkout_session(
     api_key: &str,
@@ -258,20 +351,8 @@ async fn create_checkout_session(
     tier: &str,
     price_id: &str,
 ) -> Result<String, HeraldError> {
-    let client = reqwest::Client::new();
-
-    let params = [
-        ("mode", "subscription"),
-        ("client_reference_id", customer_id),
-        ("line_items[0][price]", price_id),
-        ("line_items[0][quantity]", "1"),
-        ("metadata[herald_tier]", tier),
-        ("metadata[herald_customer_id]", customer_id),
-        ("success_url", &format!("{base_url}/docs?upgraded={tier}")),
-        ("cancel_url", &format!("{base_url}/docs")),
-    ];
-
-    let resp = client
+    let params = checkout_params(base_url, customer_id, tier, price_id);
+    let resp = reqwest::Client::new()
         .post("https://api.stripe.com/v1/checkout/sessions")
         .basic_auth(api_key, None::<&str>)
         .form(&params)
