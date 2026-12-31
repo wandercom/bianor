@@ -116,7 +116,7 @@ def render(req, bot, now, program, root):
     earlier = [h["bot"] for h in req.get("holders", [])[:-1]]
     if earlier:
         lines.append("Handed on from: %s" % ", ".join(earlier))
-    body = req["body"]
+    body = clean(req["body"], keep_newline=True)
     if not body.endswith("\n"):
         body += "\n"
     rid = req["id"]
