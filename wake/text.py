@@ -110,7 +110,7 @@ def render(req, bot, now, program, root):
         HEADER,
         "Request: %s" % req["id"],
         "From: %s" % req["from"],
-        "Subject: %s" % req["subject"],
+        "Subject: %s" % clean(req["subject"]),
         "Acknowledge within: %d seconds" % left,
     ]
     earlier = [h["bot"] for h in req.get("holders", [])[:-1]]
