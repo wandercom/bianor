@@ -27,6 +27,7 @@ or pushed, and writes nothing twice. The state lock is never held across a
 folder read, a folder write or a ``git`` command.
 """
 import fcntl
+import io
 import json
 import os
 import time
@@ -46,7 +47,16 @@ def carry(store, mail_dir, use_git, every, out):
             out.write(line)
             out.flush()
         except BrokenPipeError:
-            serve.discard_stdout(out)
+            try:
+                serve.discard_stdout(out)
+            except (AttributeError, OSError):
+                # A buffered wrapper without a usable descriptor can still
+                # retry at shutdown. Close it while we can handle the error.
+                if isinstance(out, io.IOBase):
+                    try:
+                        out.close()
+                    except OSError:
+                        pass
             return 1
         return 0
 
