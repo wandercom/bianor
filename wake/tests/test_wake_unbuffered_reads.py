@@ -36,7 +36,10 @@ class UnbufferedReads(unittest.TestCase):
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
         self.home = Path(home.name)
-        self.env = dict(PATH=str(Path(sys.executable).parent) + os.pathsep + os.defpath,
+        # The launcher finds python3 via env, even when the test runner was
+        # invoked through a versioned symlink in a different directory.
+        python_bin = Path(sys.executable).resolve().parent
+        self.env = dict(PATH=str(python_bin) + os.pathsep + os.defpath,
                         HOME=home.name, TMPDIR=home.name, BIANOR_WAKE_NOW=NOW,
                         PYTHONUNBUFFERED="1", PYTHONDONTWRITEBYTECODE="1",
                         PYTHONNOUSERSITE="1", PYTHONUTF8="1")
@@ -119,9 +122,8 @@ class UnbufferedReads(unittest.TestCase):
         else:
             child = self.execute(argv, self.writer)
             code, stderr = child.returncode, child.stderr.decode()
-        self.assertNotIn("Traceback", stderr)
-        if code == 0:
-            self.assertEqual(stderr, "")
+        # BrokenPipeError is handled silently. An internal error can also exit 1.
+        self.assertEqual(stderr, "")
         self.assertEqual(fcntl.fcntl(self.writer, fcntl.F_GETFL), self.flags)
         path = fixture.root / "state.json"
         self.assertEqual(path.read_bytes() if path.exists() else None, fixture.state)
@@ -154,7 +156,7 @@ class UnbufferedReads(unittest.TestCase):
             self.assertEqual((root / "state.json").read_bytes(), original)
         self.assertEqual(code, 1, f"wrote {len(output) - len(filler)} of {len(failed.line)} bytes")
 
-    def test_wait_retries_short_write(self):
+    def pending_wait(self):
         cli = [CLI, "--root", str(self.home)]
         body = self.home / "body"
         body.write_text("x" * self.capacity + "é", encoding="utf-8")
@@ -165,9 +167,25 @@ class UnbufferedReads(unittest.TestCase):
             self.assertEqual(child.returncode, 0, child.stderr)
             self.assertTrue(json.loads(child.stdout)["ok"])
 
-        state = self.home / "state.json"
-        request, = json.loads(state.read_bytes())["requests"]
+        request, = json.loads((self.home / "state.json").read_bytes())["requests"]
         expected = text.render(request, "luna", clock.parse(NOW), CLI, str(self.home))
+        return cli + ["wait", "luna", "--timeout", "0"], expected.encode("utf-8")
+
+    def test_wait_stalls_after_short_write(self):
+        argv, expected = self.pending_wait()
+        child = self.execute(argv, self.writer)
+        self.assertEqual(child.returncode, 1, child.stderr)
+        # A short first write is progress. The retry finds the pipe full.
+        self.assertTrue(child.stderr, "wait stopped at the first short write")
+        self.assertIn("listener output made no progress", json.loads(child.stderr)["message"])
+        prefix = self.reader.read() or b""
+        self.assertGreater(len(prefix), 0)
+        self.assertLess(len(prefix), len(expected))
+        self.assertTrue(expected.startswith(prefix))
+        self.assertEqual(fcntl.fcntl(self.writer, fcntl.F_GETFL), self.flags)
+
+    def test_wait_retries_short_write(self):
+        argv, expected = self.pending_wait()
         chunks = []
         reader = self.reader
 
@@ -181,12 +199,13 @@ class UnbufferedReads(unittest.TestCase):
         raw = DrainingPipe(self.writer.fileno(), "wb", closefd=False)
         with io.TextIOWrapper(raw, write_through=True) as out, redirect_stdout(out), \
                 patch.dict(os.environ, self.env, clear=True):
-            code, stderr = self.run_launcher(cli + ["wait", "luna", "--timeout", "0"])
+            code, stderr = self.run_launcher(argv)
         self.assertEqual((code, stderr), (0, ""))
         self.assertGreater(len(chunks), 1)
-        self.assertEqual(b"".join(chunks), expected.encode("utf-8"))
+        self.assertEqual(b"".join(chunks), expected)
         self.assertEqual(fcntl.fcntl(self.writer, fcntl.F_GETFL), self.flags)
-        self.assertEqual(json.loads(state.read_bytes())["requests"][0]["state"], "delivered")
+        state = json.loads((self.home / "state.json").read_bytes())
+        self.assertEqual(state["requests"][0]["state"], "delivered")
 
     def test_empty_root(self):
         for encoding in ("utf-8", "utf-8-sig", "utf-16", "utf-32", "ascii", "iso2022_jp"):
