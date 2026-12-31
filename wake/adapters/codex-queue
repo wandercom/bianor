@@ -29,7 +29,8 @@ def diagnose(message):
         if sys.stderr is None or getattr(sys.stderr, "closed", False):
             return
     except ValueError:
-        # Even reading .closed raises after TextIOWrapper.detach().
+        # After detach(), both .closed and the shutdown flush raise ValueError.
+        sys.stderr = None
         return
     try:
         line = "codex-queue: %s\n" % message

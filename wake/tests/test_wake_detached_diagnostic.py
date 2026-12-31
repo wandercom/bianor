@@ -36,7 +36,8 @@ class DetachedDiagnostic(unittest.TestCase):
                 with redirect_stderr(stream):
                     stream.detach()
                     self.reject(argv)
-                    self.assertIs(sys.stderr, stream)
+                    # A detached stderr would turn exit 2 into 120 at shutdown.
+                    self.assertIsNone(sys.stderr)
                 self.assertEqual(buffer.getvalue(), b"")
 
     def test_rebind_after_detach(self):
@@ -45,17 +46,21 @@ class DetachedDiagnostic(unittest.TestCase):
                 stream = io.TextIOWrapper(buffer, encoding="utf-8")
                 with redirect_stderr(stream):
                     self.reject(argv)
+                    self.assertIs(sys.stderr, stream)
                     stream.detach()
                     self.reject(argv)
+                    self.assertIsNone(sys.stderr)
                 self.assertEqual(buffer.getvalue(), line.encode())
                 with redirect_stderr(None):
                     self.reject(argv)
                 with io.TextIOWrapper(buffer, encoding="utf-8") as rebound:
                     with redirect_stderr(rebound):
                         self.reject(argv)
+                        self.assertIs(sys.stderr, rebound)
                     self.assertEqual(buffer.getvalue(), (line * 2).encode())
                 with redirect_stderr(rebound):
                     self.reject(argv)
+                    self.assertIs(sys.stderr, rebound)
 
     def test_wrapped_diary_and_repeated_reads(self):
         for seed in range(10):
