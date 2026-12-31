@@ -846,6 +846,8 @@ No authentication required — the returned API key is the credential.
 
 **Rate limit:** `/register` is per-IP capped at 5/minute and 50/day to defend against bulk credential generation. Source IP is read from `X-Forwarded-For` (first hop) or `X-Real-IP`; deployments fronted by a proxy must set one.
 
+<a id="account-management-herald-tools-only"></a>
+
 ### Account Management
 
 Both hosted and self-hosted relays reject `POST /account/tier`. The other routes in this list are specific to `herald-tools`.
