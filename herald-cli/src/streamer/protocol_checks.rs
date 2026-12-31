@@ -27,9 +27,15 @@ enum Outcome {
     SpawnError,
 }
 
-pub(super) fn observe(msg: &QueueMessage, result: &Result<handler::HandlerResult, CliError>) {
+// Observe the exact reference forwarded to the real handler, even if the
+// streamer constructs a separate message at the call site.
+pub(super) async fn run_handler(
+    config: &Handler,
+    msg: &QueueMessage,
+) -> Result<crate::handler::HandlerResult, CliError> {
+    let result = crate::handler::run_handler(config, msg).await;
     let _ = OBSERVED.try_with(|observed| {
-        let outcome = match result {
+        let outcome = match &result {
             Ok(hr) if hr.success => Outcome::Success,
             Ok(hr) => {
                 // A timeout also returns success=false, but has empty stdout.
@@ -43,6 +49,7 @@ pub(super) fn observe(msg: &QueueMessage, result: &Result<handler::HandlerResult
         };
         observed.borrow_mut().push((msg.clone(), outcome));
     });
+    result
 }
 
 async fn receive(peer: &mut Peer) -> Value {

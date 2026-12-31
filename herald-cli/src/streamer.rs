@@ -4,7 +4,10 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use crate::client::QueueMessage;
 use crate::config::{Config, FailureAction};
 use crate::error::CliError;
+#[cfg(not(test))]
 use crate::handler;
+#[cfg(test)]
+use self::protocol_checks as handler;
 
 /// WebSocket message types matching the server protocol.
 #[derive(serde::Serialize)]
@@ -177,8 +180,6 @@ async fn run_single_stream(
                 };
 
                 let result = handler::run_handler(handler_config, &queue_msg).await;
-                #[cfg(test)]
-                protocol_checks::observe(&queue_msg, &result);
 
                 let response = match result {
                     Ok(hr) if hr.success => ClientMsg::Ack { message_id },
