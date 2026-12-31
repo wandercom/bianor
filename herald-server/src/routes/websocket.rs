@@ -18,7 +18,7 @@ use crate::state::AppState;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const VISIBILITY: Duration = Duration::from_secs(300);
-const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PENDING: usize = 32;
 
 #[derive(Debug, Deserialize, Default, PartialEq, Eq)]
@@ -117,25 +117,27 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, endpoint_name: St
 
     let mut conn = state.redis.clone();
     let mut leases = HashMap::new();
-    let mut pending = VecDeque::new();
+    let mut input = StreamInput::default();
     let mut next_poll = Instant::now() + POLL_INTERVAL;
     loop {
-        let buffered = !pending.is_empty();
+        let buffered = !input.pending.is_empty();
         let command = if buffered {
-            pending.pop_front()
+            input.pending.pop_front()
+        } else if input.closed {
+            return;
         } else {
             // A keepalive or malformed frame must not restart the poll timer.
             tokio::select! {
                 biased;
                 _ = sleep_until(next_poll) => None,
-                msg = read_command(&mut socket) => match msg {
+                msg = input.read_command(&mut socket) => match msg {
                     Some(msg) => Some(msg),
                     None => return,
                 },
             }
         };
 
-        let status = check_stream_key(&mut conn, &account, &mut socket, &mut pending).await;
+        let status = check_stream_key(&mut conn, &account, &mut socket, &mut input).await;
         let retried = match status {
             KeyStatus::Valid { retried } => retried,
             KeyStatus::Closed => return,
@@ -156,7 +158,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, endpoint_name: St
             )
             .await
             {
-                if send_json(&mut socket, &reply).await.is_err() {
+                if !input.closed && send_json(&mut socket, &reply).await.is_err() {
                     return;
                 }
             }
@@ -168,7 +170,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, endpoint_name: St
         let now = Instant::now();
         next_poll = now + POLL_INTERVAL;
         leases.retain(|_, expires| *expires > now);
-        if !pending.is_empty() {
+        if input.closed || !input.pending.is_empty() {
             // Drain commands before a new fetch can replace their original leases.
             continue;
         }
@@ -250,24 +252,50 @@ impl TryFrom<ClientMessage> for Command {
     }
 }
 
-async fn read_command(socket: &mut WebSocket) -> Option<Result<Command, String>> {
-    loop {
-        match socket.recv().await? {
-            Ok(WsMessage::Text(text)) => {
-                if let Ok(msg) = serde_json::from_str::<ClientMessage>(&text) {
-                    return Some(msg.try_into());
+#[derive(Default)]
+struct StreamInput {
+    pending: VecDeque<Result<Command, String>>,
+    closed: bool,
+}
+
+impl StreamInput {
+    async fn read_command(&mut self, socket: &mut WebSocket) -> Option<Result<Command, String>> {
+        loop {
+            match socket.recv().await? {
+                Ok(WsMessage::Text(text)) => {
+                    if let Ok(msg) = serde_json::from_str::<ClientMessage>(&text) {
+                        return Some(msg.try_into());
+                    }
                 }
+                Ok(WsMessage::Close(_)) => {
+                    self.closed = true;
+                    return None;
+                }
+                Err(_) => return None,
+                _ => {}
             }
-            Ok(WsMessage::Close(_)) | Err(_) => return None,
-            _ => {}
+            // Give the deadline a turn even if more frames are already buffered.
+            tokio::task::yield_now().await;
         }
-        // Give the deadline a turn even if more frames are already buffered.
-        tokio::task::yield_now().await;
+    }
+
+    // Race only against the retry timer or lookup. Once full, leave further
+    // frames in the transport until the handler can drain the backlog.
+    async fn read_until_closed(&mut self, socket: &mut WebSocket) {
+        while self.pending.len() < MAX_PENDING {
+            let Some(command) = self.read_command(socket).await else {
+                return;
+            };
+            self.pending.push_back(command);
+        }
+        std::future::pending().await
     }
 }
 
 async fn close_stream(socket: &mut WebSocket, revoked: bool) {
-    let _ = timeout(WRITE_TIMEOUT, async {
+    // Bound shutdown even if the peer stops reading. Normal deliveries may
+    // take longer than this to flush to a slow reader.
+    let _ = timeout(CLOSE_TIMEOUT, async {
         if revoked {
             let msg = ServerMessage::Error {
                 reason: "API key is no longer valid".into(),
@@ -290,37 +318,37 @@ async fn check_stream_key(
     conn: &mut redis::aio::MultiplexedConnection,
     account: &auth::Account,
     socket: &mut WebSocket,
-    pending: &mut VecDeque<Result<Command, String>>,
+    input: &mut StreamInput,
 ) -> KeyStatus {
     let mut retried = false;
     loop {
-        let result = {
-            let lookup = async {
-                if retried {
-                    sleep(POLL_INTERVAL).await;
+        if retried {
+            tokio::select! {
+                biased;
+                _ = sleep(POLL_INTERVAL) => {}
+                _ = input.read_until_closed(socket) => return KeyStatus::Closed,
+            }
+        }
+
+        let lookup = timeout(AUTH_TIMEOUT, auth::lookup_account(conn, &account.api_key));
+        tokio::pin!(lookup);
+        let result = tokio::select! {
+            biased;
+            result = &mut lookup => result,
+            _ = input.read_until_closed(socket), if !input.closed => {
+                // EOF cancels the lookup. An orderly Close follows the commands
+                // already received, so let their in-progress check finish.
+                if !input.closed {
+                    return KeyStatus::Closed;
                 }
-                timeout(AUTH_TIMEOUT, auth::lookup_account(conn, &account.api_key)).await
-            };
-            tokio::pin!(lookup);
-            // Keep the same lookup and deadline across incoming frames. Normally
-            // a full buffer applies backpressure. During an outage keep reading
-            // for Close/EOF and disconnect on overflow instead of dropping commands.
-            loop {
-                tokio::select! {
-                    biased;
-                    result = &mut lookup => break result,
-                    msg = read_command(socket), if retried || pending.len() < MAX_PENDING => match msg {
-                        Some(msg) if pending.len() < MAX_PENDING => pending.push_back(msg),
-                        Some(_) => return KeyStatus::Disconnected,
-                        None => return KeyStatus::Closed,
-                    },
-                }
+                lookup.await
             }
         };
         match result {
             Ok(Ok(current)) if current.customer_id == account.customer_id => {
                 return KeyStatus::Valid { retried };
             }
+            _ if input.closed => return KeyStatus::Closed,
             Ok(Ok(_)) | Ok(Err(HeraldError::Unauthorized(_))) => return KeyStatus::Revoked,
             Ok(Err(HeraldError::Redis(err))) if err.is_unrecoverable_error() => {
                 // Never resume delivery on a connection separate from the reaper.
@@ -587,9 +615,9 @@ mod tests {
 
 async fn send_json<T: Serialize>(socket: &mut WebSocket, msg: &T) -> Result<(), ()> {
     let text = serde_json::to_string(msg).map_err(|_| ())?;
-    timeout(WRITE_TIMEOUT, socket.send(WsMessage::Text(text.into())))
+    socket
+        .send(WsMessage::Text(text.into()))
         .await
-        .map_err(|_| ())?
         .map_err(|_| ())
 }
 
@@ -686,13 +714,17 @@ mod stream_tests {
             self.client.write_all(&frame).await.unwrap();
         }
 
-        async fn frame(&mut self) -> Value {
+        async fn frame_len(&mut self) -> usize {
             assert_eq!(self.client.read_u8().await.unwrap(), 0x81);
-            let len = match self.client.read_u8().await.unwrap() {
+            match self.client.read_u8().await.unwrap() {
                 126 => self.client.read_u16().await.unwrap() as usize,
+                127 => self.client.read_u64().await.unwrap() as usize,
                 len => len as usize,
-            };
-            let mut text = vec![0; len];
+            }
+        }
+
+        async fn frame(&mut self) -> Value {
+            let mut text = vec![0; self.frame_len().await];
             self.client.read_exact(&mut text).await.unwrap();
             serde_json::from_slice(&text).unwrap()
         }
@@ -811,6 +843,29 @@ mod stream_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn full_buffer_still_checks_for_revocation_after_tryagain() {
+        timeout(POLL_INTERVAL * 3, async {
+            let (mut stream, mut peer) = auth_peer(4096).await;
+            for n in 0..MAX_PENDING + 2 {
+                stream
+                    .send(json!({"type": "ack", "message_id": format!("msg_{n:064x}")}))
+                    .await;
+            }
+            lookup(&mut peer, "-TRYAGAIN temporarily unavailable\r\n").await;
+            tokio::select! {
+                _ = stream.client.fill_buf() => panic!("unexpected WebSocket output"),
+                _ = peer.read_u8() => panic!("unexpected Redis command"),
+                _ = sleep(POLL_INTERVAL / 2) => {}
+            }
+            lookup(&mut peer, MISSING).await;
+            stream.expect_closed().await;
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn pending_command_still_observes_close_and_eof() {
         for close in [true, false] {
             timeout(POLL_INTERVAL * 3, async {
@@ -855,7 +910,7 @@ mod stream_tests {
         .unwrap()
         .len();
         for capacity in [error_len - 1, error_len] {
-            timeout(POLL_INTERVAL * 2 + WRITE_TIMEOUT, async {
+            timeout(POLL_INTERVAL * 2 + CLOSE_TIMEOUT, async {
                 let (mut stream, mut peer) = auth_peer(capacity).await;
                 lookup(&mut peer, MISSING).await;
                 // Do not drain any output until the handler has dropped its connection.
@@ -960,11 +1015,15 @@ mod stream_tests {
             }
 
             async fn enqueue(&mut self) {
+                self.enqueue_message(ID, b"hello").await;
+            }
+
+            async fn enqueue_message(&mut self, id: &str, body: &[u8]) {
                 let message = queue::Message {
-                    message_id: ID.into(),
+                    message_id: id.into(),
                     endpoint: "inbox".into(),
-                    fingerprint: crypto::fingerprint(b"hello"),
-                    body: b"hello".to_vec(),
+                    fingerprint: crypto::fingerprint(body),
+                    body: body.to_vec(),
                     encryption: "none".into(),
                     headers: None,
                     key_version: None,
@@ -1158,6 +1217,120 @@ mod stream_tests {
             f.expect_ack().await;
             assert_eq!(f.calls("get").await, MAX_PENDING + 4);
             assert_eq!(f.calls("expire").await, MAX_PENDING + 2);
+        }
+
+        #[tokio::test]
+        async fn slow_reader_receives_the_entire_delivery() {
+            let mut f = Fixture::open().await;
+            let body = vec![b'x'; Tier::Standard.limits().max_payload_bytes];
+            f.enqueue_message(ID, &body).await;
+            let len = timeout(POLL_INTERVAL * 3, f.stream.frame_len())
+                .await
+                .unwrap();
+            let mut frame = vec![0; len];
+            // A 1 MiB body takes over six seconds at 4 KiB per 20 ms after Base64.
+            tokio::time::pause();
+            for chunk in frame.chunks_mut(4096) {
+                timeout(POLL_INTERVAL, f.stream.client.read_exact(chunk))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                tokio::time::advance(Duration::from_millis(20)).await;
+            }
+            tokio::time::resume();
+            let delivery: Value = serde_json::from_slice(&frame).unwrap();
+            assert_eq!(delivery["message_id"], format!("msg_{ID}"));
+            assert!(delivery["body"] == base64::engine::general_purpose::STANDARD.encode(body));
+            f.send("ack").await;
+            f.expect_ack().await;
+        }
+
+        #[tokio::test]
+        async fn nack_before_close_reaches_the_dead_letter_queue() {
+            for (retry, heartbeat_first) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let mut f = Fixture::open().await;
+                f.enqueue().await;
+                advance_stream(2).await;
+                f.expect_delivery().await;
+                if retry {
+                    f.fail_lookups().await;
+                }
+                if heartbeat_first {
+                    // The NACK will be buffered behind another command when Close arrives.
+                    f.send("heartbeat").await;
+                }
+                f.stream
+                    .send(json!({
+                        "type": "nack", "message_id": format!("msg_{ID}"), "disposition": "dlq"
+                    }))
+                    .await;
+                if retry {
+                    f.recover(3).await;
+                    advance_stream(2).await;
+                }
+                // Queue Close before the handler can finish the successful account GET.
+                f.stream
+                    .client
+                    .write_all(&[0x88, 0x80, 0, 0, 0, 0])
+                    .await
+                    .unwrap();
+                timeout(POLL_INTERVAL, f.stream.client.read_to_end(&mut Vec::new()))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let dead: Vec<String> = f.conn.lrange("dead:sample:inbox", 0, -1).await.unwrap();
+                assert_eq!(
+                    dead,
+                    [ID],
+                    "retry = {retry}, heartbeat_first = {heartbeat_first}"
+                );
+                assert_eq!(f.ttl().await, -2);
+                assert_eq!(f.calls("expire").await, 1 + usize::from(heartbeat_first));
+                assert_eq!(
+                    f.calls("get").await,
+                    3 + usize::from(retry) + usize::from(heartbeat_first)
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn redis_error_preserves_an_ack_burst_larger_than_the_buffer() {
+            let mut f = Fixture::open().await;
+            let mut ids = Vec::new();
+            for n in 0..MAX_PENDING + 2 {
+                let body = n.to_be_bytes();
+                let id = crypto::message_id("inbox", 0, &body);
+                f.enqueue_message(&id, &body).await;
+                advance_stream(2).await;
+                let delivery = timeout(POLL_INTERVAL, f.stream.frame()).await.unwrap();
+                let wire_id = crypto::wire_message_id(&id);
+                assert_eq!(delivery["message_id"], wire_id);
+                ids.push(wire_id);
+            }
+
+            f.fail_lookups().await;
+            for id in &ids {
+                f.stream
+                    .send(json!({"type": "ack", "message_id": id}))
+                    .await;
+            }
+            f.recover(1 + ids.len() + 1).await; // Auth, one GET per delivery, one failure.
+            assert_eq!(f.calls("lrem").await, 0);
+            for id in ids {
+                assert_eq!(
+                    timeout(POLL_INTERVAL, f.stream.frame()).await.unwrap(),
+                    json!({"type": "ack_ok", "message_id": id})
+                );
+            }
+            assert_eq!(
+                f.conn
+                    .llen::<_, usize>("inflight:sample:inbox")
+                    .await
+                    .unwrap(),
+                0
+            );
         }
 
         #[tokio::test]
