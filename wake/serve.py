@@ -80,9 +80,11 @@ def loop(every, out, step):
             code.append(0 if signum == signal.SIGTERM else 130)
 
     with ExitStack() as restore:
-        for signum in (signal.SIGTERM, signal.SIGINT):
-            previous = signal.signal(signum, on_signal)
-            restore.callback(signal.signal, signum, previous)
+        # Install SIGINT first and restore it last so Ctrl-C cannot
+        # interrupt either change to the SIGTERM handler.
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            restore.callback(signal.signal, signum, signal.getsignal(signum))
+            signal.signal(signum, on_signal)
 
         while not code:
             try:
