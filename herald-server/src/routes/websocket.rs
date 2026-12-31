@@ -1,3 +1,4 @@
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
@@ -6,7 +7,7 @@ use axum::response::IntoResponse;
 use base64::Engine as _;
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
-use tokio::time::timeout;
+use tokio::time::{sleep, sleep_until, timeout, Instant};
 
 use crate::auth;
 use crate::crypto;
@@ -16,6 +17,9 @@ use crate::state::AppState;
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+const VISIBILITY: Duration = Duration::from_secs(300);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PENDING: usize = 32;
 
 #[derive(Debug, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -112,55 +116,77 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, endpoint_name: St
     );
 
     let mut conn = state.redis.clone();
-    // Keep at most one command while Redis is unavailable. Retry it on a poll
-    // tick before reading another command or fetching a new delivery.
-    let mut pending = None;
+    let mut leases = HashMap::new();
+    let mut pending = VecDeque::new();
+    let mut next_poll = Instant::now() + POLL_INTERVAL;
     loop {
-        tokio::select! {
-            frame = socket.recv(), if pending.is_none() => match frame {
-                Some(Ok(WsMessage::Text(text))) => {
-                    let Ok(msg) = serde_json::from_str::<ClientMessage>(&text) else {
-                        continue;
-                    };
-                    pending = Some(msg);
-                }
-                Some(Ok(WsMessage::Close(_))) | None => {
-                    tracing::info!(customer_id = %account.customer_id, "WebSocket disconnected");
+        let buffered = !pending.is_empty();
+        let command = if buffered {
+            pending.pop_front()
+        } else {
+            // A keepalive or malformed frame must not restart the poll timer.
+            tokio::select! {
+                biased;
+                _ = sleep_until(next_poll) => None,
+                msg = read_command(&mut socket) => match msg {
+                    Some(msg) => Some(msg),
+                    None => return,
+                },
+            }
+        };
+
+        let status = check_stream_key(&mut conn, &account, &mut socket, &mut pending).await;
+        let retried = match status {
+            KeyStatus::Valid { retried } => retried,
+            KeyStatus::Closed => return,
+            KeyStatus::Revoked | KeyStatus::Disconnected => {
+                close_stream(&mut socket, matches!(status, KeyStatus::Revoked)).await;
+                return;
+            }
+        };
+
+        if let Some(msg) = command {
+            if let Some(reply) = handle_client_message(
+                &mut conn,
+                &account,
+                &endpoint_name,
+                msg,
+                &mut leases,
+                buffered || retried,
+            )
+            .await
+            {
+                if send_json(&mut socket, &reply).await.is_err() {
                     return;
                 }
-                _ => continue,
-            },
-            _ = tokio::time::sleep(POLL_INTERVAL) => {}
+            }
+            continue;
         }
 
-        // Check after waiting, before either a command or fetch can change the queue.
-        let check = stream_key_valid(&mut conn, &account, &state.config.redis_url);
-        let Ok(Ok(valid)) = timeout(AUTH_TIMEOUT, check).await else {
-            // Wait for a definite answer from Redis.
+        // Start the local deadline before Redis sets the visibility timeout.
+        // Time spent fetching and sending consumes part of the lease.
+        let now = Instant::now();
+        next_poll = now + POLL_INTERVAL;
+        leases.retain(|_, expires| *expires > now);
+        if !pending.is_empty() {
+            // Drain commands before a new fetch can replace their original leases.
             continue;
+        }
+        let messages = match queue::fetch(
+            &mut conn,
+            &account.customer_id,
+            &endpoint_name,
+            1,
+            VISIBILITY.as_secs(),
+        )
+        .await
+        {
+            Ok(msgs) => msgs,
+            Err(e) => {
+                tracing::error!(error = %e, "fetch error in WebSocket loop");
+                continue;
+            }
         };
-        if !valid {
-            let msg = ServerMessage::Error {
-                reason: "API key is no longer valid".into(),
-            };
-            let _ = send_json(&mut socket, &msg).await;
-            let _ = socket.send(WsMessage::Close(None)).await;
-            return;
-        }
-
-        if let Some(msg) = pending.take() {
-            handle_client_message(&mut conn, &mut socket, &account, &endpoint_name, msg).await;
-            continue;
-        }
-
-        let messages =
-            match queue::fetch(&mut conn, &account.customer_id, &endpoint_name, 1, 300).await {
-                Ok(msgs) => msgs,
-                Err(e) => {
-                    tracing::error!(error = %e, "fetch error in WebSocket loop");
-                    continue;
-                }
-            };
 
         for msg in messages {
             // queue::fetch returns empty bytes for both invalid Base64 and
@@ -188,28 +214,120 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, endpoint_name: St
             if send_json(&mut socket, &server_msg).await.is_err() {
                 return;
             }
+            leases.insert(msg.message_id, now + VISIBILITY);
         }
     }
 }
 
-/// A stream stays bound to the account that opened it.
-async fn stream_key_valid(
+enum Action {
+    Ack,
+    Nack(NackDisposition),
+    Heartbeat,
+}
+
+// Retain only a validated ID and action or a fixed error, never another
+// auth frame or an arbitrarily large invalid ID while Redis is unavailable.
+struct Command {
+    raw_id: String,
+    action: Action,
+}
+
+impl TryFrom<ClientMessage> for Command {
+    type Error = String;
+
+    fn try_from(msg: ClientMessage) -> Result<Self, String> {
+        let (id, action) = match msg {
+            ClientMessage::Ack { message_id } => (message_id, Action::Ack),
+            ClientMessage::Nack {
+                message_id,
+                disposition,
+            } => (message_id, Action::Nack(disposition)),
+            ClientMessage::Heartbeat { message_id } => (message_id, Action::Heartbeat),
+            ClientMessage::Auth { .. } => return Err("already authenticated".into()),
+        };
+        let raw_id = crypto::parse_wire_message_id(&id).map_err(|e| e.to_string())?;
+        Ok(Self { raw_id, action })
+    }
+}
+
+async fn read_command(socket: &mut WebSocket) -> Option<Result<Command, String>> {
+    loop {
+        match socket.recv().await? {
+            Ok(WsMessage::Text(text)) => {
+                if let Ok(msg) = serde_json::from_str::<ClientMessage>(&text) {
+                    return Some(msg.try_into());
+                }
+            }
+            Ok(WsMessage::Close(_)) | Err(_) => return None,
+            _ => {}
+        }
+        // Give the deadline a turn even if more frames are already buffered.
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn close_stream(socket: &mut WebSocket, revoked: bool) {
+    let _ = timeout(WRITE_TIMEOUT, async {
+        if revoked {
+            let msg = ServerMessage::Error {
+                reason: "API key is no longer valid".into(),
+            };
+            let _ = send_json(socket, &msg).await;
+        }
+        let _ = socket.send(WsMessage::Close(None)).await;
+    })
+    .await;
+}
+
+enum KeyStatus {
+    Valid { retried: bool },
+    Revoked,
+    Disconnected,
+    Closed,
+}
+
+async fn check_stream_key(
     conn: &mut redis::aio::MultiplexedConnection,
     account: &auth::Account,
-    redis_url: &str,
-) -> Result<bool, HeraldError> {
-    match auth::lookup_account(conn, &account.api_key).await {
-        Ok(current) => Ok(current.customer_id == account.customer_id),
-        Err(HeraldError::Unauthorized(_)) => Ok(false),
-        Err(HeraldError::Redis(err)) if err.is_unrecoverable_error() => {
-            // Clones share a broken connection. Replace it for the next pass,
-            // leaving this pass without authorization to touch the queue.
-            *conn = redis::Client::open(redis_url)?
-                .get_multiplexed_async_connection()
-                .await?;
-            Err(err.into())
+    socket: &mut WebSocket,
+    pending: &mut VecDeque<Result<Command, String>>,
+) -> KeyStatus {
+    let mut retried = false;
+    loop {
+        let result = {
+            let lookup = async {
+                if retried {
+                    sleep(POLL_INTERVAL).await;
+                }
+                timeout(AUTH_TIMEOUT, auth::lookup_account(conn, &account.api_key)).await
+            };
+            tokio::pin!(lookup);
+            // Keep the same lookup and deadline across incoming frames. Normally
+            // a full buffer applies backpressure. During an outage keep reading
+            // for Close/EOF and disconnect on overflow instead of dropping commands.
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut lookup => break result,
+                    msg = read_command(socket), if retried || pending.len() < MAX_PENDING => match msg {
+                        Some(msg) if pending.len() < MAX_PENDING => pending.push_back(msg),
+                        Some(_) => return KeyStatus::Disconnected,
+                        None => return KeyStatus::Closed,
+                    },
+                }
+            }
+        };
+        match result {
+            Ok(Ok(current)) if current.customer_id == account.customer_id => {
+                return KeyStatus::Valid { retried };
+            }
+            Ok(Ok(_)) | Ok(Err(HeraldError::Unauthorized(_))) => return KeyStatus::Revoked,
+            Ok(Err(HeraldError::Redis(err))) if err.is_unrecoverable_error() => {
+                // Never resume delivery on a connection separate from the reaper.
+                return KeyStatus::Disconnected;
+            }
+            _ => retried = true,
         }
-        Err(err) => Err(err),
     }
 }
 
@@ -245,104 +363,60 @@ async fn authenticate(
 
 async fn handle_client_message(
     conn: &mut redis::aio::MultiplexedConnection,
-    socket: &mut WebSocket,
     account: &auth::Account,
     endpoint_name: &str,
-    msg: ClientMessage,
-) {
-    match msg {
-        ClientMessage::Ack { message_id } => {
-            let raw_id = match crypto::parse_wire_message_id(&message_id) {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = send_json(
-                        socket,
-                        &ServerMessage::Error {
-                            reason: e.to_string(),
-                        },
-                    )
-                    .await;
-                    return;
-                }
+    command: Result<Command, String>,
+    leases: &mut HashMap<String, Instant>,
+    deferred: bool,
+) -> Option<ServerMessage> {
+    let Command { raw_id, action } = match command {
+        Ok(cmd) => cmd,
+        Err(reason) => return Some(ServerMessage::Error { reason }),
+    };
+    let not_in_flight = || ServerMessage::Error {
+        reason: format!("message {} not in flight", crypto::wire_message_id(&raw_id)),
+    };
+    // Redelivery reuses the ID. Measure the original lease from delivery,
+    // never from the start of an outage. Unknown leases cannot be retried.
+    let now = Instant::now();
+    let expired = leases.get(&raw_id).map_or(deferred, |&end| end <= now);
+    if expired {
+        return Some(not_in_flight());
+    }
+
+    let customer = &account.customer_id;
+    match action {
+        Action::Ack => {
+            leases.remove(&raw_id);
+            let reply = match queue::ack(conn, customer, endpoint_name, &raw_id).await {
+                Ok(true) => ServerMessage::AckOk {
+                    message_id: crypto::wire_message_id(&raw_id),
+                },
+                Ok(false) => not_in_flight(),
+                Err(e) => ServerMessage::Error {
+                    reason: e.to_string(),
+                },
             };
-            match queue::ack(conn, &account.customer_id, endpoint_name, &raw_id).await {
-                Ok(true) => {
-                    let _ = send_json(socket, &ServerMessage::AckOk { message_id }).await;
-                }
-                Ok(false) => {
-                    let _ = send_json(
-                        socket,
-                        &ServerMessage::Error {
-                            reason: format!("message {message_id} not in flight"),
-                        },
-                    )
-                    .await;
-                }
-                Err(e) => {
-                    let _ = send_json(
-                        socket,
-                        &ServerMessage::Error {
-                            reason: e.to_string(),
-                        },
-                    )
-                    .await;
+            return Some(reply);
+        }
+        Action::Nack(disposition) => {
+            leases.remove(&raw_id);
+            let permanent = disposition == NackDisposition::Dlq;
+            let _ = queue::nack(conn, customer, endpoint_name, &raw_id, permanent, 3).await;
+        }
+        Action::Heartbeat => match queue::heartbeat(conn, &raw_id, VISIBILITY.as_secs()).await {
+            Ok(true) => {
+                if let Some(expires) = leases.get_mut(&raw_id) {
+                    *expires = now + VISIBILITY;
                 }
             }
-        }
-        ClientMessage::Nack {
-            message_id,
-            disposition,
-        } => {
-            let raw_id = match crypto::parse_wire_message_id(&message_id) {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = send_json(
-                        socket,
-                        &ServerMessage::Error {
-                            reason: e.to_string(),
-                        },
-                    )
-                    .await;
-                    return;
-                }
-            };
-            let permanent = disposition == NackDisposition::Dlq;
-            let _ = queue::nack(
-                conn,
-                &account.customer_id,
-                endpoint_name,
-                &raw_id,
-                permanent,
-                3,
-            )
-            .await;
-        }
-        ClientMessage::Heartbeat { message_id } => {
-            let raw_id = match crypto::parse_wire_message_id(&message_id) {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = send_json(
-                        socket,
-                        &ServerMessage::Error {
-                            reason: e.to_string(),
-                        },
-                    )
-                    .await;
-                    return;
-                }
-            };
-            let _ = queue::heartbeat(conn, &raw_id, 300).await;
-        }
-        ClientMessage::Auth { .. } => {
-            let _ = send_json(
-                socket,
-                &ServerMessage::Error {
-                    reason: "already authenticated".into(),
-                },
-            )
-            .await;
-        }
+            Ok(false) => {
+                leases.remove(&raw_id);
+            }
+            Err(_) => {}
+        },
     }
+    None
 }
 
 fn delivery_frame(
@@ -513,9 +587,9 @@ mod tests {
 
 async fn send_json<T: Serialize>(socket: &mut WebSocket, msg: &T) -> Result<(), ()> {
     let text = serde_json::to_string(msg).map_err(|_| ())?;
-    socket
-        .send(WsMessage::Text(text.into()))
+    timeout(WRITE_TIMEOUT, socket.send(WsMessage::Text(text.into())))
         .await
+        .map_err(|_| ())?
         .map_err(|_| ())
 }
 
@@ -554,27 +628,10 @@ mod stream_tests {
 
     struct Stream {
         client: BufReader<DuplexStream>,
-        redis: DuplexStream,
     }
 
     impl Stream {
-        async fn open() -> Self {
-            let (conn, mut peer) = duplex(4096);
-            // Reply to the Redis driver's two CLIENT SETINFO commands.
-            peer.write_all(b"+OK\r\n+OK\r\n").await.unwrap();
-            let (redis, driver) = redis::aio::MultiplexedConnection::new(
-                &redis::RedisConnectionInfo::default(),
-                conn,
-            )
-            .await
-            .unwrap();
-            let mut decoder = Default::default();
-            for _ in 0..2 {
-                redis::parse_redis_value_async(&mut decoder, &mut peer)
-                    .await
-                    .unwrap();
-            }
-            tokio::spawn(driver);
+        async fn open(redis: redis::aio::MultiplexedConnection, capacity: usize) -> Self {
             let state = AppState {
                 redis,
                 config: Config {
@@ -593,7 +650,7 @@ mod stream_tests {
                     axum::routing::get(websocket_handler),
                 )
                 .with_state(state);
-            let (client, server) = duplex(4096);
+            let (client, server) = duplex(capacity);
             let listener = tokio::spawn(async move {
                 axum::serve(Listener(Some(server)), app).await.unwrap();
             });
@@ -611,14 +668,10 @@ mod stream_tests {
                 assert_ne!(client.read_line(&mut headers).await.unwrap(), 0);
             }
             assert!(headers.starts_with("HTTP/1.1 101"));
-            let mut stream = Self {
-                client,
-                redis: peer,
-            };
+            let mut stream = Self { client };
             stream
                 .send(json!({"type": "auth", "api_key": API_KEY}))
                 .await;
-            stream.lookup(ACCOUNT).await;
             assert_eq!(stream.frame().await, json!({"type": "auth_ok"}));
             listener.abort();
             stream
@@ -644,176 +697,562 @@ mod stream_tests {
             serde_json::from_slice(&text).unwrap()
         }
 
-        // Check the entire command before answering. A premature fetch, mutation
-        // or second lookup in the same poll must fail the test.
-        async fn expect_command(&mut self, args: &[&str]) {
-            let expected = redis::cmd(args[0]).arg(&args[1..]).get_packed_command();
-            let mut request = vec![0; expected.len()];
-            self.redis.read_exact(&mut request).await.unwrap();
-            assert!(request == expected, "expected Redis {}", args[0]);
-        }
-
-        async fn reply(&mut self, args: &[&str], response: &str) {
-            self.expect_command(args).await;
-            self.redis.write_all(response.as_bytes()).await.unwrap();
-        }
-
-        async fn lookup(&mut self, response: &str) {
-            self.reply(&["GET", &format!("apikey:{API_KEY}")], response)
-                .await;
-        }
-
-        async fn expect_idle(&mut self) {
-            tokio::select! {
-                _ = self.client.fill_buf() => panic!("unexpected WebSocket output"),
-                _ = self.redis.read_u8() => panic!("unexpected Redis command"),
-                _ = tokio::time::sleep(POLL_INTERVAL / 2) => {}
-            }
-        }
-
-        async fn expect_closed(mut self) {
+        async fn expect_closed(&mut self) {
             assert_eq!(
                 self.frame().await,
                 json!({"type": "error", "reason": "API key is no longer valid"})
             );
             assert_eq!(self.client.read_u16().await.unwrap(), 0x8800); // Close
             assert_eq!(self.client.read(&mut [0]).await.unwrap(), 0);
-            assert_eq!(self.redis.read(&mut [0]).await.unwrap(), 0);
-        }
-
-        async fn deliver(&mut self) {
-            self.lookup(ACCOUNT).await;
-            self.reply(
-                &["RPOPLPUSH", "queue:sample:inbox", "inflight:sample:inbox"],
-                &format!("+{ID}\r\n"),
-            )
-            .await;
-            let meta = format!("meta:{ID}");
-            self.reply(
-                &["SETEX", &format!("visibility:{ID}"), "300", "1"],
-                "+OK\r\n",
-            )
-            .await;
-            self.reply(&["HINCRBY", &meta, "deliver_count", "1"], ":1\r\n")
-                .await;
-            self.reply(
-                &["HGETALL", &meta],
-                &format!(
-                    "*8\r\n+body\r\n+aGVsbG8=\r\n+encryption\r\n+none\r\n\
-                    +fingerprint\r\n+{}\r\n+deliver_count\r\n+1\r\n",
-                    crypto::fingerprint(b"hello")
-                ),
-            )
-            .await;
-            assert_eq!(
-                self.frame().await,
-                json!({
-                    "type": "message", "message_id": format!("msg_{ID}"),
-                    "body": "aGVsbG8=", "deliver_count": 1, "received_at": 0
-                })
-            );
         }
     }
 
-    // Bound both sides of the exchange if the handler stops making progress.
-    async fn with_stream(check: impl AsyncFnOnce(Stream)) {
-        timeout(POLL_INTERVAL * 5, async {
-            check(Stream::open().await).await;
-        })
-        .await
-        .expect("stream stalled");
+    // Only simulate the transport for cases where the lookup stalls, the
+    // connection breaks, or we need exact control over the response timing.
+    async fn auth_peer(capacity: usize) -> (Stream, DuplexStream) {
+        let (conn, mut peer) = duplex(4096);
+        peer.write_all(b"+OK\r\n+OK\r\n").await.unwrap();
+        let (redis, driver) =
+            redis::aio::MultiplexedConnection::new(&redis::RedisConnectionInfo::default(), conn)
+                .await
+                .unwrap();
+        let mut decoder = Default::default();
+        for _ in 0..2 {
+            redis::parse_redis_value_async(&mut decoder, &mut peer)
+                .await
+                .unwrap();
+        }
+        tokio::spawn(driver);
+        let (stream, ()) = tokio::join!(Stream::open(redis, capacity), lookup(&mut peer, ACCOUNT));
+        (stream, peer)
+    }
+
+    async fn expect_lookup(peer: &mut DuplexStream) {
+        let expected = redis::cmd("GET")
+            .arg(format!("apikey:{API_KEY}"))
+            .get_packed_command();
+        let mut request = vec![0; expected.len()];
+        peer.read_exact(&mut request).await.unwrap();
+        assert!(request == expected, "expected a single account lookup");
+    }
+
+    async fn lookup(peer: &mut DuplexStream, response: &str) {
+        expect_lookup(peer).await;
+        peer.write_all(response.as_bytes()).await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
-    async fn removed_key_closes_before_popping_the_queue() {
-        with_stream(async |mut stream| {
-            // A check made before waiting would miss a key removed while idle.
-            stream.expect_idle().await;
-            stream.lookup(MISSING).await;
+    async fn keepalives_cannot_postpone_revocation() {
+        timeout(POLL_INTERVAL * 2, async {
+            let (mut stream, mut peer) = auth_peer(4096).await;
+            for _ in 0..3 {
+                sleep(POLL_INTERVAL / 4).await;
+                // Masked, empty Ping. The WebSocket implementation replies with Pong.
+                stream
+                    .client
+                    .write_all(&[0x89, 0x80, 0, 0, 0, 0])
+                    .await
+                    .unwrap();
+                assert_eq!(stream.client.read_u16().await.unwrap(), 0x8a00);
+                stream.send(json!({"type": "unknown"})).await;
+            }
+            timeout(POLL_INTERVAL / 2, lookup(&mut peer, MISSING))
+                .await
+                .unwrap();
             stream.expect_closed().await;
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
         })
-        .await;
+        .await
+        .unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn reassigned_key_cannot_change_the_stream_account() {
-        with_stream(async |mut stream| {
-            stream
-                .lookup("+{\"customer_id\":\"other\",\"tier\":\"standard\"}\r\n")
-                .await;
-            stream.expect_closed().await;
-        })
-        .await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn removed_key_cannot_ack_nack_or_extend_a_delivery() {
-        for action in ["ack", "nack", "heartbeat"] {
-            with_stream(async |mut stream| {
-                stream.deliver().await;
-                stream
-                    .send(json!({"type": action, "message_id": format!("msg_{ID}")}))
-                    .await;
-                timeout(POLL_INTERVAL / 2, stream.lookup(MISSING))
-                    .await
-                    .expect("command must trigger its own check");
-                stream.expect_closed().await;
-            })
+        timeout(POLL_INTERVAL * 5, async {
+            let (mut stream, mut peer) = auth_peer(4096).await;
+            lookup(
+                &mut peer,
+                "+{\"customer_id\":\"other\",\"tier\":\"standard\"}\r\n",
+            )
             .await;
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn redis_error_defers_delivery_until_a_successful_check() {
-        with_stream(async |mut stream| {
-            stream.lookup("-TRYAGAIN temporarily unavailable\r\n").await;
-            stream.expect_idle().await;
-            stream.deliver().await;
+            stream.expect_closed().await;
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
         })
-        .await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn redis_error_defers_ack_until_a_successful_check() {
-        with_stream(async |mut stream| {
-            stream.deliver().await;
-            let message_id = format!("msg_{ID}");
-            stream
-                .send(json!({"type": "ack", "message_id": message_id}))
-                .await;
-            stream.lookup("-TRYAGAIN temporarily unavailable\r\n").await;
-            stream.expect_idle().await;
-            stream.lookup(ACCOUNT).await;
-            stream
-                .reply(&["LREM", "inflight:sample:inbox", "1", ID], ":1\r\n")
-                .await;
-            stream
-                .reply(&["DEL", &format!("visibility:{ID}")], ":1\r\n")
-                .await;
-            stream
-                .reply(&["DEL", &format!("meta:{ID}")], ":1\r\n")
-                .await;
-            assert_eq!(
-                stream.frame().await,
-                json!({"type": "ack_ok", "message_id": message_id})
-            );
-        })
-        .await;
+        .await
+        .unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_late_success_after_timeout_cannot_authorize_the_next_poll() {
         timeout(AUTH_TIMEOUT + POLL_INTERVAL * 4, async {
-            let mut stream = Stream::open().await;
-            stream
-                .expect_command(&["GET", &format!("apikey:{API_KEY}")])
-                .await;
-            tokio::time::sleep(AUTH_TIMEOUT + POLL_INTERVAL / 2).await;
-            stream.redis.write_all(ACCOUNT.as_bytes()).await.unwrap();
-            stream.lookup(MISSING).await;
+            let (mut stream, mut peer) = auth_peer(4096).await;
+            expect_lookup(&mut peer).await;
+            sleep(AUTH_TIMEOUT + POLL_INTERVAL / 2).await;
+            peer.write_all(ACCOUNT.as_bytes()).await.unwrap();
+            lookup(&mut peer, MISSING).await;
             stream.expect_closed().await;
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
         })
         .await
         .expect("stream stalled after lookup timeout");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn broken_shared_connection_closes_without_revoking_the_key() {
+        timeout(POLL_INTERVAL * 2, async {
+            let (mut stream, mut peer) = auth_peer(4096).await;
+            expect_lookup(&mut peer).await;
+            drop(peer);
+            assert_eq!(stream.client.read_u16().await.unwrap(), 0x8800);
+            assert_eq!(stream.client.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_command_still_observes_close_and_eof() {
+        for close in [true, false] {
+            timeout(POLL_INTERVAL * 3, async {
+                let (mut stream, mut peer) = auth_peer(4096).await;
+                stream
+                    .send(json!({"type": "ack", "message_id": format!("msg_{ID}")}))
+                    .await;
+                lookup(&mut peer, "-TRYAGAIN temporarily unavailable\r\n").await;
+                tokio::select! {
+                    _ = stream.client.fill_buf() => panic!("unexpected WebSocket output"),
+                    _ = peer.read_u8() => panic!("unexpected Redis command"),
+                    _ = sleep(POLL_INTERVAL / 2) => {}
+                }
+                if close {
+                    stream
+                        .client
+                        .write_all(&[0x88, 0x80, 0, 0, 0, 0])
+                        .await
+                        .unwrap();
+                } else {
+                    // Disconnect during the next lookup, before a reply or timeout.
+                    expect_lookup(&mut peer).await;
+                    stream.client.shutdown().await.unwrap();
+                }
+                let mut tail = Vec::new();
+                timeout(POLL_INTERVAL / 4, stream.client.read_to_end(&mut tail))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(tail.is_empty() || tail == [0x88, 0]);
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_error_or_close_write_drops_the_stream() {
+        let error_len = 2 + serde_json::to_string(&ServerMessage::Error {
+            reason: "API key is no longer valid".into(),
+        })
+        .unwrap()
+        .len();
+        for capacity in [error_len - 1, error_len] {
+            timeout(POLL_INTERVAL * 2 + WRITE_TIMEOUT, async {
+                let (mut stream, mut peer) = auth_peer(capacity).await;
+                lookup(&mut peer, MISSING).await;
+                // Do not drain any output until the handler has dropped its connection.
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+                let mut bytes = Vec::new();
+                stream.client.read_to_end(&mut bytes).await.unwrap();
+                assert_eq!(bytes.len(), capacity);
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    mod redis_integration {
+        use super::*;
+        use crate::config::Tier;
+        use redis::aio::MultiplexedConnection;
+        use std::path::PathBuf;
+        use std::process::{Child, Command, Stdio};
+
+        // Never connect to a configured or shared database. Each test gets
+        // a private Redis with no TCP listener and no files to persist.
+        struct RedisServer {
+            child: Child,
+            path: PathBuf,
+        }
+
+        impl Drop for RedisServer {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+
+        impl RedisServer {
+            async fn start() -> (Self, MultiplexedConnection) {
+                let path =
+                    std::env::temp_dir().join(format!("herald-{}.sock", uuid::Uuid::new_v4()));
+                let child = Command::new("redis-server")
+                    .args([
+                        "--port",
+                        "0",
+                        "--save",
+                        "",
+                        "--appendonly",
+                        "no",
+                        "--unixsocket",
+                    ])
+                    .arg(&path)
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .expect("redis-server is required for stream integration tests");
+                let mut server = Self { child, path };
+                let client =
+                    redis::Client::open(format!("redis+unix://{}", server.path.display())).unwrap();
+                let conn = timeout(AUTH_TIMEOUT, async {
+                    loop {
+                        if let Ok(conn) = client.get_multiplexed_async_connection().await {
+                            break conn;
+                        }
+                        assert!(
+                            server.child.try_wait().unwrap().is_none(),
+                            "Redis exited on startup"
+                        );
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("test Redis failed to start");
+                (server, conn)
+            }
+        }
+
+        struct Fixture {
+            _server: RedisServer,
+            conn: MultiplexedConnection,
+            stream: Stream,
+        }
+
+        // Advance only the handler's clock. Redis uses its own real clock.
+        async fn advance_stream(seconds: u64) {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            tokio::time::resume();
+        }
+
+        impl Fixture {
+            async fn open() -> Self {
+                let (server, mut conn) = RedisServer::start().await;
+                auth::register_account(&mut conn, API_KEY, "sample", Tier::Standard, 0)
+                    .await
+                    .unwrap();
+                let stream = timeout(AUTH_TIMEOUT, Stream::open(conn.clone(), 4096))
+                    .await
+                    .unwrap();
+                Self {
+                    _server: server,
+                    conn,
+                    stream,
+                }
+            }
+
+            async fn enqueue(&mut self) {
+                let message = queue::Message {
+                    message_id: ID.into(),
+                    endpoint: "inbox".into(),
+                    fingerprint: crypto::fingerprint(b"hello"),
+                    body: b"hello".to_vec(),
+                    encryption: "none".into(),
+                    headers: None,
+                    key_version: None,
+                    received_at: 0,
+                    deliver_count: 0,
+                };
+                assert!(queue::enqueue(&mut self.conn, "sample", &message, 3600)
+                    .await
+                    .unwrap());
+            }
+
+            async fn expect_delivery(&mut self) {
+                assert_eq!(
+                    timeout(POLL_INTERVAL * 3, self.stream.frame())
+                        .await
+                        .unwrap(),
+                    json!({
+                        "type": "message", "message_id": format!("msg_{ID}"),
+                        "body": "aGVsbG8=", "deliver_count": 1, "received_at": 0
+                    })
+                );
+                self.assert_inflight(1).await;
+                assert!((295..=300).contains(&self.ttl().await));
+            }
+
+            async fn expect_ack(&mut self) {
+                assert_eq!(
+                    timeout(POLL_INTERVAL, self.stream.frame()).await.unwrap(),
+                    json!({"type": "ack_ok", "message_id": format!("msg_{ID}")})
+                );
+                let inflight: usize = self.conn.llen("inflight:sample:inbox").await.unwrap();
+                let metadata: bool = self.conn.exists(format!("meta:{ID}")).await.unwrap();
+                assert_eq!(inflight, 0);
+                assert_eq!(self.ttl().await, -2);
+                assert!(!metadata);
+            }
+
+            async fn assert_inflight(&mut self, count: u32) {
+                assert_eq!(
+                    queue::depth(&mut self.conn, "sample", "inbox")
+                        .await
+                        .unwrap(),
+                    0
+                );
+                let ids: Vec<String> = self
+                    .conn
+                    .lrange("inflight:sample:inbox", 0, -1)
+                    .await
+                    .unwrap();
+                assert_eq!(ids, [ID]);
+                let deliveries: u32 = self
+                    .conn
+                    .hget(format!("meta:{ID}"), "deliver_count")
+                    .await
+                    .unwrap();
+                assert_eq!(deliveries, count);
+                assert!(self.ttl().await > 0);
+            }
+
+            async fn ttl(&mut self) -> i64 {
+                self.conn.ttl(format!("visibility:{ID}")).await.unwrap()
+            }
+
+            async fn revoke(&mut self) {
+                assert_eq!(
+                    self.conn
+                        .del::<_, usize>(format!("apikey:{API_KEY}"))
+                        .await
+                        .unwrap(),
+                    1
+                );
+            }
+
+            async fn send(&mut self, action: &str) {
+                self.stream
+                    .send(json!({"type": action, "message_id": format!("msg_{ID}")}))
+                    .await;
+            }
+
+            // Count real commands without issuing a GET of our own.
+            async fn calls(&mut self, command: &str) -> usize {
+                let info: String = redis::cmd("INFO")
+                    .arg("commandstats")
+                    .query_async(&mut self.conn)
+                    .await
+                    .unwrap();
+                let prefix = format!("cmdstat_{command}:calls=");
+                info.lines()
+                    .find_map(|line| line.strip_prefix(&prefix))
+                    .map(|s| s.split(',').next().unwrap().parse().unwrap())
+                    .unwrap_or(0)
+            }
+
+            async fn wait_for(&mut self, command: &str, n: usize) {
+                timeout(POLL_INTERVAL * 2, async {
+                    while self.calls(command).await < n {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("command never reached Redis");
+            }
+
+            async fn fail_lookups(&mut self) {
+                // Force GET to return a Redis error until the account is restored.
+                let key = format!("apikey:{API_KEY}");
+                let _: () = redis::pipe()
+                    .atomic()
+                    .del(&key)
+                    .ignore()
+                    .lpush(&key, "unavailable")
+                    .ignore()
+                    .query_async(&mut self.conn)
+                    .await
+                    .unwrap();
+            }
+
+            async fn recover(&mut self, lookups: usize) {
+                self.wait_for("get", lookups).await;
+                assert!(timeout(POLL_INTERVAL / 2, self.stream.client.fill_buf())
+                    .await
+                    .is_err());
+                assert_eq!(self.calls("get").await, lookups);
+                auth::register_account(&mut self.conn, API_KEY, "sample", Tier::Standard, 0)
+                    .await
+                    .unwrap();
+            }
+        }
+
+        #[tokio::test]
+        async fn removed_key_closes_before_popping_the_queue() {
+            let mut f = Fixture::open().await;
+            f.revoke().await;
+            f.enqueue().await;
+            assert!(timeout(POLL_INTERVAL / 2, f.stream.client.fill_buf())
+                .await
+                .is_err());
+            assert_eq!(f.calls("get").await, 1);
+            timeout(POLL_INTERVAL, f.stream.expect_closed())
+                .await
+                .unwrap();
+            assert_eq!(f.calls("get").await, 2);
+            assert_eq!(f.calls("rpoplpush").await, 0);
+            let queued: Vec<String> = f.conn.lrange("queue:sample:inbox", 0, -1).await.unwrap();
+            assert_eq!(queued, [ID]);
+            assert_eq!(
+                f.conn
+                    .llen::<_, usize>("inflight:sample:inbox")
+                    .await
+                    .unwrap(),
+                0
+            );
+            assert_eq!(f.ttl().await, -2);
+            assert_eq!(
+                f.conn
+                    .hget::<_, _, u32>(format!("meta:{ID}"), "deliver_count")
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+
+        #[tokio::test]
+        async fn removed_key_cannot_ack_nack_or_extend_a_delivery() {
+            for action in ["ack", "nack", "heartbeat"] {
+                let mut f = Fixture::open().await;
+                f.enqueue().await;
+                f.expect_delivery().await;
+                f.revoke().await;
+                // A successful heartbeat would reset this to 300 seconds.
+                assert!(queue::heartbeat(&mut f.conn, ID, 30).await.unwrap());
+                f.send(action).await;
+                timeout(POLL_INTERVAL / 2, f.stream.expect_closed())
+                    .await
+                    .expect("command must trigger its own check");
+                assert_eq!(f.calls("get").await, 3);
+                f.assert_inflight(1).await;
+                assert!(f.ttl().await <= 30);
+            }
+        }
+
+        #[tokio::test]
+        async fn healthy_stream_drains_a_burst_of_commands_in_order() {
+            let mut f = Fixture::open().await;
+            f.enqueue().await;
+            f.expect_delivery().await;
+            for _ in 0..=MAX_PENDING {
+                f.send("heartbeat").await;
+            }
+            f.send("ack").await;
+            f.expect_ack().await;
+            assert_eq!(f.calls("get").await, MAX_PENDING + 4);
+            assert_eq!(f.calls("expire").await, MAX_PENDING + 2);
+        }
+
+        #[tokio::test]
+        async fn redis_error_defers_delivery_until_a_successful_check() {
+            let mut f = Fixture::open().await;
+            f.fail_lookups().await;
+            f.enqueue().await;
+            f.recover(2).await;
+            assert_eq!(
+                queue::depth(&mut f.conn, "sample", "inbox").await.unwrap(),
+                1
+            );
+            assert_eq!(f.calls("rpoplpush").await, 0);
+            f.expect_delivery().await;
+            assert_eq!(f.calls("get").await, 3);
+        }
+
+        #[tokio::test]
+        async fn redis_error_defers_ack_until_a_successful_check() {
+            let mut f = Fixture::open().await;
+            f.enqueue().await;
+            f.expect_delivery().await;
+            f.fail_lookups().await;
+            f.send("ack").await;
+            f.recover(3).await;
+            f.assert_inflight(1).await;
+            f.expect_ack().await;
+        }
+
+        #[tokio::test]
+        async fn revocation_during_a_failed_check_cancels_the_pending_ack() {
+            let mut f = Fixture::open().await;
+            f.enqueue().await;
+            f.expect_delivery().await;
+            f.fail_lookups().await;
+            f.send("ack").await;
+            f.wait_for("get", 3).await;
+            f.revoke().await;
+            timeout(POLL_INTERVAL * 2, f.stream.expect_closed())
+                .await
+                .unwrap();
+            assert_eq!(f.calls("get").await, 4);
+            assert_eq!(f.calls("lrem").await, 0);
+            f.assert_inflight(1).await;
+        }
+
+        #[tokio::test]
+        async fn successful_heartbeat_extends_the_deadline_for_a_later_retry() {
+            let mut f = Fixture::open().await;
+            f.enqueue().await;
+            f.expect_delivery().await;
+            advance_stream(250).await;
+            f.wait_for("rpoplpush", 2).await;
+            f.send("heartbeat").await;
+            f.wait_for("expire", 2).await; // Metadata at enqueue, then visibility.
+            advance_stream(51).await;
+            f.wait_for("rpoplpush", 3).await;
+            f.fail_lookups().await;
+            f.send("ack").await;
+            f.recover(6).await;
+            f.assert_inflight(1).await;
+            f.expect_ack().await;
+        }
+
+        #[tokio::test]
+        async fn delayed_commands_cannot_affect_a_new_lease_for_the_same_id() {
+            let mut f = Fixture::open().await;
+            f.enqueue().await;
+            f.expect_delivery().await;
+            // Most of the original lease has already elapsed when the outage starts.
+            advance_stream(250).await;
+            f.wait_for("rpoplpush", 2).await;
+
+            f.fail_lookups().await;
+            for action in ["ack", "nack", "heartbeat"] {
+                f.send(action).await;
+            }
+            f.wait_for("get", 4).await;
+            // Expire and reap in Redis, then let a different consumer fetch the ID.
+            let _: () = f.conn.del(format!("visibility:{ID}")).await.unwrap();
+            assert_eq!(queue::reap_expired(&mut f.conn, 3).await.unwrap(), 1);
+            let messages = queue::fetch(&mut f.conn, "sample", "inbox", 1, 60)
+                .await
+                .unwrap();
+            assert_eq!(messages[0].deliver_count, 2);
+            advance_stream(51).await;
+            f.recover(5).await;
+            for _ in 0..3 {
+                assert_eq!(
+                    timeout(POLL_INTERVAL * 2, f.stream.frame()).await.unwrap(),
+                    json!({"type": "error", "reason": format!("message msg_{ID} not in flight")})
+                );
+            }
+            f.assert_inflight(2).await;
+            assert!(f.ttl().await <= 60);
+        }
     }
 }
