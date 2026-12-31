@@ -11,8 +11,9 @@ The order of a pass is what makes it safe to fail anywhere:
 5. Write the envelopes that are due. A name that is already there counts. A
    destination directory that cannot be written into is skipped and reported;
    its envelopes stay due and everything else goes on.
-6. Git mode: commit the files written, then push if the branch is ahead of
-   its upstream, whichever pass made the commits.
+6. Git mode: defer a destination if any of its files cannot be confirmed.
+   Commit the rest, then push if the branch is ahead of its upstream,
+   whichever pass made the commits.
 7. Under the state lock again: mark the envelopes written and take in what
    was read.
 
@@ -115,7 +116,12 @@ def _pass(store, mail_dir, use_git):
     entries = mailfolder.read(mail_dir, node, settled)
     written, unwritten = mailfolder.write(mail_dir, due)
     if git:
-        git.commit([mailfolder.path(env) for env in written if mailfolder.present(mail_dir, env)])
+        # As in mailfolder.write, defer the whole destination if one file cannot be confirmed.
+        for env in written:
+            if not mailfolder.present(mail_dir, env):
+                unwritten[env["to_node"]] = "unwritable"
+        written = [env for env in written if env["to_node"] not in unwritten]
+        git.commit([mailfolder.path(env) for env in written])
         git.push()
     with store.transaction() as data:
         now = clock.now()
