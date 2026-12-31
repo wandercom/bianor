@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(program)))
 from wake.cli import main  # noqa: E402
 
 
-class _CheckedStdout(io.FileIO):
+class _CheckedRaw(io.FileIO):
     def write(self, data):
         # TextIOWrapper reports all characters written even when unbuffered
         # FileIO writes only a prefix or returns None for a full pipe.
@@ -21,13 +21,24 @@ class _CheckedStdout(io.FileIO):
         return count
 
 
+class _CheckedStdout:
+    def __init__(self, out):
+        # Only check JSON text writes. wait uses the original binary stream
+        # so delivery._write_all can retry the remainder of a short write.
+        self.buffer = out.buffer
+        self._text = io.TextIOWrapper(
+            _CheckedRaw(out.fileno(), "wb", closefd=False),
+            encoding=out.encoding, errors=out.errors,
+            line_buffering=out.line_buffering, write_through=True,
+        )
+
+    def __getattr__(self, name):
+        return getattr(self._text, name)
+
+
 out = sys.stdout
 if isinstance(getattr(out, "buffer", None), io.FileIO) and not os.get_blocking(out.fileno()):
-    out = io.TextIOWrapper(
-        _CheckedStdout(out.fileno(), "wb", closefd=False),
-        encoding=out.encoding, errors=out.errors,
-        line_buffering=out.line_buffering, write_through=True,
-    )
+    out = _CheckedStdout(out)
 
 with redirect_stdout(out):
     sys.exit(main(program=program))

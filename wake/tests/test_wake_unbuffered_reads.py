@@ -10,11 +10,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from typing import NamedTuple, Optional
 from unittest.mock import patch
 
-from wake import clock, lifecycle
+from wake import clock, lifecycle, text
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -106,13 +106,16 @@ class UnbufferedReads(unittest.TestCase):
         return subprocess.run(argv, env=self.env, cwd=self.home, stdin=subprocess.DEVNULL,
                               stdout=stdout, stderr=subprocess.PIPE, timeout=5)
 
+    def run_launcher(self, argv):
+        with patch.object(sys, "argv", argv), patch.object(sys, "path", sys.path[:]), \
+                redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as stopped:
+            runpy.run_path(CLI, run_name="__main__")
+        return stopped.exception.code, err.getvalue()
+
     def read_pipe(self, fixture, args, replay):
         argv = [CLI, "--root", str(fixture.root), *args]
         if replay:
-            with patch.object(sys, "argv", argv), patch.object(sys, "path", sys.path[:]), \
-                    redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as stopped:
-                runpy.run_path(CLI, run_name="__main__")
-            code, stderr = stopped.exception.code, err.getvalue()
+            code, stderr = self.run_launcher(argv)
         else:
             child = self.execute(argv, self.writer)
             code, stderr = child.returncode, child.stderr.decode()
@@ -149,7 +152,41 @@ class UnbufferedReads(unittest.TestCase):
                       reply["request"]["result"])
             self.assertEqual(result, json.loads(original)["requests"][0]["result"])
             self.assertEqual((root / "state.json").read_bytes(), original)
-        self.assertGreater(code, 0, f"wrote {len(output) - len(filler)} of {len(failed.line)} bytes")
+        self.assertEqual(code, 1, f"wrote {len(output) - len(filler)} of {len(failed.line)} bytes")
+
+    def test_wait_retries_short_write(self):
+        cli = [CLI, "--root", str(self.home)]
+        body = self.home / "body"
+        body.write_text("x" * self.capacity + "é", encoding="utf-8")
+        for args in (["register", "luna", "--wake", "listener"],
+                     ["send", "--from", "author", "--to", "luna", "--subject", "lunar",
+                      "--body", "@" + str(body)]):
+            child = self.execute(cli + args, subprocess.PIPE)
+            self.assertEqual(child.returncode, 0, child.stderr)
+            self.assertTrue(json.loads(child.stdout)["ok"])
+
+        state = self.home / "state.json"
+        request, = json.loads(state.read_bytes())["requests"]
+        expected = text.render(request, "luna", clock.parse(NOW), CLI, str(self.home))
+        chunks = []
+        reader = self.reader
+
+        class DrainingPipe(io.FileIO):
+            def write(self, data):
+                # Free space between real writes without racing a reader thread.
+                written = super().write(data)
+                chunks.append(reader.read())
+                return written
+
+        raw = DrainingPipe(self.writer.fileno(), "wb", closefd=False)
+        with io.TextIOWrapper(raw, write_through=True) as out, redirect_stdout(out), \
+                patch.dict(os.environ, self.env, clear=True):
+            code, stderr = self.run_launcher(cli + ["wait", "luna", "--timeout", "0"])
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual(b"".join(chunks), expected.encode("utf-8"))
+        self.assertEqual(fcntl.fcntl(self.writer, fcntl.F_GETFL), self.flags)
+        self.assertEqual(json.loads(state.read_bytes())["requests"][0]["state"], "delivered")
 
     def test_empty_root(self):
         for encoding in ("utf-8", "utf-8-sig", "utf-16", "utf-32", "ascii", "iso2022_jp"):
