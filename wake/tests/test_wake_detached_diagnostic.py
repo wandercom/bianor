@@ -1,6 +1,7 @@
 """Detaching stderr must not change how the queue parser rejects options."""
 from contextlib import redirect_stderr
 import io
+import os
 from pathlib import Path
 import random
 import runpy
@@ -40,6 +41,56 @@ class DetachedDiagnostic(unittest.TestCase):
                     # A detached stderr would turn exit 2 into 120 at shutdown.
                     self.assertIsNone(sys.stderr)
                 self.assertEqual(buffer.getvalue(), b"")
+
+    def test_detach_between_probe_and_write(self):
+        class DetachingStream(io.TextIOWrapper):
+            def seekable(self):
+                result = super().seekable()
+                # Model the pipe owner detaching just after the last probe.
+                self.detach()
+                return result
+
+        for encoding in ("utf-8", "utf-16"):
+            with self.subTest(encoding=encoding):
+                previous = "previous entry\n".encode(encoding)
+                reader, writer = os.pipe()
+                with os.fdopen(reader, "rb") as capture:
+                    with os.fdopen(writer, "wb") as sink:
+                        sink.write(previous)
+                        with redirect_stderr(DetachingStream(sink, encoding=encoding)):
+                            self.reject(CASES[1][0])
+                            self.assertIsNone(sys.stderr)
+                    self.assertEqual(capture.read(), previous)
+
+    def test_rebind_between_write_and_flush(self):
+        with io.BytesIO() as buffer, io.StringIO() as rebound:
+            stream = io.TextIOWrapper(buffer, encoding="utf-8")
+            write = stream.write
+
+            def write_and_rebind(line):
+                count = write(line)
+                stream.detach()
+                sys.stderr = rebound
+                return count
+
+            with redirect_stderr(stream), patch.object(stream, "write", write_and_rebind):
+                self.reject(CASES[0][0])
+                self.assertIs(sys.stderr, rebound)
+                self.reject(CASES[1][0])
+            self.assertEqual(buffer.getvalue(), CASES[0][1].encode())
+            self.assertEqual(rebound.getvalue(), CASES[1][1])
+
+    def test_encoding_failure_does_not_discard_open_stderr(self):
+        with io.BytesIO() as buffer:
+            stream = io.TextIOWrapper(buffer, encoding="ascii")
+            with redirect_stderr(stream):
+                self.reject(["--thread", "garden", "sundial diary:\ncafé"])
+                self.assertIs(sys.stderr, stream)
+                self.reject([])
+                stream.detach()
+                self.reject([])
+                self.assertIsNone(sys.stderr)
+            self.assertEqual(buffer.getvalue(), CASES[0][1].encode())
 
     def test_interleaved_parsers_share_detached_stderr(self):
         first = Args(prog="codex-queue", allow_abbrev=False)

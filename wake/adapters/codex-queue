@@ -30,22 +30,22 @@ def diagnose(message):
     try:
         if stream is None or getattr(stream, "closed", False):
             return
-    except ValueError:
-        # After detach(), both .closed and the shutdown flush raise ValueError.
-        if sys.stderr is stream:
-            sys.stderr = None
-        return
-    try:
         line = "codex-queue: %s\n" % message
         # TextIOWrapper suppresses the BOM on pipes. Encode the single
         # diagnostic as a complete stream, leaving file offsets to the wrapper.
         if not stream.seekable() and codecs.lookup(stream.encoding).name == "utf-16":
-            stream.buffer.write(line.encode("utf-16", stream.errors))
+            buffer = stream.buffer
+            if buffer is None:  # detach() can race the stream checks.
+                raise ValueError("stderr has been detached")
+            buffer.write(line.encode("utf-16", stream.errors))
         else:
             stream.write(line)
         stream.flush()
-    except OSError:
-        # Prevent a shutdown flush from retrying the failed write and exiting 120.
+    except UnicodeEncodeError:
+        # A line may be unencodable on an otherwise usable stream.
+        return
+    except (OSError, ValueError):
+        # Even .closed raises after detach(). A shutdown flush would exit 120.
         if sys.stderr is stream:
             sys.stderr = None
 
