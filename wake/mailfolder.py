@@ -200,17 +200,17 @@ def _once(fd, final, data):
         return
     except FileNotFoundError:
         pass
-    tmp = ".%s.%s" % (final, secrets.token_hex(4))
-    with _temporary(fd, tmp) as handle:
-        _write(handle, data)
-        fallback = not _try_link(fd, tmp, final)
-    if fallback:
+    published, unlink_error = _publish_by_link(fd, final, data)
+    if not published:
         # Reuse the temporary file's descriptor slot for the destination.
         try:
             with _new_file(fd, final) as handle:
                 _write(handle, data)
         except FileExistsError:
             pass
+    if unlink_error is not None:
+        # Report the cleanup failure. The next pass will find the final name.
+        raise unlink_error
     try:
         os.fsync(fd)
     except OSError:
@@ -230,23 +230,30 @@ def _try_link(fd, tmp, final):
     return True
 
 
-@contextmanager
-def _temporary(fd, name):
-    """Remove only our own temporary name, even when writing or linking fails."""
+def _publish_by_link(fd, final, data):
+    """Return (published, unlink_error) so a denied unlink cannot block fallback."""
+    name = ".%s.%s" % (final, secrets.token_hex(4))
     ours = False
+    unlink_error = None
     try:
         with _new_file(fd, name) as handle:
             opened = os.fstat(handle)
             try:
-                yield handle
+                _write(handle, data)
+                published = _try_link(fd, name, final)
             finally:
                 # Check while the open handle prevents inode reuse.
                 ours = os.path.samestat(opened, os.lstat(name, dir_fd=fd))
     finally:
         # Some shares require close before unlink. Recheck for a swap during close.
         if ours and os.path.samestat(opened, os.lstat(name, dir_fd=fd)):
-            # A same-user writer can still swap the name between this lstat and unlink.
-            os.unlink(name, dir_fd=fd)
+            try:
+                # A same-user writer can still swap the name between this lstat and unlink.
+                os.unlink(name, dir_fd=fd)
+            except PermissionError as exc:
+                # A share can allow exclusive creation while denying links and deletion.
+                unlink_error = exc
+    return published, unlink_error
 
 
 @contextmanager

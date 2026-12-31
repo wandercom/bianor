@@ -287,3 +287,59 @@ class MailWrites(unittest.TestCase):
         with self.assertRaises(OSError) as closed:
             os.fstat(handle)
         self.assertEqual(closed.exception.errno, errno.EBADF)
+
+    def test_fallback_on_share_allowing_creation_but_not_deletion(self):
+        store, key = self.pending_request()
+        final = self.east / (key + ".json")
+        unlink = os.unlink
+
+        def deny_deletion(name, **kwargs):
+            if str(name).startswith("." + final.name + "."):
+                raise PermissionError(errno.EPERM, "share denies deletion")
+            return unlink(name, **kwargs)
+
+        with patch.object(os, "link", side_effect=PermissionError(errno.EPERM, "no links")) as link, \
+                patch.object(os, "unlink", deny_deletion):
+            first = carry.once(store, self.mail, False)
+            temporary = self.east / link.call_args.args[0]
+            self.assertEqual(self.files(), {temporary, final})
+            self.assertFalse(temporary.samefile(final))
+            self.assertEqual(temporary.read_bytes(), final.read_bytes())
+            results = [first] + [carry.once(store, self.mail, False) for _ in range(2)]
+        self.assertEqual([r["written"] for r in results], [[], [key], []])
+        self.assertEqual([r["unwritten"] for r in results],
+                         [[{"node": "east", "reason": "unwritable"}], [], []])
+        link.assert_called_once()
+        self.assertEqual(self.files(), {temporary, final})
+        self.check_delivered_once(store, key)
+
+    def test_replacement_symlink_to_original_survives(self):
+        original = self.mail / "original"
+
+        def swap():
+            temporary, = self.files()
+            temporary.rename(original)
+            temporary.symlink_to(original)
+
+        self.full_disk(swap)
+        survivor, = self.files()
+        self.assertTrue(survivor.is_symlink())
+        self.assertTrue(survivor.samefile(original))
+        self.assertEqual(original.read_bytes(), self.data[:6])
+
+    def test_fallback_stops_when_identity_recheck_is_denied(self):
+        lstat = os.lstat
+        checked = False
+
+        def deny_recheck(name, **kwargs):
+            nonlocal checked
+            if str(name).startswith(".sample.json."):
+                if checked:
+                    raise PermissionError(errno.EACCES, "directory search denied")
+                checked = True
+            return lstat(name, **kwargs)
+
+        with patch.object(os, "lstat", deny_recheck), \
+                patch.object(os, "unlink", wraps=os.unlink) as unlink:
+            self.check_failed_fallback()
+        unlink.assert_not_called()
