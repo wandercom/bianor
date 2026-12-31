@@ -466,6 +466,25 @@ pub async fn ack(
     Ok(true)
 }
 
+// Migration scans inflight, queue and dead together. Never leave a live
+// delivery outside all three lists between Redis commands.
+const NACK: &str = r#"
+local inflight, visibility, queue, dead = unpack(KEYS)
+local id, to_dead = unpack(ARGV)
+if redis.call('LREM', inflight, 1, id) == 0 then return 0 end
+redis.call('DEL', visibility)
+if to_dead == '1' then
+    redis.call('LPUSH', dead, id)
+else
+    redis.call('RPUSH', queue, id)
+end
+return 1
+"#;
+
+fn move_to_dlq(permanent: bool, deliver_count: u32, max_retries: u32) -> bool {
+    permanent || deliver_count >= max_retries
+}
+
 /// Negative-acknowledge a message — move back to queue or to DLQ.
 pub async fn nack(
     conn: &mut redis::aio::MultiplexedConnection,
@@ -475,53 +494,34 @@ pub async fn nack(
     permanent: bool,
     max_retries: u32,
 ) -> Result<bool, HeraldError> {
-    let ik = inflight_key(customer_id, endpoint);
-    let vk = visibility_key(message_id);
-
-    let removed: u32 = conn.lrem(&ik, 1, message_id).await?;
-    if removed == 0 {
-        return Ok(false);
-    }
-
-    let _: () = conn.del(&vk).await?;
-
-    if permanent {
-        move_to_dlq(conn, customer_id, endpoint, message_id).await?;
-        return Ok(true);
-    }
-
-    // Check deliver count
-    let mk = meta_key(message_id);
-    let deliver_count: u32 = redis::cmd("HGET")
-        .arg(&mk)
-        .arg("deliver_count")
-        .query_async(conn)
-        .await
-        .unwrap_or(0);
-
-    if deliver_count >= max_retries {
-        move_to_dlq(conn, customer_id, endpoint, message_id).await?;
+    let deliver_count = if permanent {
+        0
     } else {
-        // Requeue at the tail (will be fetched last = back of FIFO)
-        let qk = queue_key(customer_id, endpoint);
-        let _: () = conn.rpush(&qk, message_id).await?;
-        tracing::info!(message_id = %message_id, deliver_count, "requeued");
+        conn.hget::<_, _, Option<u32>>(meta_key(message_id), "deliver_count")
+            .await?
+            .unwrap_or_default()
+    };
+    let to_dead = move_to_dlq(permanent, deliver_count, max_retries);
+    let removed: bool = redis::cmd("EVAL")
+        .arg(NACK)
+        .arg(4)
+        .arg(inflight_key(customer_id, endpoint))
+        .arg(visibility_key(message_id))
+        .arg(queue_key(customer_id, endpoint))
+        .arg(dead_key(customer_id, endpoint))
+        .arg(message_id)
+        .arg(u8::from(to_dead))
+        .query_async(conn)
+        .await?;
+
+    if removed {
+        if to_dead {
+            tracing::warn!(message_id = %message_id, "moved to DLQ");
+        } else {
+            tracing::info!(message_id = %message_id, deliver_count, "requeued");
+        }
     }
-
-    Ok(true)
-}
-
-/// Move a message to the dead letter queue.
-async fn move_to_dlq(
-    conn: &mut redis::aio::MultiplexedConnection,
-    customer_id: &str,
-    endpoint: &str,
-    message_id: &str,
-) -> Result<(), HeraldError> {
-    let dk = dead_key(customer_id, endpoint);
-    let _: () = conn.lpush(&dk, message_id).await?;
-    tracing::warn!(message_id = %message_id, "moved to DLQ");
-    Ok(())
+    Ok(removed)
 }
 
 /// Extend visibility timeout for a message (heartbeat).
@@ -1102,6 +1102,46 @@ mod tests {
         assert!((1..=604800).contains(&run(&["TTL", migrated]).parse::<i64>().unwrap()));
         run(&["EXPIRE", migrated, "0"]);
         assert_eq!(admit("ack-again", "body:fp", "604800"), "queued");
+
+        // Race the first post-upgrade retry against each NACK destination.
+        for (flag, destination) in [("0", "queue:a:in"), ("1", "dead:a:in")] {
+            run(&["FLUSHDB"]);
+            run(&["SET", "rate:a", "1"]);
+            run(&["SADD", "dedup:a:in", "fp"]);
+            run(&["LPUSH", "inflight:a:in", "old"]);
+            run(&["SET", "visibility:old", "1"]);
+            run(&[
+                "HSET",
+                "meta:old",
+                "fingerprint",
+                "fp",
+                "received_at",
+                &now_nanos().to_string(),
+            ]);
+            run(&["EXPIRE", "meta:old", "60"]);
+            let nack = || {
+                run(&[
+                    "EVAL",
+                    NACK,
+                    "4",
+                    "inflight:a:in",
+                    "visibility:old",
+                    "queue:a:in",
+                    "dead:a:in",
+                    "old",
+                    flag,
+                ])
+            };
+            std::thread::scope(|scope| {
+                let moving = scope.spawn(nack);
+                assert_eq!(admit("retry", "body:fp", "60"), "duplicate");
+                assert_eq!(moving.join().unwrap(), "1");
+            });
+            assert_eq!(nack(), "0");
+            assert_eq!(run(&["LRANGE", destination, "0", "-1"]), "old");
+            assert_eq!(run(&["EXISTS", "visibility:old", "meta:retry"]), "0");
+            assert_eq!(run(&["GET", "rate:a"]), "1");
+        }
         drop(_server);
         std::fs::remove_file(socket).unwrap();
         std::fs::remove_dir(dir).unwrap();

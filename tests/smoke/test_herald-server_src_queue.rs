@@ -202,3 +202,30 @@ fn undated_set_cannot_extend_retention() {
     assert!(!before_charge.contains("SMEMBERS"));
     assert!(!before_charge.contains("SSCAN"));
 }
+
+#[test]
+fn nack_keeps_legacy_messages_visible_to_migration() {
+    let source = source_text();
+    let nack = source
+        .split_once("pub async fn nack(")
+        .unwrap()
+        .1
+        .split_once("pub async fn heartbeat(")
+        .unwrap()
+        .0;
+    assert!(
+        !nack.contains("conn.lrem("),
+        "migration can run after LREM and before reinsertion"
+    );
+    let script = source
+        .split_once("const NACK: &str = r#\"")
+        .unwrap()
+        .1
+        .split_once("\"#;")
+        .unwrap()
+        .0;
+    assert!(nack.contains(".arg(NACK)"));
+    assert!(script.contains("redis.call('LREM'"));
+    assert!(script.contains("redis.call('RPUSH'"));
+    assert!(script.contains("redis.call('LPUSH'"));
+}
