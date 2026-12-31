@@ -3,7 +3,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from wake import carry, clock, commands, envelope, exchange, gitmail, mailfolder
 from wake.errors import GitError
@@ -91,6 +91,42 @@ class GitCarrySkippedPath(unittest.TestCase):
         self.assertEqual(result["unwritten"], [{"node": "reef", "reason": "unwritable"}])
         self.assertEqual(self.carried(), [])
         self.assertEqual(self.due(), due)
+
+        for env in due:
+            self.assertEqual((self.mail / mailfolder.path(env)).read_bytes(), envelope.encode(env))
+        # The recovery commit before pull must still exclude the readable
+        # sibling when the other probe fails.
+        self.send("bank")
+        bank = self.due()[-1]
+        with self.fail_probe(due[1]):
+            retry = self.git_pass(bank)
+        self.assertEqual(retry["written"], [bank["id"]])
+        self.assertEqual(retry["unwritten"], [])
+        self.assertEqual(self.carried(), [(bank["request"], bank["id"])])
+        self.assertEqual(self.due(), due)
+
+        recovered = self.git_pass(*due)
+        self.assertEqual(recovered["written"], [env["id"] for env in due])
+        self.assertEqual(recovered["unwritten"], [])
+        self.assertEqual(self.due(), [])
+        self.assertEqual(self.carried(), [(env["request"], env["id"]) for env in [bank, *due]])
+
+    def test_recovery_commits_complete_destinations_before_pull(self):
+        self.send("reef")
+        self.send("bank")
+        reef, bank = self.due()
+        mailfolder.write(self.mail, [reef, bank])
+        self.send("reef", "compass")
+        due = self.due()
+        with patch.object(gitmail, "Git", autospec=True) as git:
+            result = carry._pass(self.store, self.mail, use_git=True)
+        git.return_value.assert_has_calls([call.commit([mailfolder.path(bank)]), call.pull()])
+        # The new file was missing before pull, but can be confirmed after writing.
+        git.return_value.commit.assert_called_with([mailfolder.path(env) for env in due])
+        git.return_value.push.assert_called_once_with()
+        self.assertEqual(result["written"], [env["id"] for env in due])
+        self.assertEqual(result["unwritten"], [])
+        self.assertEqual(self.due(), [])
 
     def test_plain_folder_needs_no_git_confirmation(self):
         self.send("reef")

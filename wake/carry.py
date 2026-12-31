@@ -5,8 +5,9 @@ The order of a pass is what makes it safe to fail anywhere:
 1. Take the pass lock, so two passes on one root never run over each other.
 2. Under the state lock: apply due hand-overs and work out which envelopes
    must be written. Nothing is marked.
-3. Git mode: commit the due envelopes that an earlier failed pass left in the
-   working copy (a staged file would stop a merge), then pull.
+3. Git mode: commit files left by an earlier pass only for destinations
+   whose due envelopes are all present, then pull. A staged file would
+   stop a merge.
 4. Read this node's entries. No lock is held: a mounted share can hang.
 5. Write the envelopes that are due. A name that is already there counts. A
    destination directory that cannot be written into is skipped and reported;
@@ -99,6 +100,13 @@ def _pass_lock(root, stop):
         time.sleep(serve.SLICE)
 
 
+def _confirmed(mail_dir, envelopes):
+    """Return envelopes safe to commit and the nodes with any unconfirmed file."""
+    deferred = {env["to_node"] for env in envelopes
+                if not mailfolder.present(mail_dir, env)}
+    return [env for env in envelopes if env["to_node"] not in deferred], deferred
+
+
 def _pass(store, mail_dir, use_git):
     if not os.path.isdir(mail_dir):
         raise MailError("mail folder %s is not an existing directory" % mail_dir)
@@ -111,16 +119,15 @@ def _pass(store, mail_dir, use_git):
     git = gitmail.Git(mail_dir, node, store.root) if use_git else None
     if git:
         git.check()
-        git.commit([mailfolder.path(env) for env in due if mailfolder.present(mail_dir, env)])
+        # New files can be absent here. Only report failures after writing.
+        recovered, _ = _confirmed(mail_dir, due)
+        git.commit([mailfolder.path(env) for env in recovered])
         git.pull()
     entries = mailfolder.read(mail_dir, node, settled)
     written, unwritten = mailfolder.write(mail_dir, due)
     if git:
-        # As in mailfolder.write, defer the whole destination if one file cannot be confirmed.
-        for env in written:
-            if not mailfolder.present(mail_dir, env):
-                unwritten[env["to_node"]] = "unwritable"
-        written = [env for env in written if env["to_node"] not in unwritten]
+        written, deferred = _confirmed(mail_dir, written)
+        unwritten.update({node: "unwritable" for node in deferred})
         paths = [mailfolder.path(env) for env in written]
         git.commit(paths)
         git.push()
