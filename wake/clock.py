@@ -68,6 +68,11 @@ def order_key(moment):
 def whole_seconds(start, end):
     """Round the interval down to whole seconds, including sub-microsecond digits."""
     delta = end - start
+    # Datetime subtraction ignores offset changes when tzinfo is shared.
+    if start.tzinfo is end.tzinfo and start.tzinfo is not None:
+        start_offset, end_offset = start.utcoffset(), end.utcoffset()
+        if start_offset != end_offset:
+            delta += start_offset - end_offset
     seconds = delta // timedelta(seconds=1)
     # Only an exact second at datetime precision can lose a second to the tail.
     if delta.microseconds == 0 and order_key(end)[1] < order_key(start)[1]:
