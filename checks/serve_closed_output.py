@@ -1,4 +1,6 @@
 """Check serve and carry exit statuses when a pipe stops accepting reports."""
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -9,24 +11,68 @@ import unittest
 
 
 REPO = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from checks.offline_deadline_sequences import BrokenOutput
+from wake import cli
 
 
 class ServeClosedOutput(unittest.TestCase):
-    def test_one_shot_carry_closed_reader(self):
-        program = Path(__file__).resolve().parents[1] / "bin" / "bianor-wake"
+    def test_one_shot_carry_broken_output_without_fileno(self):
         with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as mail:
-            cli = [sys.executable, "-B", str(program), "--root", root]
-            subprocess.run(cli + ["node", "alpha"], capture_output=True, check=True, timeout=10)
+            args = ["--root", root]
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(args + ["node", "alpha"]), 0)
+            err = io.StringIO()
+            out = io.TextIOWrapper(BrokenOutput(), encoding="utf-8")
+            with redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(cli.main(args + ["carry", "--mail", mail]), 1)
+            self.assertEqual(err.getvalue(), "")
+
+    def test_one_shot_carry_closed_reader(self):
+        self.check_one_shot([str(REPO / "bin" / "bianor-wake")])
+
+    def test_one_shot_carry_buffered_stdout_without_fileno(self):
+        self.check_one_shot(["-c", """
+import io, os, sys
+from wake.cli import main
+
+class Forward(io.RawIOBase):
+    def writable(self):
+        return True
+
+    def write(self, data):
+        return os.write(1, data)
+
+sys.stdout = io.TextIOWrapper(io.BufferedWriter(Forward()), encoding="utf8")
+sys.exit(main())
+"""])
+
+    def test_one_shot_carry_replaced_stdout(self):
+        self.check_one_shot(["-c", """
+import sys
+from wake.cli import main
+sys.stdout = open(1, "w", encoding="utf8", closefd=False)
+sys.exit(main())
+"""])
+
+    def check_one_shot(self, launcher):
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as mail:
+            cli = [sys.executable, "-B", *launcher, "--root", root]
+            subprocess.run(cli + ["node", "alpha"], cwd=REPO, capture_output=True, check=True, timeout=10)
             carry = cli + ["carry", "--mail", mail]
             reader, writer = os.pipe()
             os.close(reader)
             with os.fdopen(writer, "wb") as pipe:
-                result = subprocess.run(carry, stdout=pipe, stderr=subprocess.PIPE, timeout=10)
+                result = subprocess.run(carry, cwd=REPO, stdout=pipe, stderr=subprocess.PIPE, timeout=10)
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertEqual(result.stderr, b"")
 
-            retry = subprocess.run(carry, capture_output=True, timeout=10)
+            retry = subprocess.run(carry, cwd=REPO, capture_output=True, timeout=10)
             self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertEqual(retry.stdout.count(b"\n"), 1)
+            self.assertTrue(retry.stdout.endswith(b"\n"))
             self.assertEqual(json.loads(retry.stdout), {
                 "ok": True, "written": [], "taken": [], "refused": [], "unwritten": []
             })

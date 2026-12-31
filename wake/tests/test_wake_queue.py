@@ -1,5 +1,6 @@
 """wake-real §2, common adapter and codex-queue decisions. No real agent."""
 
+import io
 import json
 import os
 from pathlib import Path
@@ -99,7 +100,12 @@ class Queue(WakeCase):
                 self.assertFalse(any("--message" in a for a in calls), calls)
 
     def test_validation_stderr_encoding(self):
-        self.options["env"]["PYTHONIOENCODING"] = "utf-16-le"
+        for encoding in ("utf-16-le", "utf-16"):
+            with self.subTest(encoding=encoding):
+                self.check_stderr_encoding(encoding)
+
+    def check_stderr_encoding(self, encoding):
+        self.options["env"]["PYTHONIOENCODING"] = encoding
         path = self.options["env"]["PATH"]
         self.assertEqual(shutil.which("codex", path=path), str(self.program))
         for code, args, reason in [(1, ["--thread", "demo"], "nothing to queue (empty request)"),
@@ -109,9 +115,25 @@ class Queue(WakeCase):
                                    timeout=10, **self.options)
                 self.assertFalse((self.home / "calls").exists())
                 self.assertEqual(p.returncode, code, p.stderr)
-                diagnostic = p.stderr.decode("utf-16-le")
+                # A stream reader requires the UTF-16 BOM even on native-endian input.
+                with io.TextIOWrapper(io.BytesIO(p.stderr), encoding=encoding) as reader:
+                    diagnostic = reader.read()
                 self.assertTrue(diagnostic.startswith("codex-queue: "), diagnostic)
                 self.assertIn(reason, diagnostic)
+
+    def test_validation_utf16_stderr_closed_pipe(self):
+        self.options["env"]["PYTHONIOENCODING"] = "utf-16"
+        path = self.options["env"]["PATH"]
+        self.assertEqual(shutil.which("codex", path=path), str(self.program))
+        for code, args in [(1, ["--thread", "demo"]), (2, [])]:
+            with self.subTest(args=args):
+                reader, writer = os.pipe()
+                with os.fdopen(writer, "wb") as stream:
+                    os.close(reader)  # Ensure the first diagnostic write fails.
+                    p = subprocess.run([QUEUE, *args], input=b" ", stderr=stream,
+                                       timeout=10, **self.options)
+                self.assertEqual(p.returncode, code)
+                self.assertFalse((self.home / "calls").exists())
 
     def test_validation_stderr_append(self):
         self.options["env"]["PYTHONIOENCODING"] = "utf-16"
