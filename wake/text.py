@@ -77,23 +77,23 @@ def clean(text, keep_newline=False):
                    if unicodedata.category(ch) != "Cc" and ch not in LINE_SEPARATORS)
 
 
-# Adapters drop controls other than LF. Escape every Cc allowed in a path
+# Adapters drop controls other than LF. Escape every Cc allowed in an argument
 # (all except NUL), along with the command delimiter and Unicode line separators.
 # UTF-8 cannot encode the surrogate escapes Python uses for raw filesystem bytes.
-_PATH_ESCAPES = re.compile(r"[`\x01-\x1f\x7f-\x9f\udc80-\udcff" + LINE_SEPARATORS + r"]+")
+_ARG_ESCAPES = re.compile(r"[`\x01-\x1f\x7f-\x9f\udc80-\udcff" + LINE_SEPARATORS + r"]+")
 
 
-def _quote_path(path):
-    """Quote a path for sh so it stays on one line and survives adapter cleanup."""
-    if not _PATH_ESCAPES.search(path):
-        return shlex.quote(path)
-    parts = _PATH_ESCAPES.split(path)
+def _quote_arg(arg):
+    """Quote one argument for sh so it stays on one line and survives adapter cleanup."""
+    if not _ARG_ESCAPES.search(arg):
+        return shlex.quote(arg)
+    parts = _ARG_ESCAPES.split(arg)
     # Only generated escapes enter the format string. Other text stays in %s arguments.
     # POSIX printf accepts octal byte escapes in its format string.
     escapes = {10: r"\n", 13: r"\r"}
     runs = [
         "".join(escapes.get(byte, f"\\{byte:03o}") for byte in os.fsencode(run))
-        for run in _PATH_ESCAPES.findall(path)
+        for run in _ARG_ESCAPES.findall(arg)
     ]
     fmt = "%s".join(["", *runs, ""])
     return f'"$(printf \'{fmt}\' {shlex.join(parts)})"'
@@ -104,9 +104,9 @@ def _command_parts(program, root):
     if program.endswith("\n") or root.endswith("\n"):
         # Command substitution strips trailing LFs. Protect both paths with
         # a sentinel, then remove it inside a subshell local to the command.
-        paths = f"{_quote_path(program + '_')} {_quote_path(root + '_')}"
+        paths = f"{_quote_arg(program + '_')} {_quote_arg(root + '_')}"
         return f'(set -- {paths}; "${{1%_}}" --root "${{2%_}}"', ")"
-    return f"{_quote_path(program)} --root {_quote_path(root)}", ""
+    return f"{_quote_arg(program)} --root {_quote_arg(root)}", ""
 
 
 def render_notice(env):
@@ -151,7 +151,7 @@ def render(req, bot, now, program, root):
     body = clean(body, keep_newline=True)
     if not body.endswith("\n"):
         body += "\n"
-    rid = shlex.quote(str(req["id"]))
+    rid = _quote_arg(str(req["id"]))
     prefix, suffix = _command_parts(program, root)
     last = (
         f"To take this request run `{prefix} ack {rid} --bot {bot}{suffix}`; to refuse it run "
