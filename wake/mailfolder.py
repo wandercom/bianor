@@ -6,6 +6,7 @@ the directories of other nodes. Nothing here changes, renames or removes an
 envelope. All paths are opened relative to an open directory, so a link that
 is swapped in between a check and its use is not followed.
 """
+from contextlib import contextmanager
 import errno
 import os
 import secrets
@@ -200,29 +201,51 @@ def _once(fd, final, data):
     except FileNotFoundError:
         pass
     tmp = ".%s.%s" % (final, secrets.token_hex(4))
-    _create(fd, tmp, data)
-    try:
-        os.link(tmp, final, src_dir_fd=fd, dst_dir_fd=fd)
-    except FileExistsError:
-        pass
-    except OSError as exc:
-        if exc.errno not in _NO_HARD_LINKS:
-            raise
+    with _temporary(fd, tmp, data):
         try:
-            _create(fd, final, data)
+            os.link(tmp, final, src_dir_fd=fd, dst_dir_fd=fd)
         except FileExistsError:
             pass
-    finally:
-        os.unlink(tmp, dir_fd=fd)  # the writer's own second name, not an envelope
+        except OSError as exc:
+            if exc.errno not in _NO_HARD_LINKS:
+                raise
+            try:
+                with _new_file(fd, final) as handle:
+                    _write(handle, data)
+            except FileExistsError:
+                pass
     try:
         os.fsync(fd)
     except OSError:
         pass  # not every share can sync a directory; the file itself is synced
 
 
-def _create(fd, name, data):
+@contextmanager
+def _temporary(fd, name, data):
+    with _new_file(fd, name) as handle:
+        opened = os.fstat(handle)
+        try:
+            _write(handle, data)
+            yield
+        finally:
+            # Keep the inode open through cleanup so it cannot be reused.
+            # A same-user writer can still swap the name between lstat and unlink.
+            current = os.lstat(name, dir_fd=fd)
+            if os.path.samestat(opened, current):
+                os.unlink(name, dir_fd=fd)
+
+
+@contextmanager
+def _new_file(fd, name):
     handle = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=fd)
-    with os.fdopen(handle, "wb") as out:
+    try:
+        yield handle
+    finally:
+        os.close(handle)
+
+
+def _write(handle, data):
+    with os.fdopen(handle, "wb", closefd=False) as out:
         out.write(data)
         out.flush()
         os.fsync(out.fileno())
