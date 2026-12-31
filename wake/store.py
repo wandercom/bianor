@@ -119,6 +119,9 @@ class Store:
             raise StoreError("cannot read %s: %s" % (self._state, exc))
         if not _has_state_shape(data):
             raise StoreError("%s is not a bianor-wake state file" % self._state)
+        name = data.get("node")
+        if name is not None and not is_node(name):
+            raise StoreError("%s has an invalid node name" % self._state)
         return data
 
     def _save(self, data):
