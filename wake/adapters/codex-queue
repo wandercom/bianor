@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Hand the request on stdin to a running Codex session with ``codex queue``.
 
-    codex-queue --thread ID
+    codex-queue --thread ID [--notice]
+
+With --notice, ignore stdin and send a one-line notice with a command to read the request.
 
 ID is a session UUID or exact session name, passed through unchanged. The
 installed Codex "has" the queue when ``codex queue --help`` exits 0; that one
@@ -346,13 +348,23 @@ def run(argv, deadline):
 def main():
     parser = Args(prog="codex-queue", allow_abbrev=False)
     parser.add_argument("--thread", required=True)
+    parser.add_argument("--notice", action="store_true", help="send only a request notice")
     opts = parser.parse_args()
     if not opts.thread:
         parser.error("--thread must not be empty")
     try:
-        raw = sys.stdin.buffer.read().decode("utf-8")
+        if opts.notice:
+            from pathlib import Path
+            sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+            from wake.text import render_notice
+            raw = render_notice(os.environ)
+        else:
+            raw = sys.stdin.buffer.read().decode("utf-8")
     except UnicodeDecodeError:
         diagnose("stdin is not UTF-8")
+        return 1
+    except ValueError as exc:
+        diagnose(str(exc))
         return 1
     text = "".join(c for c in raw if c == "\n" or unicodedata.category(c) != "Cc").rstrip("\n")
     if not text.strip():

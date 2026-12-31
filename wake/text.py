@@ -1,4 +1,4 @@
-"""Names, text cleaning and the block a model reads."""
+"""Names, text cleaning, request blocks and adapter notices."""
 import os
 import re
 import shlex
@@ -98,6 +98,34 @@ def _quote_path(path):
     return f'"$(printf \'{fmt}\' {shlex.join(parts)})"'
 
 
+def _command_parts(program, root):
+    """Shell text before and after a status or reply command and its arguments."""
+    if program.endswith("\n") or root.endswith("\n"):
+        # Command substitution strips trailing LFs. Protect both paths with
+        # a sentinel, then remove it inside a subshell local to the command.
+        paths = f"{_quote_path(program + '_')} {_quote_path(root + '_')}"
+        return f'(set -- {paths}; "${{1%_}}" --root "${{2%_}}"', ")"
+    return f"{_quote_path(program)} --root {_quote_path(root)}", ""
+
+
+def render_notice(env):
+    """Build a single line from the runner's local ID and paths, without the block."""
+    rid = env.get("BIANOR_WAKE_REQUEST", "")
+    if not re.fullmatch(r"r-[0-9a-f]{10}", rid):  # wake.lifecycle.fresh_id
+        raise ValueError("missing or invalid BIANOR_WAKE_REQUEST")
+    program = env.get("BIANOR_WAKE_BIN")
+    root = env.get("BIANOR_WAKE_ROOT")
+    if not program or not root:
+        raise ValueError("BIANOR_WAKE_BIN and BIANOR_WAKE_ROOT are required")
+    prefix, suffix = _command_parts(program, root)
+    return (
+        f"{HEADER} Request {rid} is waiting. Read it with `{prefix} status {rid}{suffix}`. "
+        "Check request.to and request.state. Reply only if this session's bot still "
+        "holds the open request. Use --bot with this session's own registered bot "
+        "name for ack, decline or done."
+    )
+
+
 def render(req, bot, now, program, root):
     """The text a woken bot receives for ``req``, addressed to ``bot``.
 
@@ -120,15 +148,7 @@ def render(req, bot, now, program, root):
     if not body.endswith("\n"):
         body += "\n"
     rid = req["id"]
-    suffix = ""
-    if program.endswith("\n") or root.endswith("\n"):
-        # Command substitution strips trailing LFs. Protect both paths with
-        # a sentinel, then remove it inside a subshell local to each reply.
-        paths = f"{_quote_path(program + '_')} {_quote_path(root + '_')}"
-        prefix = f'(set -- {paths}; "${{1%_}}" --root "${{2%_}}"'
-        suffix = ")"
-    else:
-        prefix = f"{_quote_path(program)} --root {_quote_path(root)}"
+    prefix, suffix = _command_parts(program, root)
     last = (
         f"To take this request run `{prefix} ack {rid} --bot {bot}{suffix}`; to refuse it run "
         f"`{prefix} decline {rid} --bot {bot} --reason TEXT{suffix}`; when finished run "
