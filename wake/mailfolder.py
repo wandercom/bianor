@@ -16,7 +16,9 @@ from . import envelope
 from .errors import MailError
 
 _DIR = os.O_RDONLY | os.O_DIRECTORY
-_NO_HARD_LINKS = (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS)
+_UNSUPPORTED = (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS)
+_NO_HARD_LINKS = _UNSUPPORTED + (errno.EPERM,)
+_DEFERRED_UNLINK_ERRORS = _UNSUPPORTED + (errno.EBUSY, errno.EACCES, errno.EPERM)
 
 
 def path(env):
@@ -235,7 +237,7 @@ def _try_link(fd, tmp, final, opened):
 
 
 def _publish_by_link(fd, final, data):
-    """Return (published, unlink_error) so a busy or protected file cannot block fallback."""
+    """Return (published, unlink_error) so fallback can run before reporting cleanup errors."""
     name = ".%s.%s" % (final, secrets.token_hex(4))
     ours = False
     unlink_error = None
@@ -258,8 +260,9 @@ def _publish_by_link(fd, final, data):
                 # A same-user writer can still swap the name between this lstat and unlink.
                 os.unlink(name, dir_fd=fd)
             except OSError as exc:
-                # A busy or protected name need not prevent creation on this share.
-                if exc.errno not in (errno.EBUSY, errno.EACCES, errno.EPERM):
+                # A share may allow exclusive creation even if it refuses
+                # deletion or does not implement it. I/O errors still abort.
+                if exc.errno not in _DEFERRED_UNLINK_ERRORS:
                     raise
                 unlink_error = exc
     return published, unlink_error

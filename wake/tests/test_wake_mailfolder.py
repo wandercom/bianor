@@ -365,6 +365,15 @@ if result != ([], {"east": "unwritable"}):
     def test_fallback_on_share_allowing_creation_but_not_deletion(self):
         self.check_fallback_with_failed_deletion(errno.EPERM, errno.EPERM)
 
+    def test_fallback_on_share_without_link_or_unlink(self):
+        self.check_fallback_with_failed_deletion(errno.ENOSYS, errno.ENOSYS)
+
+    def test_fallback_when_unlink_returns_enotsup(self):
+        self.check_fallback_with_failed_deletion(errno.ENOTSUP, errno.ENOTSUP)
+
+    def test_fallback_when_unlink_returns_eopnotsupp(self):
+        self.check_fallback_with_failed_deletion(errno.ENOTSUP, errno.EOPNOTSUPP)
+
     def test_fallback_with_busy_temporary_file(self):
         self.check_fallback_with_failed_deletion(errno.ENOTSUP, errno.EBUSY)
 
