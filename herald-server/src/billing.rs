@@ -10,7 +10,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use hmac::{Hmac, Mac};
-use serde::Deserialize;
 use serde_json::json;
 use sha2::Sha256;
 
@@ -176,35 +175,14 @@ pub async fn get_billing(
     })))
 }
 
-// =============================================================================
-// POST /account/tier — API-based tier change (for Signet/admin)
-// =============================================================================
-
-#[derive(Deserialize)]
-pub struct TierChangeRequest {
-    pub tier: String,
-}
-
-pub async fn set_tier(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<impl IntoResponse, HeraldError> {
-    let key = auth::extract_bearer_from_headers(&headers)?;
-    let mut conn = state.redis.clone();
-    let account = auth::lookup_account(&mut conn, &key).await?;
-
-    let req: TierChangeRequest = serde_json::from_slice(&body)
-        .map_err(|e| HeraldError::BadRequest(format!("invalid request: {e}")))?;
-
-    let new_tier = parse_tier(&req.tier)?;
-    upgrade_tier(&mut conn, &account.customer_id, new_tier).await?;
-
-    Ok(Json(json!({
-        "customer_id": account.customer_id,
-        "tier": req.tier,
-        "updated": true,
-    })))
+/// Reserve POST /account/tier so it can never fall through to webhook ingestion.
+pub async fn set_tier() -> impl IntoResponse {
+    // HeraldError has no Forbidden variant. Keep its invalid_request envelope
+    // and let the outer Axum status override the default 400.
+    (
+        StatusCode::FORBIDDEN,
+        HeraldError::BadRequest("tier changes require a signed payment".into()),
+    )
 }
 
 // =============================================================================
