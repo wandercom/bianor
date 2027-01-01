@@ -18,24 +18,27 @@ use redis::aio::MultiplexedConnection;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
-use crate::config::{Config, Tier};
+use crate::billing::TierChangeRequest;
+use crate::config::Config;
 use crate::error::HeraldError;
 use crate::state::AppState;
 
 /// What a relay operator can run on the relay itself.
 enum Command<'a> {
-    SetTier { customer_id: &'a str, tier: Tier },
+    SetTier(TierChangeRequest<'a>),
     PaidAccounts,
 }
 
 fn parse_command(args: &[String]) -> Result<Option<Command<'_>>, &'static str> {
     match args {
         [] => Ok(None),
-        [command, customer_id, tier] if command == "set-tier" => Ok(Some(Command::SetTier {
-            customer_id,
-            tier: billing::parse_tier(tier)
-                .map_err(|_| "expected tier free, standard, pro or enterprise")?,
-        })),
+        [command, customer_id, tier] if command == "set-tier" => {
+            Ok(Some(Command::SetTier(TierChangeRequest {
+                customer_id,
+                tier: billing::parse_tier(tier)
+                    .map_err(|_| "expected tier free, standard, pro or enterprise")?,
+            })))
+        }
         [command] if command == "paid-accounts" => Ok(Some(Command::PaidAccounts)),
         _ => Err("usage: herald-server [set-tier CUSTOMER_ID TIER | paid-accounts]"),
     }
@@ -85,8 +88,8 @@ async fn execute(
         let url = std::env::var("HERALD_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1/".into());
         let mut redis = connect(&url).await?;
         match command {
-            Command::SetTier { customer_id, tier } => {
-                billing::upgrade_tier(&mut redis, customer_id, tier)
+            Command::SetTier(change) => {
+                billing::upgrade_tier(&mut redis, change.customer_id, change.tier)
                     .await
                     .map_err(|err| match err {
                         HeraldError::NotFound(_) => "unknown account",

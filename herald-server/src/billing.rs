@@ -56,6 +56,12 @@ fn tier_price_label(tier: &str) -> &'static str {
 // Tier changes from signed Stripe events and the local set-tier command
 // =============================================================================
 
+/// Validated arguments for the relay operator's local command.
+pub struct TierChangeRequest<'a> {
+    pub customer_id: &'a str,
+    pub tier: Tier,
+}
+
 fn tier_name(tier: Tier) -> &'static str {
     match tier {
         Tier::Free => "free",
