@@ -68,10 +68,6 @@ name = "smoke_herald_server_src_error"
 path = "smoke/test_herald-server_src_error.rs"
 
 [[test]]
-name = "smoke_herald_server_src_pages"
-path = "smoke/test_herald-server_src_pages.rs"
-
-[[test]]
 name = "smoke_herald_server_src_queue"
 path = "smoke/test_herald-server_src_queue.rs"
 

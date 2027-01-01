@@ -1,8 +1,10 @@
 //! Stripe billing integration for Herald tiers.
 //!
 //! Stripe handles: receipts, failed payment emails, dunning, retries.
-//! Herald handles: tier upgrade on checkout.session.completed,
+//! Herald handles: tier upgrade once a checkout session is paid,
 //! tier downgrade on customer.subscription.deleted.
+//! Relay operators can also run `herald-server set-tier CUSTOMER_ID TIER`.
+//! `POST /account/tier` is reserved and always responds with HTTP 403.
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -10,6 +12,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use hmac::{Hmac, Mac};
+use redis::AsyncCommands;
 use serde_json::json;
 use sha2::Sha256;
 
@@ -63,12 +66,7 @@ pub async fn upgrade_tier(
         Tier::Enterprise => "enterprise",
     };
 
-    // Update tier key
-    let _: () = redis::cmd("SET")
-        .arg(format!("tier:{customer_id}"))
-        .arg(tier_str)
-        .query_async(conn)
-        .await?;
+    let mut records = vec![(format!("tier:{customer_id}"), tier_str.to_string())];
 
     // Also update account JSON if api key exists
     let api_key: Option<String> = redis::cmd("GET")
@@ -77,16 +75,21 @@ pub async fn upgrade_tier(
         .await?;
 
     if let Some(key) = api_key {
-        let account_json = serde_json::json!({
-            "customer_id": customer_id,
-            "tier": tier_str,
-        });
-        let _: () = redis::cmd("SET")
-            .arg(format!("apikey:{key}"))
-            .arg(account_json.to_string())
-            .query_async(conn)
-            .await?;
+        let account_key = format!("apikey:{key}");
+        let stored: Option<String> = conn.get(&account_key).await?;
+        // Keep created_at and every other field of the account.
+        let mut account = match stored {
+            Some(json) => serde_json::from_str(&json)
+                .map_err(|_| HeraldError::Internal("invalid account record".into()))?,
+            None => json!({}),
+        };
+        account["customer_id"] = customer_id.into();
+        account["tier"] = tier_str.into();
+        records.push((account_key, account.to_string()));
     }
+
+    // One write, so that the two records can't disagree.
+    let _: () = conn.mset(&records).await?;
 
     tracing::info!(
         customer_id = %customer_id,
@@ -97,7 +100,8 @@ pub async fn upgrade_tier(
     Ok(())
 }
 
-fn parse_tier(s: &str) -> Result<Tier, HeraldError> {
+/// Parse the tier names shared by checkout metadata and the local command.
+pub fn parse_tier(s: &str) -> Result<Tier, HeraldError> {
     match s {
         "free" => Ok(Tier::Free),
         "standard" => Ok(Tier::Standard),
@@ -181,7 +185,7 @@ pub async fn set_tier() -> impl IntoResponse {
     // and let the outer Axum status override the default 400.
     (
         StatusCode::FORBIDDEN,
-        HeraldError::BadRequest("tier changes require a signed payment".into()),
+        HeraldError::BadRequest("tier changes require a signed payment or a local relay command".into()),
     )
 }
 
@@ -204,18 +208,34 @@ pub async fn stripe_webhook(
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| HeraldError::Unauthorized("missing stripe-signature".into()))?;
 
-    verify_stripe_signature(&body, sig_header, webhook_secret)?;
+    verify_stripe_signature(&body, sig_header, webhook_secret, chrono::Utc::now().timestamp())?;
 
     // Parse event
     let event: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|e| HeraldError::BadRequest(format!("invalid event JSON: {e}")))?;
 
     let event_type = event["type"].as_str().unwrap_or("");
+    let event_id = event["id"]
+        .as_str()
+        .ok_or_else(|| HeraldError::BadRequest("missing event id".into()))?;
     let mut conn = state.redis.clone();
 
+    // Each event counts once. Stripe redelivers for days, and a late copy must
+    // not undo what came after it. A failed event is not recorded, so its retry works.
+    let handled_key = format!("stripe_event:{event_id}");
+    if conn.exists(&handled_key).await? {
+        return Ok(StatusCode::OK);
+    }
+
     match event_type {
-        "checkout.session.completed" => {
+        // A delayed payment method completes the session unpaid, and a second
+        // event follows once the money has arrived.
+        "checkout.session.completed" | "checkout.session.async_payment_succeeded" => {
             let session = &event["data"]["object"];
+            if session["payment_status"].as_str() != Some("paid") {
+                tracing::info!("checkout not paid yet, tier unchanged");
+                return Ok(StatusCode::OK);
+            }
             let customer_id = session["client_reference_id"]
                 .as_str()
                 .ok_or_else(|| HeraldError::BadRequest("missing client_reference_id".into()))?;
@@ -241,6 +261,7 @@ pub async fn stripe_webhook(
         }
     }
 
+    let _: () = conn.set_ex(&handled_key, 1, HANDLED_EVENT_SECS).await?;
     Ok(StatusCode::OK)
 }
 
@@ -265,6 +286,9 @@ async fn create_checkout_session(
         ("line_items[0][quantity]", "1"),
         ("metadata[herald_tier]", tier),
         ("metadata[herald_customer_id]", customer_id),
+        // Stripe keeps session and subscription metadata apart. The cancellation
+        // event carries only the subscription's.
+        ("subscription_data[metadata][herald_customer_id]", customer_id),
         ("success_url", &format!("{base_url}/docs?upgraded={tier}")),
         ("cancel_url", &format!("{base_url}/docs")),
     ];
@@ -291,11 +315,19 @@ async fn create_checkout_session(
         })
 }
 
+/// How long a handled event is remembered: 30 days, as long as Stripe keeps one.
+const HANDLED_EVENT_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// Stripe signs every delivery, retries included, with the time it was sent.
+/// This is the tolerance of Stripe's own libraries.
+const SIGNATURE_TOLERANCE_SECS: u64 = 300;
+
 /// Verify Stripe webhook signature (v1 scheme).
 fn verify_stripe_signature(
     payload: &[u8],
     sig_header: &str,
     secret: &str,
+    now: i64,
 ) -> Result<(), HeraldError> {
     // Parse sig header: t=timestamp,v1=signature
     let mut timestamp = None;
@@ -325,9 +357,43 @@ fn verify_stripe_signature(
     let expected = hex::encode(mac.finalize().into_bytes());
 
     // Check if any v1 signature matches
-    if signatures.iter().any(|s| *s == expected) {
-        Ok(())
-    } else {
-        Err(HeraldError::Unauthorized("stripe signature mismatch".into()))
+    if !signatures.iter().any(|s| *s == expected) {
+        return Err(HeraldError::Unauthorized("stripe signature mismatch".into()));
+    }
+    match ts.parse::<i64>() {
+        Ok(sent) if now.abs_diff(sent) <= SIGNATURE_TOLERANCE_SECS => Ok(()),
+        _ => Err(HeraldError::Unauthorized("stripe signature too old".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tier_endpoint_always_refuses() {
+        let response = set_tier().await.into_response();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body.to_string().contains("signed payment"), "{body}");
+    }
+
+    #[test]
+    fn a_signature_is_good_only_near_its_own_time() {
+        let sign = |ts: &str| {
+            let mut mac = Hmac::<Sha256>::new_from_slice(b"fixture").unwrap();
+            mac.update(format!("{ts}.{{}}").as_bytes());
+            format!("t={ts},v1={}", hex::encode(mac.finalize().into_bytes()))
+        };
+        let check = |header: &str, now| verify_stripe_signature(b"{}", header, "fixture", now);
+        for now in [700, 1000, 1300] {
+            assert!(check(&sign("1000"), now).is_ok(), "{now}");
+        }
+        for now in [699, 1301] {
+            assert!(check(&sign("1000"), now).is_err(), "{now}");
+        }
+        assert!(check(&sign("soon"), 1000).is_err());
+        assert!(check(&sign("1000").replace("t=1000", "t=1001"), 1000).is_err());
     }
 }

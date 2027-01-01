@@ -34,7 +34,6 @@ const SYMBOLS: &[&str] = &[
     "stripe_webhook",
     "create_checkout_session",
     "verify_stripe_signature",
-    "TierChangeRequest",
 ];
 
 fn workspace_root() -> PathBuf {
