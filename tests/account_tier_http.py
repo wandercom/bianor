@@ -3,7 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import itertools
 import json
 from pathlib import Path
@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 from urllib.error import HTTPError
+from urllib.parse import parse_qsl, urlsplit
 from urllib.request import Request, urlopen
 
 from redis_reconnect_http import eventual, free_port, stop
@@ -22,18 +23,43 @@ SECRET = "fixture-signing-secret"
 
 
 class Stripe(BaseHTTPRequestHandler):
-    """The one lookup that the relay makes: the checkout that began a subscription."""
-    customers = {}
+    """What Stripe knows: checkouts, and the present state of each subscription."""
+    checkouts, status = [], {}
+    up, delay = True, 0
+
+    @classmethod
+    def buy(cls, customer, sub, tier="pro", payment="paid", status="active"):
+        session = {"id": "cs_" + sub, "client_reference_id": customer, "subscription": sub,
+                   "metadata": {"herald_tier": tier}, "payment_status": payment}
+        cls.checkouts.append(session)
+        cls.status[sub] = status
+        return session
 
     def do_GET(self):
-        customer = self.customers.get(self.path)
-        found = [{"client_reference_id": customer}] if customer else []
-        self.send_response(200 if self.customers else 500)
+        url = urlsplit(self.path)
+        query = dict(parse_qsl(url.query))
+        if url.path == "/v1/checkout/sessions":
+            found = [c for c in self.checkouts
+                     if query.get("subscription") in (None, c["subscription"])]
+            if "starting_after" in query:
+                found = found[[c["id"] for c in found].index(query["starting_after"]) + 1:]
+            answer = {"data": found[:50], "has_more": len(found) > 50}
+        else:
+            answer = {"status": self.status.get(url.path.rpartition("/")[2])}
+        time.sleep(self.delay)
+        self.send_response(200 if self.up else 500)
         self.end_headers()
-        self.wfile.write(json.dumps({"data": found}).encode())
+        try:
+            self.wfile.write(json.dumps(answer).encode())
+        except BrokenPipeError:
+            pass
 
     def log_message(self, *args):
         pass
+
+
+class StripeServer(ThreadingHTTPServer):
+    request_queue_size = 128  # the default of 5 drops connections, each retried after a second
 
 
 def exercise(binary):
@@ -45,7 +71,7 @@ def exercise(binary):
     def request(path, data=None, **headers):
         headers = {k.replace("_", "-"): v for k, v in headers.items() if v}
         try:
-            response = urlopen(Request(base + path, data, headers), timeout=4)
+            response = urlopen(Request(base + path, data, headers), timeout=20)
         except HTTPError as exc:
             response = exc
         with response:
@@ -59,6 +85,10 @@ def exercise(binary):
         return subprocess.run(["redis-cli", "-p", str(redis_port), "--raw", "GET", name],
                               check=True, capture_output=True, text=True).stdout.rstrip("\n")
 
+    def redis_keys():
+        return set(subprocess.run(["redis-cli", "-p", str(redis_port), "--raw", "KEYS", "*"],
+                                  check=True, capture_output=True, text=True).stdout.splitlines())
+
     def redis_cli(*args):
         subprocess.run(["redis-cli", "-e", "-p", str(redis_port), *args],
                        check=True, capture_output=True)
@@ -69,16 +99,11 @@ def exercise(binary):
         mac = hmac.new(SECRET.encode(), b"%d." % sent + body, hashlib.sha256).hexdigest()
         return request("/stripe/webhook", body, stripe_signature=f"t={sent},v1={mac}")[0]
 
-    def checkout(id, customer, created, sub, status="paid", tier="pro",
-                 kind="checkout.session.completed"):
-        return {"id": id, "type": kind, "created": created, "data": {"object": {
-            "client_reference_id": customer, "metadata": {"herald_tier": tier},
-            "payment_status": status, "subscription": sub}}}
+    def paid(session, kind="checkout.session.completed"):
+        return {"type": kind, "data": {"object": session}}
 
-    def ended(id, customer, created, sub):
-        metadata = {"herald_customer_id": customer} if customer else {}
-        return {"id": id, "type": "customer.subscription.deleted", "created": created,
-                "data": {"object": {"id": sub, "metadata": metadata}}}
+    def ended(sub, kind="customer.subscription.deleted"):
+        return {"type": kind, "data": {"object": {"id": sub}}}
 
     def register(customer):
         status, account = request("/register", json.dumps({"customer_id": customer}).encode(),
@@ -88,7 +113,7 @@ def exercise(binary):
 
     with tempfile.TemporaryDirectory(prefix="herald-tier-") as directory:
         redis = server = None
-        stripe = HTTPServer(("127.0.0.1", 0), Stripe)
+        stripe = StripeServer(("127.0.0.1", 0), Stripe)
         threading.Thread(target=stripe.serve_forever, daemon=True).start()
         try:
             redis = subprocess.Popen(
@@ -96,14 +121,15 @@ def exercise(binary):
                  "--dir", directory, "--save", ""],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             eventual(listening, "Redis did not start")
-            server = subprocess.Popen([binary], env={
+            environment = {
                 "HERALD_DEV_MODE": "1",
                 "HERALD_REDIS_URL": f"redis://127.0.0.1:{redis_port}/",
                 "HERALD_LISTEN_ADDR": f"127.0.0.1:{http_port}",
                 "STRIPE_WEBHOOK_SECRET": SECRET,
                 "STRIPE_API_KEY": "fixture",
                 "STRIPE_API_URL": f"http://127.0.0.1:{stripe.server_port}",
-            }, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            }
+            server = subprocess.Popen([binary], env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             eventual(lambda: request("/health")[0] == 200, "Herald did not start")
             key = register("tier-sample")
 
@@ -132,21 +158,20 @@ def exercise(binary):
             }}, body
 
             now = int(time.time())
-            paid = checkout("evt_1", "tier-sample", 1, "sub_1")
-            assert deliver(paid, sent=now - 3600) == 401
+            first = paid(Stripe.buy("tier-sample", "sub_1"))
+            assert deliver(first, sent=now - 3600) == 401
             assert request("/stripe/webhook", b"{}", stripe_signature=f"t={now},v1=00")[0] == 401
             assert request("/stripe/webhook", b"{}")[0] == 401
             for unsettled in ("unpaid", "no_payment_required", None):
-                assert deliver(checkout("evt_0", "tier-sample", 1, "sub_1", unsettled)) == 200
-            for missing in ("id", "created"):
-                assert deliver({k: v for k, v in paid.items() if k != missing}) == 400
-            assert deliver(checkout("evt_0", "tier-sample", 1, None)) == 400
-            assert stored() == before and redis_get("stripe_event:evt_1") == ""
+                assert deliver(paid(dict(first["data"]["object"], payment_status=unsettled))) == 200
+            assert deliver(paid(dict(first["data"]["object"], subscription=None))) == 400
+            assert stored() == before
 
-            # A delivery that stops before or between its writes has no receipt, so the
-            # next one finishes it.
+            # Whatever fails, the event isn't answered as handled and nothing is half done.
             def interrupted(event, held):
-                receipt = "stripe_event:" + event["id"]
+                Stripe.up = False
+                assert deliver(event) == 500
+                Stripe.up = True
                 for stop, resume in ((("CONFIG", "SET", "maxmemory", "1"),
                                       ("CONFIG", "SET", "maxmemory", "0")),
                                      (("ACL", "SETUSER", "default", "-mset"),
@@ -154,63 +179,80 @@ def exercise(binary):
                     redis_cli(*stop)
                     assert deliver(event) == 500, stop
                     redis_cli(*resume)
-                    assert stored() == held and redis_get(receipt) == "", stop
+                    assert stored() == held, stop
 
-            interrupted(paid, before)
-            assert redis_get("stripe_ended:sub_1") == ""
-            paid["type"] = "checkout.session.async_payment_succeeded"
-            assert deliver(paid) == 200
+            interrupted(first, before)
+            assert deliver(dict(first, type="checkout.session.async_payment_succeeded")) == 200
             assert tiers() == ("pro", "pro")
-            interrupted(ended("evt_3", "tier-sample", 3, "sub_1"), stored())
-            assert redis_get("stripe_ended:sub_1") == "1", "the script stopped before its writes"
-            for event, tier in ((ended("evt_2", "tier-sample", 2, "sub_0"), "pro"),
-                                (ended("evt_3", "tier-sample", 3, "sub_1"), "free"),
-                                (paid, "free"),
-                                (checkout("evt_4", "tier-sample", 4, "sub_2"), "pro"),
-                                (ended("evt_3", "tier-sample", 3, "sub_1"), "pro")):
+            assert deliver(ended("sub_unknown")) == 200
+            Stripe.status["sub_1"] = "canceled"
+            interrupted(ended("sub_1"), stored())
+            for event in (ended("sub_1"), first):  # a late copy of the payment changes nothing
                 assert deliver(event) == 200
-                assert tiers() == (tier, tier), event
+                assert tiers() == ("free", "free"), event
+            Stripe.buy("tier-sample", "sub_unpaid", "enterprise", payment="unpaid")
+            for status, tier in (("past_due", "pro"), ("unpaid", "free"), ("active", "pro")):
+                Stripe.status["sub_1"] = status
+                assert deliver(ended("sub_1", "customer.subscription.updated")) == 200
+                assert tiers() == (tier, tier), status
 
             # Any order of delivery, one at a time or all at once with copies, ends the same.
             numbers = itertools.count()
             with ThreadPoolExecutor(12) as pool:
-                for length, expected in ((2, "free"), (3, "enterprise"), (4, "free")):
-                    for order in itertools.permutations(range(length)):
+                for left, expected in (("", "free"), ("x", "pro"), ("xy", "enterprise")):
+                    for order in itertools.permutations(range(4)):
                         for together in (False, True):
                             name = f"order-{next(numbers)}"
+                            Stripe.checkouts.clear()
                             account = register(name), name
-                            events = [checkout(name + "a", name, 1, name + "x"),
-                                      ended(name + "b", name, 2, name + "x"),
-                                      checkout(name + "c", name, 3, name + "y", tier="enterprise"),
-                                      ended(name + "d", name, 4, name + "y")]
+                            events = []
+                            for sub, tier in (("x", "pro"), ("y", "enterprise")):
+                                status = "active" if sub in left else "canceled"
+                                events += [paid(Stripe.buy(name, name + sub, tier, status=status)),
+                                           ended(name + sub)]
                             batch = [events[i] for i in order]
                             answers = pool.map(deliver, batch * 3) if together else map(deliver, batch)
                             assert set(answers) == {200}
                             assert tiers(*account) == (expected, expected), (order, together)
 
-            # Two payments in the same second end the same in either order.
-            for order in itertools.permutations("xy"):
-                name = f"tie-{order[0]}"
-                account = register(name), name
-                for sub in order:
-                    tier = {"x": "pro", "y": "enterprise"}[sub]
-                    assert deliver(checkout(name + sub, name, 1, sub + name, tier=tier)) == 200
-                assert tiers(*account) == ("enterprise", "enterprise"), order
+            # A check that was slow to hear from Stripe doesn't undo a newer one.
+            slow = register("slow"), "slow"
+            event = paid(Stripe.buy("slow", "sub_slow"))
+            assert deliver(event) == 200
+            with ThreadPoolExecutor(1) as pool:
+                Stripe.delay = 0.5
+                answer = pool.submit(deliver, event)
+                eventual(lambda: redis_get("stripe_check:slow") == "2", "no second check")
+                time.sleep(0.1)
+                Stripe.status["sub_slow"], Stripe.delay = "canceled", 0
+                assert deliver(ended("sub_slow")) == 200
+                assert answer.result() == 200
+            assert tiers(*slow) == ("free", "free")
 
             def set_tier(*args):
                 return subprocess.run([binary, "set-tier", *args], capture_output=True, env={
                     "HERALD_REDIS_URL": f"redis://127.0.0.1:{redis_port}/"}).returncode
 
-            # An account that paid before subscriptions were recorded.
+            # An account that paid before subscriptions were recorded, twice.
             old = register("old"), "old"
-            assert set_tier("old", "pro") == 0
-            cancelled = ended("evt_old", None, 1, "sub_old")
-            assert deliver(cancelled) == 500, "the lookup failed, so Stripe must try again"
-            Stripe.customers["/v1/checkout/sessions?subscription=sub_old"] = "old"
-            assert deliver(ended("evt_else", None, 1, "sub_else")) == 200
+            for number in range(60):  # enough checkouts of others to need a second page
+                Stripe.buy("other", f"sub_other_{number}", status="canceled")
+            assert set_tier("old", "enterprise") == 0
+            Stripe.buy("old", "sub_old", "enterprise", status="canceled")
+            Stripe.buy("old", "sub_new", "pro")
+            assert deliver(ended("sub_old")) == 200
             assert tiers(*old) == ("pro", "pro")
-            assert deliver(cancelled) == 200
-            assert tiers(*old) == ("free", "free")
+
+            # The operator's comparison names who has more than they pay for, and only reads.
+            register("gift")
+            assert set_tier("gift", "enterprise") == 0
+            held = redis_keys()
+            lines = subprocess.run([binary, "paid-accounts"], check=True, capture_output=True,
+                                   text=True, env=environment).stdout.splitlines()
+            assert '"gift" has enterprise and pays for free' in lines, lines
+            assert '"old" has pro and pays for pro' in lines, lines
+            assert not any('"slow"' in line for line in lines), lines
+            assert redis_keys() <= held, "a comparison wrote something"
 
             upgraded = stored()
             for args in (("nobody", "pro"), ("tier-sample", "gold"), ("tier-sample",)):

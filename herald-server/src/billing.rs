@@ -1,10 +1,14 @@
 //! Stripe billing integration for Herald tiers.
 //!
 //! Stripe handles: receipts, failed payment emails, dunning, retries.
-//! Herald handles: tier upgrade once a checkout session is paid,
-//! tier downgrade on customer.subscription.deleted.
-//! Relay operators can also run `herald-server set-tier CUSTOMER_ID TIER`.
+//! Herald handles: on a signed event about a paid checkout or a subscription,
+//! it asks Stripe which subscriptions still run and sets the tier to match.
+//! Relay operators can also run `herald-server set-tier CUSTOMER_ID TIER`, and
+//! `herald-server paid-accounts` to compare stored tiers with payments.
 //! `POST /account/tier` is reserved and always responds with HTTP 403.
+
+use std::sync::LazyLock;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -59,13 +63,7 @@ async fn tier_records(
     customer_id: &str,
     new_tier: Tier,
 ) -> Result<Vec<(String, String)>, HeraldError> {
-    let tier_str = match new_tier {
-        Tier::Free => "free",
-        Tier::Standard => "standard",
-        Tier::Pro => "pro",
-        Tier::Enterprise => "enterprise",
-    };
-
+    let tier_str = tier_name(new_tier);
     let mut records = vec![(format!("tier:{customer_id}"), tier_str.to_string())];
 
     // Also update account JSON if api key exists
@@ -103,80 +101,125 @@ pub async fn upgrade_tier(
     Ok(())
 }
 
-/// Decides on one billing event. Events may arrive in any order, in copies and
-/// at the same time. Answers 1 when the tier changed.
+/// Set a customer's tier from what Stripe says about their subscriptions now.
 ///
-/// Redis runs a script alone but doesn't undo it when a command in it fails. So
-/// everything is read and decided first, every write can be repeated with the
-/// same outcome, and the receipt comes last. Without a receipt the event isn't
-/// answered as handled, and its next delivery finishes the work.
-///
-/// An account with no billing record became paid before there were such records.
-/// The end of a subscription lowers its tier.
-///
-/// KEYS: receipt, ended subscription, customer's billing record, tier records.
-/// ARGV: seconds to keep, subscription, created, paid or ended, tier values.
-const APPLY_EVENT: &str = r#"
-if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
-local current = redis.call('HGET', KEYS[3], 'subscription')
-local paid = ARGV[4] == 'paid'
-local applies
-if paid then
-  local age = tonumber(ARGV[3]) - tonumber(redis.call('HGET', KEYS[3], 'created') or 0)
-  applies = redis.call('EXISTS', KEYS[2]) == 0
-    and (age > 0 or age == 0 and ARGV[2] >= (current or ''))
-else
-  applies = not current or current == ARGV[2]
-  redis.call('SET', KEYS[2], 1, 'EX', ARGV[1])
-end
-if applies then
-  if paid then redis.call('HSET', KEYS[3], 'subscription', ARGV[2], 'created', ARGV[3]) end
-  local records = {}
-  for i = 4, #KEYS do
-    records[#records + 1] = KEYS[i]
-    records[#records + 1] = ARGV[i + 1]
-  end
-  redis.call('MSET', unpack(records))
-end
-redis.call('SET', KEYS[1], 1, 'EX', ARGV[1])
-return applies and 1 or 0
-"#;
-
-/// Apply a signed billing event: `Some(tier)` for a settled payment, `None` for
-/// the end of a subscription.
-async fn apply_event(
-    conn: &mut redis::aio::ConnectionManager,
-    event: &serde_json::Value,
+/// An event only says that something changed. Its order, its copies and its age
+/// don't matter, because the answer never comes from the event itself. When
+/// anything here fails, the event isn't answered as handled, and its next
+/// delivery does all of this again.
+async fn reconcile(
+    state: &AppState,
     customer_id: &str,
-    subscription: &str,
-    paid_tier: Option<Tier>,
+    paid: Option<(&str, &str)>,
 ) -> Result<(), HeraldError> {
-    let id = event["id"]
-        .as_str()
-        .ok_or_else(|| HeraldError::BadRequest("missing event id".into()))?;
-    let created = event["created"]
-        .as_i64()
-        .ok_or_else(|| HeraldError::BadRequest("missing event time".into()))?;
-    let kind = if paid_tier.is_some() { "paid" } else { "ended" };
-    let records = tier_records(conn, customer_id, paid_tier.unwrap_or(Tier::Free)).await?;
+    let mut conn = state.redis.clone();
+    let known = format!("stripe_subscriptions:{customer_id}");
+    // Accounts that paid before this record existed are looked up once.
+    if !conn.hexists(&known, COMPLETE).await? {
+        let mut found = vec![(COMPLETE.into(), String::new())];
+        found.extend(
+            checkouts(&state.config)
+                .await?
+                .into_iter()
+                .filter(|(customer, _)| customer == customer_id)
+                .map(|(_, bought)| bought),
+        );
+        let _: () = conn.hset_multiple(&known, &found).await?;
+    }
+    if let Some((subscription, tier)) = paid {
+        let _: () = conn.hset(&known, subscription, tier).await?;
+    }
 
+    // Only the last of several checks at once may write. It began after the
+    // others had recorded their subscriptions, so it asked about those too.
+    let turn_key = format!("stripe_check:{customer_id}");
+    let turn: u64 = conn.incr(&turn_key, 1).await?;
+    let subscriptions: Vec<(String, String)> = conn.hgetall(&known).await?;
+    let tier = entitled(&state.config, &subscriptions).await?;
+    let records = tier_records(&mut conn, customer_id, tier).await?;
     let mut script = redis::cmd("EVAL");
     script
-        .arg(APPLY_EVENT)
-        .arg(3 + records.len())
-        .arg(format!("stripe_event:{id}"))
-        .arg(format!("stripe_ended:{subscription}"))
-        .arg(format!("stripe_customer:{customer_id}"));
+        .arg("if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+              local records = {}
+              for i = 2, #KEYS do
+                records[#records + 1] = KEYS[i]
+                records[#records + 1] = ARGV[i]
+              end
+              redis.call('MSET', unpack(records))
+              return 1")
+        .arg(1 + records.len())
+        .arg(&turn_key);
     for (key, _) in &records {
         script.arg(key);
     }
-    script.arg(HANDLED_EVENT_SECS).arg(subscription).arg(created).arg(kind);
+    script.arg(turn);
     for (_, value) in &records {
         script.arg(value);
     }
-    let changed: bool = script.query_async(conn).await?;
-    tracing::info!(customer_id, kind, changed, "billing event handled");
+    let applied: bool = script.query_async(&mut conn).await?;
+    tracing::info!(customer_id, applied, "billing checked");
     Ok(())
+}
+
+/// Marks a customer's record of subscriptions as complete. No subscription has this id.
+const COMPLETE: &str = "complete";
+
+/// The highest tier among the subscriptions that Stripe still counts as running.
+/// While Stripe retries a failed payment, the subscription keeps its tier.
+async fn entitled(
+    config: &Config,
+    subscriptions: &[(String, String)],
+) -> Result<Tier, HeraldError> {
+    let mut tier = Tier::Free;
+    for (id, name) in subscriptions.iter().filter(|(id, _)| id != COMPLETE) {
+        let subscription = stripe_get(config, &format!("/v1/subscriptions/{id}"), &[]).await?;
+        if matches!(subscription["status"].as_str(), Some("active" | "trialing" | "past_due")) {
+            tier = tier.max(parse_tier(name)?);
+        }
+    }
+    Ok(tier)
+}
+
+/// The relay operator's check, which changes nothing: each account with a paid
+/// tier, and the tier that Stripe says is paid for.
+pub async fn paid_accounts(
+    conn: &mut redis::aio::ConnectionManager,
+    config: &Config,
+) -> Result<Vec<String>, HeraldError> {
+    let bought = checkouts(config).await?;
+    let mut keys: Vec<String> = Vec::new();
+    {
+        let mut found = conn.scan_match::<_, String>("tier:*").await?;
+        while let Some(key) = found.next_item().await {
+            keys.push(key);
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    let mut lines = Vec::new();
+    for key in keys {
+        let stored: String = conn.get(&key).await?;
+        let customer_id = &key["tier:".len()..];
+        if stored != "free" {
+            let own: Vec<_> = bought
+                .iter()
+                .filter(|(customer, _)| customer == customer_id)
+                .map(|(_, bought)| bought.clone())
+                .collect();
+            let paid = tier_name(entitled(config, &own).await?);
+            lines.push(format!("{customer_id:?} has {stored} and pays for {paid}"));
+        }
+    }
+    Ok(lines)
+}
+
+fn tier_name(tier: Tier) -> &'static str {
+    match tier {
+        Tier::Free => "free",
+        Tier::Standard => "standard",
+        Tier::Pro => "pro",
+        Tier::Enterprise => "enterprise",
+    }
 }
 
 /// Parse the tier names shared by checkout metadata and the local command.
@@ -206,12 +249,7 @@ pub async fn get_billing(
         HeraldError::Internal("billing not configured".into())
     })?;
 
-    let current_tier = match account.tier {
-        Tier::Free => "free",
-        Tier::Standard => "standard",
-        Tier::Pro => "pro",
-        Tier::Enterprise => "enterprise",
-    };
+    let current_tier = tier_name(account.tier);
 
     // Build upgrade options (only tiers above current)
     let all_tiers = ["standard", "pro", "enterprise"];
@@ -294,9 +332,15 @@ pub async fn stripe_webhook(
     let event: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|e| HeraldError::BadRequest(format!("invalid event JSON: {e}")))?;
 
-    let event_type = event["type"].as_str().unwrap_or("");
-    let mut conn = state.redis.clone();
+    // Stripe gives up on a slow answer, and delivers the event again after an error.
+    tokio::time::timeout(Duration::from_secs(15), handle_event(&state, &event))
+        .await
+        .map_err(|_| HeraldError::Internal("billing check timed out".into()))??;
+    Ok(StatusCode::OK)
+}
 
+async fn handle_event(state: &AppState, event: &serde_json::Value) -> Result<(), HeraldError> {
+    let event_type = event["type"].as_str().unwrap_or("");
     match event_type {
         // A delayed payment method completes the session unpaid, and a second
         // event follows once the money has arrived.
@@ -304,7 +348,7 @@ pub async fn stripe_webhook(
             let session = &event["data"]["object"];
             if session["payment_status"].as_str() != Some("paid") {
                 tracing::info!("checkout not paid yet, tier unchanged");
-                return Ok(StatusCode::OK);
+                return Ok(());
             }
             let customer_id = session["client_reference_id"]
                 .as_str()
@@ -317,29 +361,30 @@ pub async fn stripe_webhook(
                 .as_str()
                 .ok_or_else(|| HeraldError::BadRequest("missing subscription".into()))?;
 
-            let new_tier = parse_tier(tier)?;
-            apply_event(&mut conn, &event, customer_id, subscription, Some(new_tier)).await?;
+            parse_tier(tier)?;
+            reconcile(state, customer_id, Some((subscription, tier))).await
         }
-        "customer.subscription.deleted" => {
-            // Subscription cancelled (failed payments, manual cancel, etc.)
-            // Downgrade to Free
-            let subscription = &event["data"]["object"];
-            let id = subscription["id"]
+        "customer.subscription.updated" | "customer.subscription.deleted" => {
+            let subscription = event["data"]["object"]["id"]
                 .as_str()
                 .ok_or_else(|| HeraldError::BadRequest("missing subscription id".into()))?;
-            let customer_id = match subscription["metadata"]["herald_customer_id"].as_str() {
-                Some(customer_id) => Some(customer_id.to_string()),
-                None => subscriber(&state.config, id).await?,
-            };
-            if let Some(customer_id) = customer_id {
-                apply_event(&mut conn, &event, &customer_id, id, None).await?;
+            // The checkout that began the subscription names the customer.
+            let checkout = stripe_get(
+                &state.config,
+                "/v1/checkout/sessions",
+                &[("subscription", subscription)],
+            )
+            .await?;
+            match checkout["data"][0]["client_reference_id"].as_str() {
+                Some(customer_id) => reconcile(state, customer_id, None).await,
+                None => Ok(()), // not one of Herald's
             }
         }
         _ => {
             tracing::debug!(event_type = event_type, "unhandled stripe event");
+            Ok(())
         }
     }
-    Ok(StatusCode::OK)
 }
 
 // =============================================================================
@@ -355,8 +400,6 @@ async fn create_checkout_session(
     tier: &str,
     price_id: &str,
 ) -> Result<String, HeraldError> {
-    let client = reqwest::Client::new();
-
     let params = [
         ("mode", "subscription"),
         ("client_reference_id", customer_id),
@@ -364,14 +407,11 @@ async fn create_checkout_session(
         ("line_items[0][quantity]", "1"),
         ("metadata[herald_tier]", tier),
         ("metadata[herald_customer_id]", customer_id),
-        // Stripe keeps session and subscription metadata apart. The cancellation
-        // event carries only the subscription's.
-        ("subscription_data[metadata][herald_customer_id]", customer_id),
         ("success_url", &format!("{base_url}/docs?upgraded={tier}")),
         ("cancel_url", &format!("{base_url}/docs")),
     ];
 
-    let resp = client
+    let resp = STRIPE
         .post(format!("{api_url}/v1/checkout/sessions"))
         .basic_auth(api_key, None::<&str>)
         .form(&params)
@@ -393,30 +433,61 @@ async fn create_checkout_session(
         })
 }
 
-/// The customer whose checkout began a subscription, for subscriptions that are
-/// older than `subscription_data[metadata]` above. None when it isn't Herald's.
-async fn subscriber(config: &Config, subscription: &str) -> Result<Option<String>, HeraldError> {
+static STRIPE: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
+
+/// Read from Stripe. An error fails the event, so that Stripe delivers it again.
+async fn stripe_get(
+    config: &Config,
+    path: &str,
+    query: &[(&str, &str)],
+) -> Result<serde_json::Value, HeraldError> {
     let api_key = config
         .stripe_api_key
         .as_deref()
         .ok_or_else(|| HeraldError::Internal("billing not configured".into()))?;
-    // An error here answers 500, and Stripe delivers the event again.
-    let sessions: serde_json::Value = reqwest::Client::new()
-        .get(format!("{}/v1/checkout/sessions", config.stripe_api_url))
+    STRIPE
+        .get(format!("{}{path}", config.stripe_api_url))
         .basic_auth(api_key, None::<&str>)
-        .query(&[("subscription", subscription)])
+        .query(query)
         .send()
         .await
         .and_then(|response| response.error_for_status())
         .map_err(|e| HeraldError::Internal(format!("stripe request failed: {e}")))?
         .json()
         .await
-        .map_err(|e| HeraldError::Internal(format!("stripe response parse failed: {e}")))?;
-    Ok(sessions["data"][0]["client_reference_id"].as_str().map(Into::into))
+        .map_err(|e| HeraldError::Internal(format!("stripe response parse failed: {e}")))
 }
 
-/// How long a handled event is remembered: 30 days, as long as Stripe keeps one.
-const HANDLED_EVENT_SECS: u64 = 30 * 24 * 60 * 60;
+/// The customer, subscription and tier of every paid checkout.
+async fn checkouts(config: &Config) -> Result<Vec<(String, (String, String))>, HeraldError> {
+    let mut found = Vec::new();
+    let mut last = String::new();
+    loop {
+        let mut query = vec![("status", "complete"), ("limit", "100")];
+        if !last.is_empty() {
+            query.push(("starting_after", &last));
+        }
+        let page = stripe_get(config, "/v1/checkout/sessions", &query).await?;
+        let sessions = page["data"]
+            .as_array()
+            .ok_or_else(|| HeraldError::Internal("stripe listed no checkouts".into()))?;
+        for session in sessions {
+            if session["payment_status"] == "paid" {
+                if let (Some(customer), Some(subscription), Some(tier)) = (
+                    session["client_reference_id"].as_str(),
+                    session["subscription"].as_str(),
+                    session["metadata"]["herald_tier"].as_str(),
+                ) {
+                    found.push((customer.into(), (subscription.into(), tier.into())));
+                }
+            }
+        }
+        match sessions.last().and_then(|session| session["id"].as_str()) {
+            Some(id) if page["has_more"] == true => last = id.into(),
+            _ => return Ok(found),
+        }
+    }
+}
 
 /// Stripe signs every delivery, retries included, with the time it was sent.
 /// This is the tolerance of Stripe's own libraries.

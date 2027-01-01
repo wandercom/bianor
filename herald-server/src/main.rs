@@ -20,16 +20,18 @@ use tracing_subscriber::EnvFilter;
 use crate::config::Config;
 use crate::state::AppState;
 
-/// The relay operator's local command: `herald-server set-tier CUSTOMER_ID TIER`.
-async fn set_tier(args: &[String]) -> Result<(), &'static str> {
-    let [command, customer_id, tier] = args else {
-        return Err("usage: herald-server [set-tier CUSTOMER_ID TIER]");
+/// The relay operator's local commands: `set-tier CUSTOMER_ID TIER` and `paid-accounts`.
+async fn run_command(args: &[String]) -> Result<(), &'static str> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let change = match args[..] {
+        ["set-tier", customer_id, tier] => Some((
+            customer_id,
+            billing::parse_tier(tier)
+                .map_err(|_| "expected tier free, standard, pro or enterprise")?,
+        )),
+        ["paid-accounts"] => None,
+        _ => return Err("usage: herald-server [set-tier CUSTOMER_ID TIER | paid-accounts]"),
     };
-    if command != "set-tier" {
-        return Err("usage: herald-server [set-tier CUSTOMER_ID TIER]");
-    }
-    let tier = billing::parse_tier(tier)
-        .map_err(|_| "expected tier free, standard, pro or enterprise")?;
 
     // Match Config::from_env's Redis default without loading server secrets.
     let url = std::env::var("HERALD_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1/".into());
@@ -37,6 +39,15 @@ async fn set_tier(args: &[String]) -> Result<(), &'static str> {
     let mut conn = redis::aio::ConnectionManager::new(client)
         .await
         .map_err(|_| "failed to connect to Redis")?;
+    let Some((customer_id, tier)) = change else {
+        for line in billing::paid_accounts(&mut conn, &Config::from_env())
+            .await
+            .map_err(|_| "failed to compare accounts with Stripe")?
+        {
+            println!("{line}");
+        }
+        return Ok(());
+    };
     match conn.exists(format!("customer_apikey:{customer_id}")).await {
         Ok(true) => {}
         Ok(false) => return Err("unknown account"),
@@ -59,7 +70,7 @@ async fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !args.is_empty() {
-        if let Err(message) = set_tier(&args).await {
+        if let Err(message) = run_command(&args).await {
             eprintln!("{message}");
             std::process::exit(1);
         }
