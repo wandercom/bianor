@@ -52,13 +52,13 @@ fn tier_price_label(tier: &str) -> &'static str {
 // Tier Upgrade (Redis — used by both Stripe webhook and API)
 // =============================================================================
 
-/// Upgrade a customer's tier in Redis. Updates both tier:{customer_id}
-/// and the account JSON in apikey:{api_key}.
-pub async fn upgrade_tier(
+/// The records that hold a customer's tier, as they should be for `new_tier`:
+/// tier:{customer_id}, and the account JSON in apikey:{api_key} if there is one.
+async fn tier_records(
     conn: &mut redis::aio::ConnectionManager,
     customer_id: &str,
     new_tier: Tier,
-) -> Result<(), HeraldError> {
+) -> Result<Vec<(String, String)>, HeraldError> {
     let tier_str = match new_tier {
         Tier::Free => "free",
         Tier::Standard => "standard",
@@ -88,15 +88,77 @@ pub async fn upgrade_tier(
         records.push((account_key, account.to_string()));
     }
 
-    // One write, so that the two records can't disagree.
+    Ok(records)
+}
+
+/// The relay operator's own change. Both records change in one write.
+pub async fn upgrade_tier(
+    conn: &mut redis::aio::ConnectionManager,
+    customer_id: &str,
+    new_tier: Tier,
+) -> Result<(), HeraldError> {
+    let records = tier_records(conn, customer_id, new_tier).await?;
     let _: () = conn.mset(&records).await?;
+    tracing::info!(customer_id, "tier updated");
+    Ok(())
+}
 
-    tracing::info!(
-        customer_id = %customer_id,
-        tier = %tier_str,
-        "tier updated"
-    );
+/// Decides on one billing event and writes its result and its receipt together,
+/// so that a copy, a crash or a late delivery can't leave half of it behind.
+/// Events may arrive in any order. Answers 1 when the tier changed.
+///
+/// KEYS: receipt, ended subscription, customer's billing record, tier records.
+/// ARGV: seconds to keep, subscription, created, paid or ended, tier values.
+const APPLY_EVENT: &str = r#"
+if not redis.call('SET', KEYS[1], 1, 'NX', 'EX', ARGV[1]) then return 0 end
+local current = redis.call('HGET', KEYS[3], 'subscription')
+if ARGV[4] == 'paid' then
+  if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
+  local latest = redis.call('HGET', KEYS[3], 'created')
+  if latest and tonumber(ARGV[3]) < tonumber(latest) then return 0 end
+  redis.call('HSET', KEYS[3], 'subscription', ARGV[2], 'created', ARGV[3])
+else
+  redis.call('SET', KEYS[2], 1, 'EX', ARGV[1])
+  if current ~= ARGV[2] then return 0 end
+end
+for i = 4, #KEYS do redis.call('SET', KEYS[i], ARGV[i + 1]) end
+return 1
+"#;
 
+/// Apply a signed billing event: `Some(tier)` for a settled payment, `None` for
+/// the end of a subscription.
+async fn apply_event(
+    conn: &mut redis::aio::ConnectionManager,
+    event: &serde_json::Value,
+    customer_id: &str,
+    subscription: &str,
+    paid_tier: Option<Tier>,
+) -> Result<(), HeraldError> {
+    let id = event["id"]
+        .as_str()
+        .ok_or_else(|| HeraldError::BadRequest("missing event id".into()))?;
+    let created = event["created"]
+        .as_i64()
+        .ok_or_else(|| HeraldError::BadRequest("missing event time".into()))?;
+    let kind = if paid_tier.is_some() { "paid" } else { "ended" };
+    let records = tier_records(conn, customer_id, paid_tier.unwrap_or(Tier::Free)).await?;
+
+    let mut script = redis::cmd("EVAL");
+    script
+        .arg(APPLY_EVENT)
+        .arg(3 + records.len())
+        .arg(format!("stripe_event:{id}"))
+        .arg(format!("stripe_ended:{subscription}"))
+        .arg(format!("stripe_customer:{customer_id}"));
+    for (key, _) in &records {
+        script.arg(key);
+    }
+    script.arg(HANDLED_EVENT_SECS).arg(subscription).arg(created).arg(kind);
+    for (_, value) in &records {
+        script.arg(value);
+    }
+    let changed: bool = script.query_async(conn).await?;
+    tracing::info!(customer_id, kind, changed, "billing event handled");
     Ok(())
 }
 
@@ -215,17 +277,7 @@ pub async fn stripe_webhook(
         .map_err(|e| HeraldError::BadRequest(format!("invalid event JSON: {e}")))?;
 
     let event_type = event["type"].as_str().unwrap_or("");
-    let event_id = event["id"]
-        .as_str()
-        .ok_or_else(|| HeraldError::BadRequest("missing event id".into()))?;
     let mut conn = state.redis.clone();
-
-    // Each event counts once. Stripe redelivers for days, and a late copy must
-    // not undo what came after it. A failed event is not recorded, so its retry works.
-    let handled_key = format!("stripe_event:{event_id}");
-    if conn.exists(&handled_key).await? {
-        return Ok(StatusCode::OK);
-    }
 
     match event_type {
         // A delayed payment method completes the session unpaid, and a second
@@ -243,25 +295,28 @@ pub async fn stripe_webhook(
                 .as_str()
                 .ok_or_else(|| HeraldError::BadRequest("missing herald_tier metadata".into()))?;
 
+            let subscription = session["subscription"]
+                .as_str()
+                .ok_or_else(|| HeraldError::BadRequest("missing subscription".into()))?;
+
             let new_tier = parse_tier(tier)?;
-            upgrade_tier(&mut conn, customer_id, new_tier).await?;
-            tracing::info!(customer_id = customer_id, tier = tier, "stripe checkout completed — tier upgraded");
+            apply_event(&mut conn, &event, customer_id, subscription, Some(new_tier)).await?;
         }
         "customer.subscription.deleted" => {
             // Subscription cancelled (failed payments, manual cancel, etc.)
             // Downgrade to Free
             let subscription = &event["data"]["object"];
             if let Some(customer_id) = subscription["metadata"]["herald_customer_id"].as_str() {
-                upgrade_tier(&mut conn, customer_id, Tier::Free).await?;
-                tracing::info!(customer_id = customer_id, "subscription deleted — downgraded to free");
+                let id = subscription["id"]
+                    .as_str()
+                    .ok_or_else(|| HeraldError::BadRequest("missing subscription id".into()))?;
+                apply_event(&mut conn, &event, customer_id, id, None).await?;
             }
         }
         _ => {
             tracing::debug!(event_type = event_type, "unhandled stripe event");
         }
     }
-
-    let _: () = conn.set_ex(&handled_key, 1, HANDLED_EVENT_SECS).await?;
     Ok(StatusCode::OK)
 }
 
