@@ -148,3 +148,129 @@ fn contains_declaration(text: &str, sym: &str) -> bool {
         || text.contains(&format!("impl<{}> ", sym))
         || text.contains(&format!("impl {}<", sym))
 }
+
+#[test]
+fn zero_retention_does_not_order_requests_by_application_time() {
+    let source = source_text();
+    let admission = source
+        .split_once("let generation = if retention_secs == 0")
+        .unwrap()
+        .1;
+    let admission = admission.split_once(".query_async(conn)").unwrap().0;
+    assert!(!admission.contains("msg.received_at"));
+}
+
+fn enqueue_script(source: &str) -> &str {
+    source
+        .split_once("const ENQUEUE: &str = with_legacy_receipts!(")
+        .unwrap()
+        .1
+        .split_once("\"#")
+        .unwrap()
+        .0
+}
+
+#[test]
+fn migration_does_not_date_receipts_from_account_activity() {
+    let source = source_text();
+    let script = enqueue_script(&source);
+    let (dated, migration) = script
+        .split_once("local function migrate(list, old_id)")
+        .unwrap()
+        .1
+        .split_once("if next(pending)")
+        .unwrap();
+    assert!(!dated.contains("redis.call('PTTL', rate)"));
+    assert!(!dated.contains("IDLETIME"));
+    assert!(dated.contains("'received_at'"));
+    let cleanup = migration
+        .split_once("redis.call('UNLINK', legacy)")
+        .unwrap()
+        .0;
+    assert!(!cleanup.contains("rate"));
+    assert!(!cleanup.contains("redis.call("));
+}
+
+#[test]
+fn legacy_retry_is_checked_before_charging() {
+    let source = source_text();
+    let script = enqueue_script(&source);
+    let before_charge = script.split_once("redis.call('INCR', rate)").unwrap().0;
+    assert!(before_charge.contains("redis.call('EXISTS', marker) == 1"));
+    assert!(!before_charge.contains("KEYS[6]"));
+}
+
+#[test]
+fn undated_set_cannot_extend_retention() {
+    let source = source_text();
+    let script = enqueue_script(&source);
+    let before_charge = script.split_once("redis.call('INCR', rate)").unwrap().0;
+    let migration = before_charge
+        .split_once("redis.call('TTL', legacy) == -1")
+        .unwrap()
+        .1;
+    let (_, admission) = migration
+        .split_once("redis.call('UNLINK', legacy)")
+        .unwrap();
+    assert!(!admission.contains("SISMEMBER"));
+    assert_eq!(
+        before_charge.matches("redis.call('EXPIRE', legacy").count(),
+        0
+    );
+    assert!(!before_charge.contains("SMEMBERS"));
+    assert!(!before_charge.contains("SSCAN"));
+}
+
+#[test]
+fn nack_keeps_legacy_messages_visible_to_migration() {
+    let source = source_text();
+    let nack = source
+        .split_once("pub async fn nack(")
+        .unwrap()
+        .1
+        .split_once("pub async fn heartbeat(")
+        .unwrap()
+        .0;
+    assert!(
+        !nack.contains("conn.lrem("),
+        "migration can run after LREM and before reinsertion"
+    );
+    let script = source
+        .split_once("const NACK: &str = r#\"")
+        .unwrap()
+        .1
+        .split_once("\"#;")
+        .unwrap()
+        .0;
+    assert!(nack.contains(".arg(NACK)"));
+    assert!(script.contains("redis.call('LREM'"));
+    assert!(script.contains("redis.call('RPUSH'"));
+    assert!(script.contains("redis.call('LPUSH'"));
+}
+
+#[test]
+fn nack_checks_the_attempt_limit_in_the_same_script_as_the_move() {
+    let source = source_text();
+    let script = source
+        .split_once("const NACK: &str = r#\"")
+        .unwrap()
+        .1
+        .split_once("\"#;")
+        .unwrap()
+        .0;
+    let nack = source
+        .split_once("pub async fn nack(")
+        .unwrap()
+        .1
+        .split_once("pub async fn heartbeat(")
+        .unwrap()
+        .0;
+    assert!(
+        !nack.contains("conn.hget"),
+        "a concurrent fetch can change the count before the move"
+    );
+    assert!(script.contains("redis.call('HGET'"));
+    assert!(script.contains("'deliver_count'"));
+    assert!(script.contains("max_retries"));
+    assert!(nack.contains(".arg(max_retries)"));
+}
