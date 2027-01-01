@@ -13,11 +13,39 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::Router;
+use redis::AsyncCommands;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
 use crate::state::AppState;
+
+/// The relay operator's local command: `herald-server set-tier CUSTOMER_ID TIER`.
+async fn set_tier(args: &[String]) -> Result<(), &'static str> {
+    let [command, customer_id, tier] = args else {
+        return Err("usage: herald-server [set-tier CUSTOMER_ID TIER]");
+    };
+    if command != "set-tier" {
+        return Err("usage: herald-server [set-tier CUSTOMER_ID TIER]");
+    }
+    let tier = billing::parse_tier(tier)
+        .map_err(|_| "expected tier free, standard, pro or enterprise")?;
+
+    // Match Config::from_env's Redis default without loading server secrets.
+    let url = std::env::var("HERALD_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1/".into());
+    let client = redis::Client::open(url).map_err(|_| "invalid Redis URL")?;
+    let mut conn = redis::aio::ConnectionManager::new(client)
+        .await
+        .map_err(|_| "failed to connect to Redis")?;
+    match conn.exists(format!("customer_apikey:{customer_id}")).await {
+        Ok(true) => {}
+        Ok(false) => return Err("unknown account"),
+        Err(_) => return Err("failed to read the account"),
+    }
+    billing::upgrade_tier(&mut conn, customer_id, tier)
+        .await
+        .map_err(|_| "failed to update tier")
+}
 
 #[tokio::main]
 async fn main() {
@@ -28,6 +56,15 @@ async fn main() {
         )
         .json()
         .init();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        if let Err(message) = set_tier(&args).await {
+            eprintln!("{message}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     let config = Config::from_env();
 

@@ -30,5 +30,5 @@
 - Don't add backwards-compatibility shims pre-GA; break cleanly and bump the tag
 
 ## Release
-- Manual: `cargo test --workspace` → commit → `git push` → `git tag -a vX.Y.Z` → `git push --tags` → `fly deploy --remote-only` → live `/health` and round-trip smoke curl
+- Manual: `cargo test --workspace` → `cargo build -p herald-server && python3 tests/account_tier_http.py target/debug/herald-server` → commit → `git push` → `git tag -a vX.Y.Z` → `git push --tags` → `fly deploy --remote-only` → live `/health` and round-trip smoke curl
 - No CI/CD on the herald repo today; managed local gate via `cargo test --workspace`
