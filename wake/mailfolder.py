@@ -188,7 +188,7 @@ def _write_node(top, node, envelopes):
 def _once(fd, final, data):
     """Create ``final`` with ``data`` so that a reader never sees half of it.
 
-    The bytes go to a name starting with ``.`` (which readers skip), are
+    The bytes go into a hidden directory (which readers skip), are
     synced, and get their final name by a hard link, which fails rather than
     replaces if the name exists. Where hard links are not supported the file
     is created exclusively under its final name instead; a reader that meets
@@ -200,28 +200,53 @@ def _once(fd, final, data):
     except FileNotFoundError:
         pass
     tmp = ".%s.%s" % (final, secrets.token_hex(4))
-    _create(fd, tmp, data)
+    # Keep the disposable name out of the shared directory. A check followed
+    # by unlink there could delete a different writer's replacement file.
+    os.mkdir(tmp, 0o700, dir_fd=fd)
     try:
-        os.link(tmp, final, src_dir_fd=fd, dst_dir_fd=fd)
-    except FileExistsError:
-        pass
-    except OSError as exc:
-        if exc.errno not in _NO_HARD_LINKS:
-            raise
+        stage = os.open(tmp, _DIR | os.O_NOFOLLOW, dir_fd=fd)
         try:
-            _create(fd, final, data)
-        except FileExistsError:
-            pass
+            _publish(stage, fd, final, data)
+        finally:
+            os.close(stage)
     finally:
-        os.unlink(tmp, dir_fd=fd)  # the writer's own second name, not an envelope
+        try:
+            os.rmdir(tmp, dir_fd=fd)
+        except (FileNotFoundError, NotADirectoryError):
+            pass  # the directory was moved or replaced by a file
     try:
         os.fsync(fd)
     except OSError:
         pass  # not every share can sync a directory; the file itself is synced
 
 
-def _create(fd, name, data):
-    handle = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=fd)
+def _publish(stage, fd, final, data):
+    handle = _create(stage, "payload")
+    try:
+        _write_file(handle, data)
+        try:
+            os.link("payload", final, src_dir_fd=stage, dst_dir_fd=fd)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            if exc.errno not in _NO_HARD_LINKS:
+                raise
+            try:
+                _write_file(_create(fd, final), data)
+            except FileExistsError:
+                pass
+    finally:
+        try:
+            os.unlink("payload", dir_fd=stage)
+        except FileNotFoundError:
+            pass
+
+
+def _create(fd, name):
+    return os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=fd)
+
+
+def _write_file(handle, data):
     with os.fdopen(handle, "wb") as out:
         out.write(data)
         out.flush()
