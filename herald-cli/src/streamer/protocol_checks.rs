@@ -299,6 +299,38 @@ async fn nonzero_exit_and_spawn_error_follow_both_failure_policies() {
     }
 }
 
+fn handler_accepting_only(message: TestMessage) -> Handler {
+    let mut fixture = handler("/bin/sh", FailureAction::Nack);
+    fixture
+        .env
+        .insert("DELIVERY_ID".into(), "{{.message_id}}".into());
+    fixture.env.insert("ACCEPT_ID".into(), message.id.into());
+    fixture.args = vec![
+        "-c".into(),
+        r#"printf handler-ran; test "$DELIVERY_ID" = "$ACCEPT_ID""#.into(),
+    ];
+    fixture
+}
+
+#[tokio::test]
+async fn success_in_the_same_second_does_not_suppress_a_retry() {
+    let [first, second] = same_second_messages();
+    let requeue = json!({"type":"nack","message_id":first.id,"disposition":"requeue"});
+    let ack = json!({"type":"ack","message_id":second.id});
+    let deliveries = [
+        (first, 1, Outcome::Nonzero, requeue.clone()),
+        (second, 1, Outcome::Success, ack),
+        (first, 2, Outcome::Nonzero, requeue),
+    ];
+    session(
+        handler_accepting_only(second),
+        json!({"type":"auth_ok"}),
+        &deliveries,
+    )
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn redelivery_and_late_ack_error_do_not_stop_the_stream() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -306,17 +338,7 @@ async fn redelivery_and_late_ack_error_do_not_stop_the_stream() {
         "ws://{}/endpoints/inbox/stream",
         listener.local_addr().unwrap()
     );
-    let mut fixture = handler("/bin/sh", FailureAction::Nack);
-    fixture
-        .env
-        .insert("DELIVERY_ID".into(), "{{.message_id}}".into());
-    fixture.args = vec![
-        "-c".into(),
-        format!(
-            r#"printf handler-ran; test "$DELIVERY_ID" = "{}""#,
-            WIRE_B.id
-        ),
-    ];
+    let fixture = handler_accepting_only(WIRE_B);
     // Requeue preserves the original receipt time as the delivery count increases.
     let deliveries = [
         (WIRE_A, 1, Outcome::Nonzero),

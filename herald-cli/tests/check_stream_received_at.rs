@@ -42,8 +42,9 @@ struct TempDirGuard(PathBuf);
 impl TempDirGuard {
     fn new(label: &str) -> Self {
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        // Exercise spaces and quotes even when the system temp path has neither.
         let dir = std::env::temp_dir().join(format!(
-            "herald-accept-{label}-{}-{seq}",
+            "herald-accept \"{label}\"-{}-{seq}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).unwrap();
@@ -96,11 +97,9 @@ async fn accept_authenticated(listener: &TcpListener) -> Peer {
 }
 
 fn spawn_cli_with_script(dir: &Path, server_addr: &str, script: &str) -> (ChildGuard, PathBuf) {
-    let log_path = dir.join("observed.log");
-    let script_path = dir.join("handler.sh");
-    fs::write(&script_path, script).unwrap();
+    fs::write(dir.join("handler.sh"), script).unwrap();
 
-    let config_path = dir.join("config.yaml");
+    // Keep the temp directory out of both YAML and handler template expansion.
     let config_yaml = format!(
         r#"server: http://{server_addr}
 api_key: {STREAM_KEY}
@@ -108,33 +107,28 @@ connection: websocket
 handlers:
   alerts:
     command: /bin/sh
-    args:
-      - "{script}"
+    args: ["./handler.sh"]
     stdin: none
     on_failure: nack
     env:
       DELIVERY_ID: "{{{{.message_id}}}}"
       DELIVERY_AT: "{{{{.received_at}}}}"
       DELIVERY_BODY: "{{{{.body}}}}"
-      OBSERVED_LOG: "{log}"
-      WORK_DIR: "{work}"
-"#,
-        script = script_path.display(),
-        log = log_path.display(),
-        work = dir.display(),
+      OBSERVED_LOG: observed.log
+      WORK_DIR: .
+"#
     );
-    fs::write(&config_path, config_yaml).unwrap();
+    fs::write(dir.join("config.yaml"), config_yaml).unwrap();
 
     let child = Command::new(env!("CARGO_BIN_EXE_herald-cli"))
-        .arg("--config")
-        .arg(&config_path)
-        .arg("run")
+        .current_dir(dir)
+        .args(["--config", "config.yaml", "run"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
 
-    (ChildGuard(child), log_path)
+    (ChildGuard(child), dir.join("observed.log"))
 }
 
 fn verify_deliveries(
@@ -285,24 +279,37 @@ async fn client_reusing_first_received_at_fails_delivery_verification() {
     );
 }
 
-/// Opposite case: the real `herald-cli` binary delivers each message's own `received_at`
-/// to the handler and preserves the first `received_at` when a NACKed message is redelivered.
 #[tokio::test]
 async fn real_cli_delivers_distinct_received_at_and_keeps_first_on_redelivery() {
+    check_cli_redelivery(2041, 2099, SendBeta::AfterNack).await;
+}
+
+#[tokio::test]
+async fn real_cli_runs_the_handler_again_after_a_same_second_success() {
+    let received_at = 1_790_000_000;
+    check_cli_redelivery(received_at, received_at, SendBeta::BeforeNack).await;
+}
+
+enum SendBeta {
+    BeforeNack,
+    AfterNack,
+}
+
+async fn check_cli_redelivery(alpha_at: i64, beta_at: i64, send_beta: SendBeta) {
     let alpha = WireMessage {
         id: "msg-alpha",
-        received_at: 2041,
+        received_at: alpha_at,
         body_b64: "cGluZw==",
         body_text: "ping",
     };
     let beta = WireMessage {
         id: "msg-beta",
-        received_at: 2099,
+        received_at: beta_at,
         body_b64: "cG9uZw==",
         body_text: "pong",
     };
 
-    let dir = TempDirGuard::new("opposite");
+    let dir = TempDirGuard::new("redelivery");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
 
@@ -322,19 +329,24 @@ exit 0
         let mut peer = accept_authenticated(&listener).await;
 
         send_json(&mut peer, alpha.frame(1)).await;
+        if let SendBeta::BeforeNack = send_beta {
+            // The next server poll can arrive while alpha's first handler is running.
+            send_json(&mut peer, beta.frame(1)).await;
+        }
         assert_eq!(
             recv_json(&mut peer).await,
             json!({"type": "nack", "message_id": alpha.id, "disposition": "requeue"})
         );
-
-        send_json(&mut peer, beta.frame(1)).await;
+        if let SendBeta::AfterNack = send_beta {
+            send_json(&mut peer, beta.frame(1)).await;
+        }
         assert_eq!(
             recv_json(&mut peer).await,
             json!({"type": "ack", "message_id": beta.id})
         );
         send_json(&mut peer, json!({"type": "ack_ok", "message_id": beta.id})).await;
 
-        // Redeliver alpha with deliver_count=2 and its original received_at (2041).
+        // The retry must run the handler even when its ACK alone would look correct.
         send_json(&mut peer, alpha.frame(2)).await;
         assert_eq!(
             recv_json(&mut peer).await,
