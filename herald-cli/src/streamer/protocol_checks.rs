@@ -11,9 +11,53 @@ type Peer = WebSocketStream<TcpStream>;
 const REGISTERED_KEY: &str = "hrl_sk_0123456789abcdef0123456789abcdef0123456789abcdef";
 const KEY: &str = "fictional-stream-key";
 
-// Server wire IDs for inbox, body "test", at 1234 seconds and one nanosecond later.
-const FIRST_WIRE_ID: &str = "msg_aa617e97d59f27384b113eb877ff7b67b922e0152ba885b99f719ab781600cb8";
-const SECOND_WIRE_ID: &str = "msg_d7c6517ff3cf35560e16e176ce296ed3e4f72a1be7651cf739b9413f1caeb012";
+#[derive(Clone, Copy)]
+struct TestMessage {
+    id: &'static str,
+    received_at: i64,
+    body: &'static str,
+}
+
+// Wire IDs for inbox use the receipt time in nanoseconds and the decoded body.
+// Use different bodies so the two messages have different deduplication fingerprints.
+const WIRE_A: TestMessage = TestMessage {
+    id: "msg_aa617e97d59f27384b113eb877ff7b67b922e0152ba885b99f719ab781600cb8",
+    received_at: 1234,
+    body: "dGVzdA==",
+};
+const WIRE_B: TestMessage = TestMessage {
+    id: "msg_e3655638a033608f52c4390aa5da194616548bf6306921f66e7ec333ba636edf",
+    received_at: 1261,
+    body: "bmV4dA==",
+};
+
+impl TestMessage {
+    fn new(id: &'static str, received_at: i64, body: &'static str) -> Self {
+        Self {
+            id,
+            received_at,
+            body,
+        }
+    }
+
+    fn frame(self, count: u32, headers: Value) -> Value {
+        json!({
+            "type":"message", "message_id":self.id, "deliver_count":count,
+            "body":self.body, "headers":headers, "received_at":self.received_at
+        })
+    }
+
+    fn assert_delivered(self, msg: &QueueMessage, count: u32) {
+        assert_eq!(msg.message_id, self.id);
+        assert_eq!(msg.deliver_count, count);
+        assert_eq!(msg.body, self.body);
+        assert_eq!(
+            msg.received_at, self.received_at,
+            "received_at for message {} on delivery {count}",
+            self.id
+        );
+    }
+}
 
 // Handler templates don't expose deliver_count. Observe it only in the scoped stream.
 tokio::task_local! {
@@ -91,7 +135,7 @@ fn handler(command: &str, policy: FailureAction) -> Handler {
 async fn session(
     handler: Handler,
     reply: Value,
-    deliveries: &[(&str, u32, Outcome, Value)],
+    deliveries: &[(TestMessage, u32, Outcome, Value)],
 ) -> Result<(), CliError> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
@@ -102,18 +146,15 @@ async fn session(
         let mut peer = authenticate(&listener, reply).await;
         if !deliveries.is_empty() {
             peer.send(WsMessage::Text("{".into())).await.unwrap();
-            for (id, count, _, expected) in deliveries {
+            for (message, count, _, expected) in deliveries {
                 send(
                     &mut peer,
-                    json!({
-                        "type":"message", "message_id":id, "deliver_count":count,
-                        "body":"dGVzdA==", "headers":{"source":"fixture"}, "received_at":1234
-                    }),
+                    message.frame(*count, json!({"source":"fixture"})),
                 )
                 .await;
                 assert_eq!(&receive(&mut peer).await, expected);
                 if expected["type"] == "ack" {
-                    send(&mut peer, json!({"type":"ack_ok","message_id":id})).await;
+                    send(&mut peer, json!({"type":"ack_ok","message_id":message.id})).await;
                 }
             }
             peer.close(None).await.unwrap();
@@ -127,14 +168,11 @@ async fn session(
                 OBSERVED.with(|observed| {
                     let observed = observed.borrow();
                     assert_eq!(observed.len(), deliveries.len());
-                    for ((msg, outcome), (id, count, expected, _)) in
+                    for ((msg, outcome), (message, count, expected, _)) in
                         observed.iter().zip(deliveries)
                     {
-                        assert_eq!(&msg.message_id, id);
-                        assert_eq!(msg.deliver_count, *count);
-                        assert_eq!(msg.body, "dGVzdA==");
+                        message.assert_delivered(msg, *count);
                         assert_eq!(msg.headers, Some(json!({"source":"fixture"})));
-                        assert_eq!(msg.received_at, 1234);
                         assert_eq!(outcome, expected);
                     }
                 });
@@ -175,33 +213,50 @@ async fn auth_errors_preserve_reason_and_distinguish_unexpected_replies() {
 #[tokio::test]
 async fn malformed_json_then_two_deliveries_and_clean_close() {
     let deliveries = [
-        (
-            "first",
-            3,
-            Outcome::Success,
-            json!({"type":"ack","message_id":"first"}),
-        ),
-        (
-            "second",
-            17,
-            Outcome::Success,
-            json!({"type":"ack","message_id":"second"}),
-        ),
-        (
-            FIRST_WIRE_ID,
-            1,
-            Outcome::Success,
-            json!({"type":"ack","message_id":FIRST_WIRE_ID}),
-        ),
-        (
-            SECOND_WIRE_ID,
-            2,
-            Outcome::Success,
-            json!({"type":"ack","message_id":SECOND_WIRE_ID}),
-        ),
-    ];
+        (TestMessage::new("first", 1137, "dGVzdA=="), 3),
+        (TestMessage::new("second", 1192, "dGVzdA=="), 17),
+        (WIRE_A, 1),
+        (WIRE_B, 2),
+    ]
+    .map(|(message, count)| {
+        let expected = json!({"type":"ack","message_id":message.id});
+        (message, count, Outcome::Success, expected)
+    });
     session(
         handler("/usr/bin/true", FailureAction::NackPermanent),
+        json!({"type":"auth_ok"}),
+        &deliveries,
+    )
+    .await
+    .unwrap();
+}
+
+fn same_second_messages() -> [TestMessage; 2] {
+    // On sample/inbox, "test" at +110 ms and "next" at +890 ms have distinct
+    // IDs and fingerprints, but the server sends received_at in whole seconds.
+    let received_at = 1_790_000_000;
+    [
+        TestMessage::new(
+            "msg_46223006f4f2e728b32fdb86bdffb8511da35aaf0eadc3a20f55fb84fbc020b1",
+            received_at,
+            "dGVzdA==",
+        ),
+        TestMessage::new(
+            "msg_8f3480a5b621e449f4f78eef0fb64c61656193b9bcc5dcf10516c0c8f0e67e3a",
+            received_at,
+            "bmV4dA==",
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn distinct_messages_received_in_the_same_second_both_reach_the_handler() {
+    let deliveries = same_second_messages().map(|message| {
+        let expected = json!({"type":"ack","message_id":message.id});
+        (message, 1, Outcome::Success, expected)
+    });
+    session(
+        handler("/usr/bin/true", FailureAction::Nack),
         json!({"type":"auth_ok"}),
         &deliveries,
     )
@@ -216,16 +271,18 @@ async fn nonzero_exit_and_spawn_error_follow_both_failure_policies() {
             (FailureAction::Nack, "requeue"),
             (FailureAction::NackPermanent, "dlq"),
         ] {
+            let nack = |message: TestMessage, count| {
+                let expected =
+                    json!({"type":"nack","message_id":message.id,"disposition":disposition});
+                (message, count, outcome, expected)
+            };
             let deliveries = [
-                ("failed", 9),
-                ("another-failure", 14),
-                (FIRST_WIRE_ID, 1),
-                (SECOND_WIRE_ID, 2),
-            ]
-            .map(|(id, count)| {
-                let expected = json!({"type":"nack","message_id":id,"disposition":disposition});
-                (id, count, outcome, expected)
-            });
+                nack(TestMessage::new("failed", 1113, "dGVzdA=="), 9),
+                nack(TestMessage::new("another-failure", 1205, "dGVzdA=="), 14),
+                nack(WIRE_A, 1),
+                nack(WIRE_B, 2),
+            ];
+            let same_second = same_second_messages().map(|message| nack(message, 1));
             let fixture = if outcome == Outcome::Nonzero {
                 let mut fixture = handler("/bin/sh", policy);
                 fixture.args = vec!["-c".into(), "printf handler-ran; exit 1".into()];
@@ -233,11 +290,45 @@ async fn nonzero_exit_and_spawn_error_follow_both_failure_policies() {
             } else {
                 handler("/dev/null/missing-handler", policy)
             };
-            session(fixture, json!({"type":"auth_ok"}), &deliveries)
-                .await
-                .unwrap();
+            for batch in [deliveries.as_slice(), same_second.as_slice()] {
+                session(fixture.clone(), json!({"type":"auth_ok"}), batch)
+                    .await
+                    .unwrap();
+            }
         }
     }
+}
+
+fn handler_accepting_only(message: TestMessage) -> Handler {
+    let mut fixture = handler("/bin/sh", FailureAction::Nack);
+    fixture
+        .env
+        .insert("DELIVERY_ID".into(), "{{.message_id}}".into());
+    fixture.env.insert("ACCEPT_ID".into(), message.id.into());
+    fixture.args = vec![
+        "-c".into(),
+        r#"printf handler-ran; test "$DELIVERY_ID" = "$ACCEPT_ID""#.into(),
+    ];
+    fixture
+}
+
+#[tokio::test]
+async fn success_in_the_same_second_does_not_suppress_a_retry() {
+    let [first, second] = same_second_messages();
+    let requeue = json!({"type":"nack","message_id":first.id,"disposition":"requeue"});
+    let ack = json!({"type":"ack","message_id":second.id});
+    let deliveries = [
+        (first, 1, Outcome::Nonzero, requeue.clone()),
+        (second, 1, Outcome::Success, ack),
+        (first, 2, Outcome::Nonzero, requeue),
+    ];
+    session(
+        handler_accepting_only(second),
+        json!({"type":"auth_ok"}),
+        &deliveries,
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -247,32 +338,19 @@ async fn redelivery_and_late_ack_error_do_not_stop_the_stream() {
         "ws://{}/endpoints/inbox/stream",
         listener.local_addr().unwrap()
     );
-    let mut fixture = handler("/bin/sh", FailureAction::Nack);
-    fixture
-        .env
-        .insert("DELIVERY_ID".into(), "{{.message_id}}".into());
-    fixture.args = vec![
-        "-c".into(),
-        format!(r#"printf handler-ran; test "$DELIVERY_ID" = "{SECOND_WIRE_ID}""#),
-    ];
-    // A requeued message can return with the same ID and a higher count.
+    let fixture = handler_accepting_only(WIRE_B);
+    // Requeue preserves the original receipt time as the delivery count increases.
     let deliveries = [
-        (FIRST_WIRE_ID, 1, Outcome::Nonzero),
-        (SECOND_WIRE_ID, 1, Outcome::Success),
-        (FIRST_WIRE_ID, 2, Outcome::Nonzero),
+        (WIRE_A, 1, Outcome::Nonzero),
+        (WIRE_B, 1, Outcome::Success),
+        (WIRE_A, 2, Outcome::Nonzero),
     ];
     let server = async {
         let mut peer =
             authenticate_with_key(&listener, json!({"type":"auth_ok"}), REGISTERED_KEY).await;
-        for (id, count, outcome) in deliveries {
-            send(
-                &mut peer,
-                json!({
-                    "type":"message", "message_id":id, "deliver_count":count,
-                    "body":"dGVzdA==", "headers":null, "received_at":1234
-                }),
-            )
-            .await;
+        for (message, count, outcome) in deliveries {
+            let id = message.id;
+            send(&mut peer, message.frame(count, Value::Null)).await;
             let response = receive(&mut peer).await;
             if outcome == Outcome::Success {
                 assert_eq!(response, json!({"type":"ack","message_id":id}));
@@ -305,9 +383,8 @@ async fn redelivery_and_late_ack_error_do_not_stop_the_stream() {
             OBSERVED.with(|observed| {
                 let messages = observed.borrow();
                 assert_eq!(messages.len(), deliveries.len());
-                for ((msg, actual), (id, count, expected)) in messages.iter().zip(deliveries) {
-                    assert_eq!(msg.message_id, id);
-                    assert_eq!(msg.deliver_count, count);
+                for ((msg, actual), (message, count, expected)) in messages.iter().zip(deliveries) {
+                    message.assert_delivered(msg, count);
                     assert_eq!(msg.headers, None);
                     assert_eq!(*actual, expected);
                 }
