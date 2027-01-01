@@ -180,7 +180,7 @@ def note_unwritten(data, written, unwritten, now):
     ``unwritten`` is ``{node: reason}`` from ``mailfolder.write``. Its
     envelopes were not marked and stay due; a later pass writes them once the
     directory is sound, and that write clears what was reported here. A name
-    with a ``/`` is one post that could not be read, cleared once it can be.
+    with a ``/`` is one envelope or post, cleared as soon as nothing is wrong with it.
     """
     seen = data.get("mail", {}).get("unwritten", {})
     whole = {name for name in seen if "/" in name and name not in unwritten}

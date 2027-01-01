@@ -208,7 +208,7 @@ def ssh(*args, payload=b""):
     except (OSError, subprocess.TimeoutExpired):
         raise StoreError("cannot run ssh-keygen") from None
     if result.returncode:
-        raise KeyToolError("ssh-keygen failed")
+        raise KeyToolError(result.stderr.decode("utf-8", "replace"))
     return result.stdout
 
 
@@ -238,22 +238,50 @@ def is_public_key(value):
     return True
 
 
+def _signer(signature):
+    """The public key inside an armored signature, or ``None`` if it has no readable one."""
+    try:
+        first, *middle, last, end = signature.split("\n")
+        blob = base64.b64decode("".join(middle), validate=True)
+    except (AttributeError, ValueError):
+        return None
+    if (first, last, end) != ("-----BEGIN SSH SIGNATURE-----", "-----END SSH SIGNATURE-----", ""):
+        return None
+    # "SSHSIG", a version, and the length of the key that follows.
+    size = int.from_bytes(blob[10:14], "big")
+    if blob[:10] != b"SSHSIG\x00\x00\x00\x01" or len(blob) < 14 + size:
+        return None
+    return "ssh-ed25519 " + base64.b64encode(blob[14:14 + size]).decode("ascii")
+
+
+# What ssh-keygen says when it has judged a signature. Any other failure says
+# only that it could not finish.
+_JUDGED = re.compile(
+    r"(: (incorrect signature|namespace does not match|invalid format|incomplete message"
+    r"|string is too large|key type does not match|signature algorithm not supported)"
+    r"|^Signature contains trailing data)\r?$", re.MULTILINE)
+
+
 def verified(env, public):
     """Whether ``public`` signed ``env``; ``StoreError`` if that could not be found out now."""
     signature = env.get("signature")
     try:
-        payload, signature = _payload(env), signature.encode("ascii")
-    except (AttributeError, ValueError, RecursionError):
+        payload = _payload(env)
+    except (ValueError, RecursionError):
+        return False
+    if _signer(signature) != public:
         return False
     try:
         with tempfile.TemporaryDirectory() as folder:
             allowed, sig = Path(folder, "allowed"), Path(folder, "signature")
             allowed.write_text("author " + public + "\n", encoding="ascii")
-            sig.write_bytes(signature)
+            sig.write_text(signature, encoding="ascii")
             ssh("-Y", "verify", "-n", "wake-envelope-v1", "-I", "author",
                 "-f", str(allowed), "-s", str(sig), payload=payload)
-    except KeyToolError:
-        return False
+    except KeyToolError as exc:
+        if _JUDGED.search(exc.said):
+            return False
+        raise StoreError("cannot check a signature: ssh-keygen failed") from None
     except OSError as exc:
         raise StoreError("cannot check a signature: %s" % exc) from None
     return True
@@ -268,11 +296,8 @@ def stale(raw, env):
     if "signature" not in env:
         return False
     found = decode(raw)
-    # An armored signature holds the public key that made it, after "SSHSIG" and a version.
-    blob = base64.b64decode("".join(env["signature"].split("\n")[1:-2]))
-    size = int.from_bytes(blob[10:14], "big")
-    public = "ssh-ed25519 " + base64.b64encode(blob[14:14 + size]).decode("ascii")
-    return found is None or found.get("id") != env["id"] or not verified(found, public)
+    return (found is None or found.get("id") != env["id"]
+            or not verified(found, _signer(env["signature"])))
 
 
 def refusal(data, env, now):

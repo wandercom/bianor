@@ -153,7 +153,11 @@ the node in `unwritten` with a reason: `symlink` (`MAIL/<NODE>` is a symbolic
 link, which is never written through), `not-a-directory` (it exists and is
 something else), `unwritable` (any other failure to create it or to write in
 it). It is reported and logged once per node and reason, as `{"request": null,
-"kind": "envelope-unwritten", "bot": null, "detail": "REASON: NODE"}`. Once the
+"kind": "envelope-unwritten", "bot": null, "detail": "REASON: NODE"}`. When only
+one envelope's own file is in the way, `node` is `NODE/ID` and the reason says
+why: the file there can't be read (the reasons under "Refusals"), or its
+signature can't be checked just now (`cannot-verify`). That file is left alone,
+the envelope stays due, and everything else is still written. Once the
 directory is sound a later pass writes the envelopes and lists them in
 `written`. A pass fails as a whole (exit 1, the `mail` error) only when the
 mail folder itself is missing or cannot be opened, and in Git mode for a `git`

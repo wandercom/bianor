@@ -1,6 +1,7 @@
 """Authentication across independent temporary roots."""
 import json
 import os
+import subprocess
 from unittest import mock
 
 from test_wake_contract import send
@@ -199,7 +200,12 @@ class Keys(Across):
         names = [f"a.{rid}.1.request" for rid in (held, other)]
         self.carry("a", written=names)
         ssh = envelopes.ssh
+        unfinished = subprocess.CompletedProcess(
+            [], 255, b"", b"Unable to open allowed keys file: Too many open files\r\n"
+                          b"Could not verify signature.\r\n")
         for patches in (
+                {"subprocess": mock.Mock(**{"run.return_value": unfinished,
+                                            "TimeoutExpired": subprocess.TimeoutExpired})},
                 {"tempfile": mock.Mock(**{"TemporaryDirectory.side_effect": OSError(28, "full")})},
                 {"ssh": mock.Mock(side_effect=StoreError("cannot run ssh-keygen"))}):
             with self.subTest(patches=list(patches)):
@@ -235,7 +241,7 @@ class Keys(Across):
         other = self.ok("b", "key", "create", "spare")["public"]
         self.ok("b", "key", "trust", "sender", "--node", "a", "--public", other)
         self.carried("b", ssh=ssh)
-        self.assertEqual(ssh.call_count, 3)
+        self.assertEqual(ssh.call_count, 2, "a signature by another key needs no check")
         path.write_text(original)
         self.ok("b", "key", "trust", "sender", "--node", "a", "--public",
                 next(self.root("a").glob(".signing-*/key.pub")).read_text().strip())
@@ -258,7 +264,7 @@ class Keys(Across):
                 self.cli("a", "unsigned-until", bad, code=2)
         self.assertNotIn("unsigned_until", json.loads((self.root("a") / "state.json").read_text()))
 
-    def rotate_between_file_and_record(self, repo_a=None, repo_b=None):
+    def rotate_between_file_and_record(self, repo_a=None, repo_b=None, meanwhile=None):
         """The pass stops after the file is out; the key is replaced before the next one."""
         self.listen("b")
         self.enroll("a", "b", "sender")
@@ -272,24 +278,59 @@ class Keys(Across):
         public = self.ok("a", "key", "create", "sender")["public"]
         self.ok("b", "key", "trust", "sender", "--node", "a", "--public", public)
         self.carry("b", refused=[dict(file=name + ".json", reason="bad-signature")], repo=repo_b)
+        if meanwhile:
+            meanwhile(name)
         self.carry("a", written=[name], repo=repo_a)
         self.carry("b", taken=[name], repo=repo_b)
-        copy, = self.ok("b", "status")["open"]
-        self.assertEqual(copy["authentication"], {name: "signed"})
+        self.assertIn({name: "signed"},
+                      [r.get("authentication") for r in self.ok("b", "status")["open"]])
         return name
 
     def test_rotation_in_folder(self):
         name = self.rotate_between_file_and_record()
         self.assertEqual([p.name for p in (self.mail / "b").iterdir()], [name + ".json"])
 
-    def test_rotation_in_git_adds_a_commit(self):
+    def git_mail(self):
         from test_wake_across_git import GitMail
         fixture = GitMail()
         fixture.home, fixture.environment = self.home, self.environment
         fixture.repositories()
-        name = self.rotate_between_file_and_record(fixture.a, fixture.b)
-        log = fixture.git(fixture.a, "log", "--format=%s", "--", f"b/{name}.json")
+        return fixture
+
+    def test_rotation_in_git_adds_a_commit(self):
+        mail = self.git_mail()
+        name = self.rotate_between_file_and_record(mail.a, mail.b)
+        log = mail.git(mail.a, "log", "--format=%s", "--", f"b/{name}.json")
         self.assertEqual(len(log.splitlines()), 2)
+
+    def unreadable_for_a_while(self, a=None, b=None):
+        def check(name):
+            path = (a or self.mail) / "b" / (name + ".json")
+            path.chmod(0)
+            rid = self.ok("a", *send("X@b", sender="other"))["request"]
+            other = f"a.{rid}.1.request"
+            self.carry("a", written=[other], repo=a,
+                       unwritten=[{"node": "b/" + name, "reason": "unreadable"}])
+            self.carry("a", repo=a)
+            self.carry("b", taken=[other], repo=b,
+                       refused=[] if b else [{"file": name + ".json", "reason": "unreadable"}])
+            path.chmod(0o644)
+        self.rotate_between_file_and_record(a, b, meanwhile=check)
+
+    def test_due_mail_waits_until_its_file_can_be_read(self):
+        self.unreadable_for_a_while()
+
+    def test_due_mail_waits_until_its_file_can_be_read_in_git(self):
+        mail = self.git_mail()
+        self.unreadable_for_a_while(mail.a, mail.b)
+
+    def test_due_mail_waits_until_its_signature_can_be_checked(self):
+        def unchecked(name):
+            result = self.carried("a", verified=mock.Mock(
+                side_effect=StoreError("cannot run ssh-keygen")))
+            self.assertEqual((result["written"], result["unwritten"]),
+                             ([], [{"node": "b/" + name, "reason": "cannot-verify"}]))
+        self.rotate_between_file_and_record(meanwhile=unchecked)
 
     def test_answers_with_one_id_are_counted_per_destination(self):
         """An answer that is held back must not be dropped because another with its id went out."""
@@ -338,8 +379,5 @@ class Keys(Across):
         self.round_trip()
 
     def test_git(self):
-        from test_wake_across_git import GitMail
-        fixture = GitMail()
-        fixture.home, fixture.environment = self.home, self.environment
-        fixture.repositories()
-        self.round_trip(fixture.a, fixture.b)
+        mail = self.git_mail()
+        self.round_trip(mail.a, mail.b)
