@@ -55,23 +55,36 @@ def _has_state_shape(data):
             and isinstance(data.get("events"), list))
 
 
-def _holder_labels(req):
+def _holder_from_pairs(pairs):
+    # Require the same unique text keys as a holder stored as a JSON object.
+    if not all(isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str)
+               for pair in pairs):
+        raise ValueError("invalid holder field pair")
+    holder = _unique_fields(pairs)
+    if not isinstance(holder.get("bot"), str):
+        raise ValueError("missing or non-text holder label")
+    return holder
+
+
+def _restore_holders(req):
+    """Restore field-pair turns in place and yield holder and route labels to check."""
     # A hand-over moves the current holder into the "Handed on from:" line
     # and copies the next holder from the request's route.
     holders = req.get("holders")
     if isinstance(holders, list):
-        for holder in holders:
+        for index, holder in enumerate(holders):
+            if isinstance(holder, list):
+                holder = _holder_from_pairs(holder)
+                holders[index] = holder
             if isinstance(holder, dict):
                 yield holder.get("bot")
-            elif isinstance(holder, list):
-                # lifecycle.view also accepts turns stored as arrays of field pairs.
-                yield dict(holder).get("bot")
     route = req.get("to")
     if isinstance(route, list):
         yield from route
 
 
 def _request_error(requests):
+    """Validate and normalize before the transaction snapshot to avoid a write on load."""
     seen = set()
     for req in requests:
         rid = req.get("id") if isinstance(req, dict) else None
@@ -85,7 +98,7 @@ def _request_error(requests):
         seen.add(rid)
 
         try:
-            for bot in _holder_labels(req):
+            for bot in _restore_holders(req):
                 if isinstance(bot, str) and bot and bot.splitlines() != [bot]:
                     return "multiline holder label"
         except (TypeError, ValueError):
