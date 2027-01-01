@@ -30,5 +30,7 @@
 - Don't add backwards-compatibility shims pre-GA; break cleanly and bump the tag
 
 ## Release
-- Manual: `cargo test --workspace` → commit → `git push` → `git tag -a vX.Y.Z` → `git push --tags` → `fly deploy --remote-only` → live `/health` and round-trip smoke curl
+- Manual: `cargo test --workspace` → `cargo build -p herald-server && python3 tests/account_tier_http.py target/debug/herald-server` → commit → `git push` → `git tag -a vX.Y.Z` → `git push --tags` → `fly deploy --remote-only` → live `/health` and round-trip smoke curl
+- Billing: Stripe's webhook must send `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `customer.subscription.updated` and `customer.subscription.deleted`. An event only makes the relay ask Stripe for the present state, so copies and late events do no harm
+- `fly ssh console -C "herald-server paid-accounts"` lists each account with a paid tier and the tier that Stripe says is paid for. It changes nothing
 - No CI/CD on the herald repo today; managed local gate via `cargo test --workspace`

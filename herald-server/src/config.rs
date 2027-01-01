@@ -16,11 +16,13 @@ pub struct Config {
     pub stripe_api_key: Option<String>,
     /// Stripe webhook signing secret. Required for webhook verification.
     pub stripe_webhook_secret: Option<String>,
+    /// Where Stripe's API is. Only tests point STRIPE_API_URL elsewhere.
+    pub stripe_api_url: String,
     /// Base URL for Stripe checkout success/cancel redirects.
     pub base_url: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tier {
     Free,
     Standard,
@@ -125,6 +127,12 @@ impl Config {
             .ok()
             .filter(|s| !s.is_empty());
 
+        // The Stripe key goes to this address, so nothing but a test's own may replace it.
+        let stripe_api_url = std::env::var("STRIPE_API_URL")
+            .ok()
+            .filter(|url| url.starts_with("http://127.0.0.1:"))
+            .unwrap_or_else(|| "https://api.stripe.com".to_string());
+
         let base_url = std::env::var("HERALD_BASE_URL")
             .unwrap_or_else(|_| "https://proxy.herald.tools".to_string());
 
@@ -135,6 +143,7 @@ impl Config {
             register_secret,
             stripe_api_key,
             stripe_webhook_secret,
+            stripe_api_url,
             base_url,
         }
     }
