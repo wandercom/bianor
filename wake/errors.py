@@ -12,7 +12,11 @@ class StoreError(Exception):
 
 
 class KeyToolError(StoreError):
-    """``ssh-keygen`` ran and said no, which is an answer and not a failure to run it."""
+    """``ssh-keygen`` ran and failed; ``said`` is what it wrote, which is not for output."""
+
+    def __init__(self, said=""):
+        super().__init__("ssh-keygen failed")
+        self.said = said
 
 
 class MailError(Exception):

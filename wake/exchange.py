@@ -170,10 +170,12 @@ def note_unwritten(data, written, unwritten, now):
 
     ``unwritten`` is ``{node: reason}`` from ``mailfolder.write``. Its
     envelopes were not marked and stay due; a later pass writes them once the
-    directory is sound, and that write clears what was reported here.
+    directory is sound, and that write clears what was reported here. A name
+    with a ``/`` is one envelope, cleared as soon as nothing is wrong with it.
     """
     seen = data.get("mail", {}).get("unwritten", {})
-    for node in {env["to_node"] for env in written} & set(seen):
+    whole = {name for name in seen if "/" in name and name not in unwritten}
+    for node in ({env["to_node"] for env in written} | whole) & set(seen):
         del seen[node]
     report = []
     for node, reason in sorted(unwritten.items()):
