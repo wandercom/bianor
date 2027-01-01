@@ -24,7 +24,7 @@ import pwd
 import sys
 from datetime import datetime, timezone
 
-from . import clock, errors, lifecycle, text
+from . import clock, errors, lifecycle, store, text
 from .errors import StoreError, UsageError
 
 SETTINGS_SCHEMA = "bianor-audit/1"
@@ -33,7 +33,7 @@ _KEYS = {"schema", "roots", "admins", "readers", "looks", "runs_as"}
 _PLAIN = ("handed-on", "delivered", "timed-out", "carried", "late-answer")
 KINDS = ("sent", "handed-on", "delivered", "acknowledged", "declined", "done", "timed-out",
          "unclaimed", "wake-attempt-failed", "wake-failed", "carried", "late-answer",
-         "envelope-taken", "envelope-refused", "envelope-unwritten")
+         "envelope-taken", "envelope-refused", "envelope-unwritten", "signing-failed")
 # On a copy these repeat, or guess at, what the root that sent the request decides.
 _SENDER_DECIDES = ("sent", "handed-on", "timed-out", "unclaimed")
 # These happen where the bot is and reach the sender's root later.
@@ -104,7 +104,9 @@ def _state(name, root):
     path = os.path.join(root, "state.json")
     try:
         with open(path, encoding="utf-8") as handle:
-            data = json.load(handle)
+            # Check even fields audit never displays, including overflowing exponents.
+            data = json.load(handle, parse_float=store._finite_float,
+                             parse_constant=store._finite_float)
     except (OSError, ValueError, RecursionError) as exc:
         raise StoreError("cannot read root %s: %s" % (name, exc))
     if not isinstance(data, dict) or not {"bots", "requests", "events"} <= set(data):
@@ -217,7 +219,9 @@ class Record:
         for e in self.events:
             home = e["bot"].rpartition("@")[2] if e["bot"] else None
             if e["kind"] in _SENDER_DECIDES:
-                e["repeat"] = e["message"] != e["thread"] and e["thread"] in self.messages
+                e["repeat"] = (e["message"] != e["thread"]
+                               and (e["kind"] in ("timed-out", "unclaimed")
+                                    or e["thread"] in self.messages))
             else:
                 e["repeat"] = (e["kind"] in _ANSWERS and home != e["place"]
                                and (e["thread"], e["turn"], e["kind"], e["bot"], home) in answered)
@@ -263,7 +267,7 @@ class Record:
                 "holder": None if req["state"] == lifecycle.UNCLAIMED
                 else full_name(lifecycle.holder(req), place),
                 "sent_at": req["created"],
-                "late": waiting and now > clock.parse(req["ack_by"])}
+                "late": waiting and clock.order_key(now) > clock.order_key(clock.parse(req["ack_by"]))}
 
     def rows(self, now, since=None, bot=None):
         """One row for each thread, newest first; with ``bot``, those it sent or was given."""
@@ -277,7 +281,8 @@ class Record:
             if ((bot is None or bot == row["from"] or bot in given)
                     and _since(row["sent_at"], since)):
                 found.append(row)
-        return sorted(found, key=lambda r: (clock.parse(r["sent_at"]), r["message"]), reverse=True)
+        return sorted(found, key=lambda r: (clock.order_key(clock.parse(r["sent_at"])), r["message"]),
+                      reverse=True)
 
     def steps(self, thread):
         """What happened in one thread, in order. A bot's own words are left out and marked."""
@@ -454,7 +459,7 @@ def _admin(given, found, who):
         answer = {"ok": False, "reason": "unknown-message"} if message is None else dict(
             record.row(about, now), body=message["req"]["body"], answers=[
                 {"at": e["at"], "kind": e["kind"], "bot": e["bot"], "words": e["detail"]}
-                for e in record.happened[message["thread"]]
+                for e in record.happened.get(message["thread"], [])
                 if e["message"] == about and _has_words(e)])
     note_look(found["looks"], who, given.command, about, why)
     if given.command == "looks":

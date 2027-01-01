@@ -1,4 +1,7 @@
+use std::env::VarError;
 use std::time::Duration;
+
+use rand::RngCore;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -91,32 +94,35 @@ impl Config {
         let listen_addr =
             std::env::var("HERALD_LISTEN_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
 
-        let key_hex = std::env::var("HERALD_ENCRYPTION_KEY").unwrap_or_else(|_| {
-            if std::env::var("HERALD_DEV_MODE").is_ok() {
-                tracing::warn!("HERALD_ENCRYPTION_KEY not set, generating ephemeral key (dev mode)");
-                let mut key = [0u8; 32];
-                use rand::RngCore;
-                rand::thread_rng().fill_bytes(&mut key);
-                hex::encode(key)
-            } else {
-                panic!(
-                    "HERALD_ENCRYPTION_KEY must be set (64 hex chars). \
-                     Set HERALD_DEV_MODE=1 to generate an ephemeral key for development."
-                );
-            }
-        });
-
-        let key_bytes = hex::decode(&key_hex).expect("HERALD_ENCRYPTION_KEY must be valid hex");
+        const INVALID_KEY: &str =
+            "HERALD_ENCRYPTION_KEY must be exactly 32 bytes (64 hex characters)";
         let mut service_encryption_key = [0u8; 32];
-        service_encryption_key.copy_from_slice(&key_bytes[..32]);
+        match std::env::var("HERALD_ENCRYPTION_KEY") {
+            Ok(key_hex) => hex::decode_to_slice(key_hex, &mut service_encryption_key)
+                .unwrap_or_else(|_| panic!("{INVALID_KEY}")),
+            Err(VarError::NotUnicode(_)) => panic!("{INVALID_KEY}"),
+            Err(VarError::NotPresent) if std::env::var("HERALD_DEV_MODE").is_ok() => {
+                tracing::warn!(
+                    "HERALD_ENCRYPTION_KEY not set, generating ephemeral key (dev mode)"
+                );
+                rand::thread_rng().fill_bytes(&mut service_encryption_key);
+            }
+            Err(VarError::NotPresent) => panic!(
+                "HERALD_ENCRYPTION_KEY must be set (64 hex chars). \
+                 Set HERALD_DEV_MODE=1 to generate an ephemeral key for development."
+            ),
+        }
 
-        let register_secret = std::env::var("HERALD_REGISTER_SECRET").ok()
+        let register_secret = std::env::var("HERALD_REGISTER_SECRET")
+            .ok()
             .filter(|s| !s.is_empty());
 
-        let stripe_api_key = std::env::var("STRIPE_API_KEY").ok()
+        let stripe_api_key = std::env::var("STRIPE_API_KEY")
+            .ok()
             .filter(|s| !s.is_empty());
 
-        let stripe_webhook_secret = std::env::var("STRIPE_WEBHOOK_SECRET").ok()
+        let stripe_webhook_secret = std::env::var("STRIPE_WEBHOOK_SECRET")
+            .ok()
             .filter(|s| !s.is_empty());
 
         let base_url = std::env::var("HERALD_BASE_URL")

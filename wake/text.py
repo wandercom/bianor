@@ -1,4 +1,5 @@
-"""Names, text cleaning and the block a model reads."""
+"""Names, text cleaning, request blocks and adapter notices."""
+import os
 import re
 import shlex
 import unicodedata
@@ -12,6 +13,8 @@ LINE_SEPARATORS = "\u2028\u2029"
 
 _BOT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _NODE = re.compile(r"[a-z0-9-]{1,32}")
+# Unicode Cc consists of C0, DEL and C1. Only LF survives in a body.
+_BODY_CONTROLS = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 
 
 def is_bot(name):
@@ -67,11 +70,60 @@ def clean(text, keep_newline=False):
     as line breaks); any other field must stay on one line, or it could write
     a line of its own into the header of the rendered block.
     """
-    return "".join(
-        ch for ch in text
-        if (keep_newline and ch == "\n")
-        or (unicodedata.category(ch) != "Cc"
-            and (keep_newline or ch not in LINE_SEPARATORS))
+    if keep_newline:
+        # Rendering holds the store lock. Avoid rebuilding large, clean bodies.
+        return _BODY_CONTROLS.sub("", text)
+    return "".join(ch for ch in text
+                   if unicodedata.category(ch) != "Cc" and ch not in LINE_SEPARATORS)
+
+
+# Adapters drop controls other than LF. Escape every Cc allowed in a path
+# (all except NUL), along with the command delimiter and Unicode line separators.
+# UTF-8 cannot encode the surrogate escapes Python uses for raw filesystem bytes.
+_PATH_ESCAPES = re.compile(r"[`\x01-\x1f\x7f-\x9f\udc80-\udcff" + LINE_SEPARATORS + r"]+")
+
+
+def _quote_path(path):
+    """Quote a path for sh so it stays on one line and survives adapter cleanup."""
+    if not _PATH_ESCAPES.search(path):
+        return shlex.quote(path)
+    parts = _PATH_ESCAPES.split(path)
+    # Only generated escapes enter the format string. Other text stays in %s arguments.
+    # POSIX printf accepts octal byte escapes in its format string.
+    escapes = {10: r"\n", 13: r"\r"}
+    runs = [
+        "".join(escapes.get(byte, f"\\{byte:03o}") for byte in os.fsencode(run))
+        for run in _PATH_ESCAPES.findall(path)
+    ]
+    fmt = "%s".join(["", *runs, ""])
+    return f'"$(printf \'{fmt}\' {shlex.join(parts)})"'
+
+
+def _command_parts(program, root):
+    """Shell text before and after a status or reply command and its arguments."""
+    if program.endswith("\n") or root.endswith("\n"):
+        # Command substitution strips trailing LFs. Protect both paths with
+        # a sentinel, then remove it inside a subshell local to the command.
+        paths = f"{_quote_path(program + '_')} {_quote_path(root + '_')}"
+        return f'(set -- {paths}; "${{1%_}}" --root "${{2%_}}"', ")"
+    return f"{_quote_path(program)} --root {_quote_path(root)}", ""
+
+
+def render_notice(env):
+    """Build a single line from the runner's local ID and paths, without the block."""
+    rid = env.get("BIANOR_WAKE_REQUEST", "")
+    if not re.fullmatch(r"r-[0-9a-f]{10}", rid):  # wake.lifecycle.fresh_id
+        raise ValueError("missing or invalid BIANOR_WAKE_REQUEST")
+    program = env.get("BIANOR_WAKE_BIN")
+    root = env.get("BIANOR_WAKE_ROOT")
+    if not program or not root:
+        raise ValueError("BIANOR_WAKE_BIN and BIANOR_WAKE_ROOT are required")
+    prefix, suffix = _command_parts(program, root)
+    return (
+        f"{HEADER} Request {rid} is waiting. Read it with `{prefix} status {rid}{suffix}`. "
+        "Check request.to and request.state. Reply only if this session's bot still "
+        "holds the open request. Use --bot with this session's own registered bot "
+        "name for ack, decline or done."
     )
 
 
@@ -82,25 +134,28 @@ def render(req, bot, now, program, root):
     """
     left = 0
     if req["ack_by"]:
-        left = max(0, int((clock.parse(req["ack_by"]) - now).total_seconds()))
+        left = max(0, clock.whole_seconds(now, clock.parse(req["ack_by"])))
     lines = [
         HEADER,
         "Request: %s" % req["id"],
-        "From: %s" % req["from"],
-        "Subject: %s" % req["subject"],
+        "From: %s" % clean(str(req["from"])),
+        "Subject: %s" % clean(req["subject"]),
         "Acknowledge within: %d seconds" % left,
     ]
-    earlier = [h["bot"] for h in req["holders"][:-1]]
+    earlier = [h["bot"] for h in req.get("holders", [])[:-1]]
     if earlier:
         lines.append("Handed on from: %s" % ", ".join(earlier))
     body = req["body"]
+    if not isinstance(body, str):
+        raise TypeError("request body must be a string")
+    body = clean(body, keep_newline=True)
     if not body.endswith("\n"):
         body += "\n"
     rid = req["id"]
-    prefix = f"{shlex.quote(program)} --root {shlex.quote(root)}"
+    prefix, suffix = _command_parts(program, root)
     last = (
-        f"To take this request run `{prefix} ack {rid} --bot {bot}`; to refuse it run "
-        f"`{prefix} decline {rid} --bot {bot} --reason TEXT`; when finished run "
-        f"`{prefix} done {rid} --bot {bot} --result TEXT`."
+        f"To take this request run `{prefix} ack {rid} --bot {bot}{suffix}`; to refuse it run "
+        f"`{prefix} decline {rid} --bot {bot} --reason TEXT{suffix}`; when finished run "
+        f"`{prefix} done {rid} --bot {bot} --result TEXT{suffix}`."
     )
     return "\n".join(lines) + "\n\n" + body + last + "\n"

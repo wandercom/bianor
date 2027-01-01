@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Type the request on stdin into one tmux pane as a bracketed paste, then Enter.
 
-    tmux-type --socket NAME|PATH --target PANE
+    tmux-type --socket NAME|PATH --target PANE [--notice]
+
+With --notice, ignore stdin and send a one-line notice with a command to read the request.
 
 PANE is a pane id (%3) or SESSION:WINDOW.PANE (session by exact name, window
 and pane by index). Typing into the wrong pane is the damaging failure, so the
@@ -28,13 +30,24 @@ TURN_RESERVE = 6.0  # budget kept back, once we hold the turn, for the tmux call
 ENTER_GAP = 0.3     # lets a TUI finish the paste before it sees Enter
 
 
+def diagnose(message):
+    if sys.stderr is None or getattr(sys.stderr, "closed", False):
+        return
+    try:
+        sys.stderr.write("tmux-type: %s\n" % message)
+        sys.stderr.flush()
+    except OSError:
+        # A retry at interpreter shutdown would replace the exit status with 120.
+        sys.stderr = None
+
+
 class Refused(Exception):
     """A reason to exit 1; its text goes to stderr."""
 
 
 class Args(argparse.ArgumentParser):
     def error(self, message):
-        sys.stderr.write("tmux-type: %s\n" % message)
+        diagnose(" ".join(message.splitlines()))
         sys.exit(2)
 
 
@@ -47,7 +60,8 @@ class Tmux:
         self.deadline = time.monotonic() + BUDGET
         self.env = {k: v for k, v in os.environ.items() if k != "TMUX"}
 
-    def run(self, *args, data=None):
+    def run(self, *args, data=b""):
+        # Never let a tmux client inherit the unread request in notice mode.
         left = min(PER_CALL, self.deadline - time.monotonic())
         if left <= 0:
             raise Refused("out of time")
@@ -62,6 +76,12 @@ class Tmux:
         if done.returncode != 0:
             err = done.stderr.decode("utf-8", "replace").strip().splitlines()
             raise Refused("tmux %s failed: %s" % (args[0], err[0] if err else done.returncode))
+        if args[0] == "list-panes":
+            # Replacement decoding could turn invalid bytes into a matching session name.
+            try:
+                return done.stdout.decode("utf-8")
+            except UnicodeDecodeError:
+                raise Refused("tmux list-panes returned invalid UTF-8; nothing typed")
         return done.stdout.decode("utf-8", "replace")
 
 
@@ -76,13 +96,21 @@ def resolve(tmux, target):
                        "#{pane_input_off} #{pane_synchronized} #{session_name}")
     found = {}  # a pane of grouped sessions is listed once per session: one pane
     # Only LF separates records. Unicode line separators can be part of a session name.
+    if listing and not listing.endswith("\n"):
+        raise Refused("incomplete tmux list-panes output: missing final newline")
     records = listing.removesuffix("\n").split("\n") if listing else []
     for line in records:
         if not line:
             raise Refused("unexpected blank record in tmux list-panes")
-        pane, window, index, in_mode, dead, input_off, sync, session = line.split(" ", 7)
+        fields = line.split(" ", 7)
+        if len(fields) != 8:
+            raise Refused("incomplete tmux list-panes record: expected 8 fields")
+        pane, window, index, in_mode, dead, input_off, sync, session = fields
         if by_id and pane == target or named and (session, window, index) == named.groups():
-            found.setdefault(pane, (in_mode, dead, input_off, sync))
+            flags = (in_mode, dead, input_off, sync)
+            if pane in found and found[pane] != flags:
+                raise Refused("pane %s has conflicting status flags; nothing typed" % pane)
+            found[pane] = flags
     if len(found) != 1:
         raise Refused("target %r is not exactly one pane (%d found)" % (target, len(found)))
     pane, (in_mode, dead, input_off, sync) = next(iter(found.items()))
@@ -158,14 +186,24 @@ def main():
     parser = Args(prog="tmux-type", allow_abbrev=False)
     parser.add_argument("--socket", required=True)
     parser.add_argument("--target", required=True)
+    parser.add_argument("--notice", action="store_true", help="send only a request notice")
     opts = parser.parse_args()
     try:
-        text = clean(sys.stdin.buffer.read().decode("utf-8"))
+        if opts.notice:
+            from pathlib import Path
+            sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+            from wake.text import render_notice
+            text = render_notice(os.environ)
+        else:
+            text = clean(sys.stdin.buffer.read().decode("utf-8"))
     except UnicodeDecodeError:
-        sys.stderr.write("tmux-type: stdin is not UTF-8\n")
+        diagnose("stdin is not UTF-8")
+        return 1
+    except ValueError as exc:
+        diagnose(exc)
         return 1
     if not text.strip():
-        sys.stderr.write("tmux-type: nothing to type (empty request)\n")
+        diagnose("nothing to type (empty request)")
         return 1
     tmux = Tmux(opts.socket)
     buffer = "bianor-%d-%s" % (os.getpid(), secrets.token_hex(4))
@@ -184,7 +222,7 @@ def main():
         time.sleep(ENTER_GAP)
         tmux.run("send-keys", "-t", pane, "Enter")
     except Refused as exc:
-        sys.stderr.write("tmux-type: %s\n" % exc)
+        diagnose(exc)
         return 1
     return 0
 

@@ -1,5 +1,7 @@
 """Exceptions that the command line turns into exit codes."""
 
+from copy import deepcopy
+
 
 class UsageError(Exception):
     """The caller gave something invalid; exit code 2."""
@@ -23,11 +25,42 @@ class GitError(Exception):
         super().__init__(message)
         self.step = step
 
+    def __reduce__(self):
+        """Restore edited args separately from the two constructor arguments."""
+        return type(self), (self.step, ""), (self.args, self.__dict__)
+
+    def __deepcopy__(self, memo):
+        """Copy each argument and the metadata at their original nesting depth."""
+        snapshot = type(self)(self.step, "")
+        memo[id(self)] = snapshot
+        args = self.args
+        # Copy deeply nested arguments outside the tuple's extra stack frames.
+        # Let deepcopy handle tuple reuse, cycles and the source tuple's lifetime.
+        if id(args) not in memo:
+            for arg in args:
+                memo[id(arg)] = deepcopy(arg, memo)
+        snapshot.__setstate__((deepcopy(args, memo), deepcopy(self.__dict__, memo)))
+        return snapshot
+
+    def __setstate__(self, state):
+        """On PyPy, updating __dict__ alone leaves the exception message blank."""
+        if isinstance(state, dict):  # Older pickles used a plain dictionary.
+            attributes = state.copy()
+            args = attributes.pop("args", self.args)
+        else:
+            args, attributes = state
+        self.args = args
+        self.__dict__.update(attributes)
+
 
 def shown(exc):
     """The JSON object printed on stderr for a failed pass or a failed step of a loop."""
+    if isinstance(exc, UsageError):
+        return {"error": "usage", "message": str(exc)}
     if isinstance(exc, GitError):
         return {"error": "git", "step": exc.step, "message": str(exc)}
     if isinstance(exc, MailError):
         return {"error": "mail", "message": str(exc)}
+    if isinstance(exc, StoreError):
+        return {"error": "internal", "message": str(exc)}
     return {"error": "internal", "message": "%s: %s" % (type(exc).__name__, exc)}

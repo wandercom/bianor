@@ -28,8 +28,18 @@ MAX_WAKE_ATTEMPTS = 3
 CLAIM_STALE_SECONDS = 45
 
 
+def _stamp(now, seconds=0):
+    """Whole-second offsets leave the fractional digits of the UTC clock intact."""
+    _, tail = clock.order_key(now)
+    moment = now + timedelta(seconds=seconds) if seconds else now
+    stamp = clock.format(moment)
+    if not tail:
+        return stamp
+    return "%s.%06d%sZ" % (stamp[:19], moment.microsecond, tail)
+
+
 def _event(now, rid, kind, bot, detail=None):
-    return {"at": clock.format(now), "request": rid, "kind": kind, "bot": bot, "detail": detail}
+    return {"at": _stamp(now), "request": rid, "kind": kind, "bot": bot, "detail": detail}
 
 
 event = _event  # for the modules that log what happens to mail
@@ -54,7 +64,7 @@ def new_request(rid, key, sender, to, subject, body, ack_within, escalate, now):
     req = {
         "id": rid, "key": key, "from": sender, "to": list(to), "subject": subject,
         "body": body, "ack_within": ack_within, "escalate": escalate,
-        "created": clock.format(now), "state": SENT, "idx": 0, "ack_by": None,
+        "created": _stamp(now), "state": SENT, "idx": 0, "ack_by": None,
         "holders": [], "result": None, "attempts": 0, "claim": None,
     }
     _begin_turn(req, 0, now)
@@ -79,12 +89,12 @@ def received(rid, sender, bot, subject, body, ack_by, origin, now):
 
 def _begin_turn(req, idx, now):
     try:
-        deadline = now + timedelta(seconds=req["ack_within"])
+        deadline = _stamp(now, req["ack_within"])
     except OverflowError:
         raise UsageError("acknowledgement deadline exceeds the supported date range") from None
     req.update(idx=idx, state=SENT, attempts=0, claim=None,
-               ack_by=clock.format(deadline))
-    req["holders"].append({"bot": req["to"][idx], "from": clock.format(now),
+               ack_by=deadline)
+    req["holders"].append({"bot": req["to"][idx], "from": _stamp(now),
                            "until": None, "outcome": None})
 
 
@@ -100,7 +110,7 @@ def _pass_on(req, now, outcome, detail):
     else:
         req.update(state=UNCLAIMED, ack_by=None, claim=None)
         events.append(_event(now, rid, "unclaimed", None, "escalate: %s" % req["escalate"]))
-    turn["until"], turn["outcome"] = clock.format(now), outcome
+    turn["until"], turn["outcome"] = _stamp(now), outcome
     return events
 
 
@@ -109,7 +119,8 @@ def apply_due(req, now):
 
     Acknowledged, done and unclaimed requests are never handed on by time.
     """
-    if req["state"] in (SENT, DELIVERED) and now > clock.parse(req["ack_by"]):
+    if (req["state"] in (SENT, DELIVERED)
+            and clock.order_key(now) > clock.order_key(clock.parse(req["ack_by"]))):
         return _pass_on(req, now, "timed-out", "no ack by %s" % req["ack_by"])
     return []
 
@@ -159,7 +170,7 @@ def done(req, bot, result, now):
     if req["state"] != ACKNOWLEDGED:
         return {"ok": False, "reason": "not-acknowledged"}, events
     turn = req["holders"][-1]
-    turn["until"], turn["outcome"] = clock.format(now), "done"
+    turn["until"], turn["outcome"] = _stamp(now), "done"
     req.update(state=DONE, result=result, ack_by=None, claim=None)
     events.append(_event(now, req["id"], "done", bot, result))
     return {"ok": True, "request": req["id"], "state": DONE, "to": bot}, events

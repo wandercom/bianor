@@ -1,8 +1,12 @@
 """``serve``: run ``tick`` every few seconds until stopped; the loop ``carry`` shares."""
+import codecs
+import io
 import json
+import os
 import signal
 import sys
 import time
+from contextlib import ExitStack
 
 from . import delivery, errors
 
@@ -12,8 +16,33 @@ SLICE = 0.2  # longest sleep between looks at the stop flag
 
 
 def _line(out, obj):
-    out.write(json.dumps(obj) + "\n")
-    out.flush()  # a reader on a pipe must see the line while serve keeps running
+    line = json.dumps(obj) + "\n"
+    stream = out
+    try:
+        # With -u the text wrapper can report success even when a nonblocking
+        # FileIO writes only a prefix or returns None. Check its byte count.
+        raw = getattr(out, "buffer", None)
+        if isinstance(raw, io.FileIO) and not os.get_blocking(raw.fileno()):
+            # Let the existing wrapper emit any initial BOM just once, even
+            # when other CLI commands share stdout before or after serve.
+            out.write("")
+            out.flush()
+            encoder = codecs.getincrementalencoder(out.encoding)(out.errors)
+            encoder.encode("")
+            line = encoder.encode(line)
+            stream = raw
+        if stream.write(line) != len(line):
+            raise BrokenPipeError("incomplete report")
+        stream.flush()  # a reader must see the line while serve keeps running
+    except BlockingIOError as exc:
+        raise BrokenPipeError("blocked report") from exc
+
+
+def discard_stdout(out):
+    if out is sys.stdout:
+        # Python retries buffered output at shutdown, overriding exit 1 on failure.
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), out.fileno())
 
 
 def serve(store, every, out, program):
@@ -42,6 +71,7 @@ def loop(every, out, step):
     the code in a plain variable (no lock, so it cannot deadlock against the
     thread it interrupts, and it does not raise, so a step is never cut inside
     a transaction); the loop sleeps in short slices and looks at it.
+    The caller's signal handlers are restored when the loop exits.
     """
     code = []
 
@@ -49,19 +79,25 @@ def loop(every, out, step):
         if not code:
             code.append(0 if signum == signal.SIGTERM else 130)
 
-    signal.signal(signal.SIGTERM, on_signal)
-    signal.signal(signal.SIGINT, on_signal)
-    while not code:
-        try:
-            line = step(lambda: bool(code))
-            if line is not None:
-                _line(out, line)
-        except BrokenPipeError:
-            return 1  # nobody reads our output any more
-        except Exception as exc:  # never a traceback, never stop the loop
-            sys.stderr.write(json.dumps(errors.shown(exc)) + "\n")
-            sys.stderr.flush()
-        until = time.monotonic() + every
-        while not code and time.monotonic() < until:
-            time.sleep(min(SLICE, max(0.0, until - time.monotonic())))
+    with ExitStack() as restore:
+        # Install SIGINT first and restore it last so Ctrl-C cannot
+        # interrupt either change to the SIGTERM handler.
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            restore.callback(signal.signal, signum, signal.getsignal(signum))
+            signal.signal(signum, on_signal)
+
+        while not code:
+            try:
+                line = step(lambda: bool(code))
+                if line is not None:
+                    _line(out, line)
+            except BrokenPipeError:
+                discard_stdout(out)
+                return 1  # the report could not be written
+            except Exception as exc:  # never a traceback, never stop the loop
+                sys.stderr.write(json.dumps(errors.shown(exc)) + "\n")
+                sys.stderr.flush()
+            until = time.monotonic() + every
+            while not code and time.monotonic() < until:
+                time.sleep(min(SLICE, max(0.0, until - time.monotonic())))
     return code[0]

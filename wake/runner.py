@@ -1,4 +1,5 @@
 """Run one wake command as a bounded child process."""
+import codecs
 import os
 import signal
 import subprocess
@@ -18,13 +19,31 @@ def _first_line(handle):
     decide when the command has finished (a background child may keep it open),
     and a chatty command cannot fill our memory.
     """
-    handle.seek(0)
-    raw = handle.read(_STDERR_READ).decode("utf-8", "replace")
-    for line in raw.splitlines():
-        line = text.clean(line).strip()
-        if line:
-            return line[:REASON_CHARS]
-    return ""
+    # Read only the bytes present at exit, without moving a background
+    # writer's shared file offset or following its later output.
+    fd = handle.fileno()
+    size = os.fstat(fd).st_size
+    offset = 0
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    reason = ""
+    while offset < size:
+        chunk = os.pread(fd, min(_STDERR_READ, size - offset), offset)
+        offset += len(chunk)
+        raw = decoder.decode(chunk, final=offset == size or not chunk)
+        if not reason:
+            raw = raw.lstrip()
+        for part in raw.splitlines(keepends=True):
+            reason += text.clean(part)
+            reason = reason.lstrip()
+            # Spaces at the cap may be internal if more text follows.
+            if len(reason.rstrip()) >= REASON_CHARS:
+                return reason[:REASON_CHARS]
+            reason = reason[:REASON_CHARS]
+            if reason and part[-1] in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029":
+                return reason.rstrip()
+        if not chunk:
+            break
+    return reason.rstrip()
 
 
 def _with_reason(summary, err):
@@ -48,7 +67,10 @@ def run(argv, stdin_text, request_id, program, root):
     # none of it, or a background child that keeps stdin open, cannot make us
     # wait on a stream. Only the command's own exit (or the limit) decides.
     with tempfile.TemporaryFile() as err, tempfile.TemporaryFile() as inp:
-        inp.write(stdin_text.encode("utf-8"))
+        try:
+            inp.write(stdin_text.encode("utf-8"))
+        except UnicodeEncodeError:
+            return False, "could not encode wake input as UTF-8"
         inp.flush()
         inp.seek(0)
         try:

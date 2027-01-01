@@ -14,15 +14,83 @@ written to a temporary name in the same directory and renamed over the old one.
 """
 import fcntl
 import json
+import math
 import os
 import tempfile
 from contextlib import contextmanager
 
 from .errors import StoreError
+from .text import is_node
 
 
 def _empty():
     return {"bots": {}, "requests": [], "events": []}
+
+
+def _unique_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError("duplicate state field %r" % key)
+        fields[key] = value
+    return fields
+
+
+def _finite_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite state number")
+    return value
+
+
+def _state_decoder():
+    return json.JSONDecoder(object_pairs_hook=_unique_fields,
+                            parse_float=_finite_float, parse_constant=_finite_float)
+
+
+def _has_state_shape(data):
+    return (isinstance(data, dict)
+            and isinstance(data.get("bots"), dict)
+            and isinstance(data.get("requests"), list)
+            and isinstance(data.get("events"), list))
+
+
+def _holder_labels(req):
+    # A hand-over moves the current holder into the "Handed on from:" line
+    # and copies the next holder from the request's route.
+    holders = req.get("holders")
+    if isinstance(holders, list):
+        for holder in holders:
+            if isinstance(holder, dict):
+                yield holder.get("bot")
+            elif isinstance(holder, list):
+                # lifecycle.view also accepts turns stored as arrays of field pairs.
+                yield dict(holder).get("bot")
+    route = req.get("to")
+    if isinstance(route, list):
+        yield from route
+
+
+def _request_error(requests):
+    seen = set()
+    for req in requests:
+        rid = req.get("id") if isinstance(req, dict) else None
+        if not isinstance(rid, str):
+            return "non-text request id"
+        # Even a trailing line break changes the ID copied from the Request header.
+        if rid and rid.splitlines() != [rid]:
+            return "multiline request id"
+        if rid in seen:
+            return "duplicate request id"
+        seen.add(rid)
+
+        try:
+            for bot in _holder_labels(req):
+                if isinstance(bot, str) and bot and bot.splitlines() != [bot]:
+                    return "multiline holder label"
+        except (TypeError, ValueError):
+            return "malformed holder record"
+    return None
 
 
 def peek_node(root):
@@ -33,10 +101,15 @@ def peek_node(root):
     """
     try:
         with open(os.path.join(root, "state.json"), encoding="utf-8") as handle:
-            name = json.load(handle).get("node")
-    except (OSError, ValueError, AttributeError, RecursionError):
+            # Decode directly to leave stack space for the duplicate check.
+            decoder = _state_decoder()
+            data = decoder.decode(handle.read())
+    except (OSError, ValueError, RecursionError):
         return None
-    return name if isinstance(name, str) else None
+    if not _has_state_shape(data) or _request_error(data["requests"]):
+        return None
+    name = data.get("node")
+    return name if is_node(name) else None
 
 
 class Store:
@@ -75,13 +148,21 @@ class Store:
     def _load(self):
         try:
             with open(self._state, encoding="utf-8") as handle:
-                data = json.load(handle)
+                # Decode directly to leave stack space for the duplicate check.
+                decoder = _state_decoder()
+                data = decoder.decode(handle.read())
         except FileNotFoundError:
             return _empty()
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             raise StoreError("cannot read %s: %s" % (self._state, exc))
-        if not isinstance(data, dict) or not {"bots", "requests", "events"} <= set(data):
+        if not _has_state_shape(data):
             raise StoreError("%s is not a bianor-wake state file" % self._state)
+        name = data.get("node")
+        if name is not None and not is_node(name):
+            raise StoreError("%s has an invalid node name" % self._state)
+        error = _request_error(data["requests"])
+        if error:
+            raise StoreError("%s has a %s" % (self._state, error))
         return data
 
     def _save(self, data):
@@ -89,7 +170,7 @@ class Store:
         try:
             fd, tmp = tempfile.mkstemp(dir=self.root, prefix=".state-", suffix=".tmp")
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(data, handle)
+                json.dump(data, handle, allow_nan=False)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp, self._state)
@@ -99,7 +180,7 @@ class Store:
                 os.fsync(dir_fd)
             finally:
                 os.close(dir_fd)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise StoreError("cannot write %s: %s" % (self._state, exc))
         finally:
             if tmp:

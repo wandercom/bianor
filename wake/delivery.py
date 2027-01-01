@@ -1,4 +1,5 @@
 """Getting a request into a session: ``wait`` (listener) and ``tick`` (command)."""
+import io
 import secrets
 import time
 from contextlib import contextmanager
@@ -23,7 +24,8 @@ def wait(store, bot, timeout, out, program):
             raise UsageError("bot %r is not registered" % bot)
     deadline = None if timeout is None else time.monotonic() + timeout
     while True:
-        blocks = []
+        batch = []
+        encoding_error = None
         with store.transaction() as data:
             now = clock.now()
             for req in data["requests"]:
@@ -34,11 +36,21 @@ def wait(store, bot, timeout, out, program):
                     data["events"].extend(lifecycle.expire_stale_claim(req, now, time.time()))
                 if (req["state"] == lifecycle.SENT and not req["claim"]
                         and lifecycle.holder(req) == bot):
-                    blocks.append(text.render(req, bot, now, program, store.root))
-                    data["events"].extend(lifecycle.mark_delivered(req, now))
-        if blocks:
-            out.write("\n".join(blocks).encode("utf-8"))
-            out.flush()
+                    batch.append(req)
+            if batch:
+                blocks = [text.render(req, bot, now, program, store.root) for req in batch]
+                try:
+                    payload = "\n".join(blocks).encode("utf-8")
+                except UnicodeEncodeError as exc:
+                    # Commit overdue handoffs and stale claim updates before raising.
+                    encoding_error = exc
+                else:
+                    for req in batch:
+                        data["events"].extend(lifecycle.mark_delivered(req, now))
+        if encoding_error is not None:
+            raise encoding_error
+        if batch:
+            _write_all(out, payload)
             return 0
         if deadline is not None:
             left = deadline - time.monotonic()
@@ -47,6 +59,22 @@ def wait(store, bot, timeout, out, program):
             time.sleep(min(POLL_SECONDS, left))
         else:
             time.sleep(POLL_SECONDS)
+
+
+def _write_all(out, payload):
+    if isinstance(out, io.BufferedWriter):
+        # Keep the payload out of Python's shutdown flush. Retrying a blocked
+        # flush there would replace the CLI's failure status with exit 120.
+        out.flush()
+        out = out.raw
+    remaining = memoryview(payload)
+    while remaining:
+        written = out.write(remaining)
+        # Unbuffered nonblocking stdout returns None when it would block.
+        if written is None or written <= 0:
+            raise OSError("listener output made no progress")
+        remaining = remaining[written:]
+    out.flush()
 
 
 @contextmanager
@@ -68,8 +96,9 @@ def tick_with_events(store, program, stop=None):
 
     ``serve`` decides "changed" from the events: a hand-over by time has no
     attempt, and it is exactly what serve exists to apply. ``stop``, if given,
-    is looked at between attempts: once true no further wake command is
-    started (one already running is never cut).
+    is checked between attempts and again after saving each claim. Shutdown
+    does not interrupt a running command. The runner's 30-second timeout
+    still applies.
     """
     added = []
     with _recorded(store, added) as data:
@@ -81,7 +110,7 @@ def tick_with_events(store, program, stop=None):
     for rid in candidates:
         if stop is not None and stop():
             break
-        outcome = _attempt(store, rid, added, program)
+        outcome = _attempt(store, rid, added, program, stop)
         if outcome:
             attempts.append(outcome)
     with _recorded(store, added) as data:
@@ -89,7 +118,7 @@ def tick_with_events(store, program, stop=None):
     return {"ok": True, "attempts": attempts}, added
 
 
-def _attempt(store, rid, added, program):
+def _attempt(store, rid, added, program, stop):
     """Claim, run and settle one wake attempt; the lock is not held while it runs."""
     token = secrets.token_hex(8)
     with _recorded(store, added) as data:
@@ -109,6 +138,13 @@ def _attempt(store, rid, added, program):
         bot = lifecycle.holder(req)
         block = text.render(req, bot, now, program, store.root)
         lifecycle.claim_attempt(req, token, time.time())
+    if stop is not None and stop():
+        # Shutdown may have arrived while saving. Release only our own claim.
+        with store.transaction() as data:
+            req = commands.find(data, rid)
+            if req is not None and req["claim"] and req["claim"]["token"] == token:
+                req["claim"] = None
+        return None
     ok, detail = runner.run(argv, block, rid, program, store.root)
     with _recorded(store, added) as data:
         now = clock.now()

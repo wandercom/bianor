@@ -119,7 +119,9 @@ def due(data, now):
                 and req.get("carried", 0) < turn):
             out.append(envelope.request(data["node"], node, req["id"], turn, bot, stamp,
                                         req["from"], req["subject"], req["body"],
-                                        req["ack_by"]))
+                                        # The six digits ``request_fits`` budgeted for; the
+                                        # ledger keeps the exact deadline.
+                                        clock.format(clock.parse(req["ack_by"]))))
     out += [item["envelope"] for item in data.get("mail", {}).get("outbox", ())
             if item["envelope"]["to_node"] in accepted]
     # A revoked author keeps pending mail until rotation. An absent key

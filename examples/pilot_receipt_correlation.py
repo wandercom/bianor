@@ -88,7 +88,11 @@ def main() -> int:
         text = sys.stdin.read(32001)
         if len(text) > 32000:
             raise ValueError("oversize fixture")
-        result = correlate(json.loads(text, object_pairs_hook=unique))
+        try:
+            value = json.loads(text, object_pairs_hook=unique)
+        except RecursionError as exc:
+            raise ValueError("fixture nesting too deep") from exc
+        result = correlate(value)
     except (ValueError, TypeError, KeyError, IndexError):
         print(json.dumps({"status": "refused", "authority": "none", "effects": 0}))
         return 1
