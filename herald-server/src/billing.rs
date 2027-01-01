@@ -474,9 +474,10 @@ async fn checkout_page(
     let more = page["has_more"].as_bool();
     match (page["data"].take(), more) {
         (serde_json::Value::Array(found), Some(more))
+            // Stripe says null for a checkout that isn't Herald's. A missing owner says nothing.
             if found.iter().all(|checkout| {
-                let owner = &checkout["client_reference_id"];
-                checkout["id"].is_string() && (owner.is_string() || owner.is_null())
+                let owner = checkout.get("client_reference_id");
+                checkout["id"].is_string() && owner.is_some_and(|o| o.is_string() || o.is_null())
             }) =>
         {
             Ok((found, more))

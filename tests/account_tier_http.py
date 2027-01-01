@@ -278,7 +278,8 @@ def exercise(binary):
                      lambda a: a.update(data=None, status=None),
                      lambda a: a.pop("has_more", a.pop("status", None)),
                      lambda a: a.update(data=[], has_more=True, status=None),
-                     each(client_reference_id=7), each(id=None))
+                     each(client_reference_id=7), each(id=None),
+                     lambda a: [c.pop("client_reference_id") for c in a.get("data", ())])
             fresh = register("garbled"), "garbled"
             assert set_tier("garbled", "pro") == 0
             Stripe.buy("garbled", "sub_garbled", "pro")
@@ -290,6 +291,8 @@ def exercise(binary):
                     *(lambda a, s=status: a.update(status=s) for status in (None, 1, "new")),
                     lambda a: a.update(id="sub_else"))
             assert tiers(*fresh) == ("pro", "pro")
+            Stripe.buy(None, "sub_unrelated", status="canceled")
+            assert deliver(ended("sub_unrelated")) == 200
 
             # The operator's comparison names who has more than they pay for, and only reads.
             register("gift")
