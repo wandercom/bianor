@@ -6,6 +6,7 @@ mod error;
 mod queue;
 mod routes;
 mod state;
+mod stripe;
 
 use std::time::Duration;
 
