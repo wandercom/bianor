@@ -6,14 +6,16 @@ encodes it, and says what is wrong with one that arrived. Field by field::
 
     v          the integer 1
     id         <from_node>.<request>.<turn>.<kind>, also the file name without .json
-    kind       request | ack | decline | done
+    kind       request | ack | decline | done | post
     from_node  the node that wrote it
-    to_node    the node it is for
+    to_node    the node it is for; for a post ``channel.NAME``
     request    the request's id on the machine that sent the request
     turn       which turn of that request the envelope belongs to, 1 or more
-    bot        the addressed bot's name on its own machine
+    bot        the addressed bot's name on its own machine; for a post its author
     at         when it was written
-    sender, subject, body, ack_by    request only
+    sender, ack_by    request only
+    subject, body     request and post
+    thread     optional, post only: the id of the post that began the conversation
     text       decline and done only: the reason or the result
     signature  optional armored SSH signature over all other fields
 
@@ -35,9 +37,12 @@ from . import clock, text
 from .errors import KeyToolError, StoreError
 
 MAX_BYTES = 262144
+MAX_POST = 16384  # characters in a post's body: every reader in the channel reads all of them
 MAX_TURN = 10 ** 9  # far beyond any --to list; keeps a hostile number out of the state file
 REQUEST, ACK, DECLINE, DONE = "request", "ack", "decline", "done"
-KINDS = (REQUEST, ACK, DECLINE, DONE)
+POST = "post"
+KINDS = (REQUEST, ACK, DECLINE, DONE, POST)
+CHANNEL = "channel."  # no node name holds a dot, so a channel's directory is never a node's
 LONGEST_TIME = "9999-12-31T23:59:59.999999Z"  # for asking whether a request will fit
 
 _PUBLIC_KEY = re.compile(r"ssh-ed25519 [A-Za-z0-9+/]{68}")
@@ -70,6 +75,15 @@ def answer(kind, from_node, to_node, rid, turn, bot, at, words=None):
     return env
 
 
+def post(from_node, to_node, rid, bot, at, subject, body, thread=None):
+    """``bot``'s post for everyone who reads the channel directory ``to_node``."""
+    env = _common(POST, from_node, to_node, rid, 1, bot, at)
+    env.update(subject=subject, body=body)
+    if thread is not None:
+        env["thread"] = thread
+    return env
+
+
 def encode(env):
     """The bytes of the file. A lone surrogate, which UTF-8 cannot hold, stays an escape."""
     return (json.dumps(env, ensure_ascii=False) + "\n").encode("utf-8", "backslashreplace")
@@ -82,17 +96,17 @@ def fits(env, data=None):
     return len(encode(env)) <= MAX_BYTES
 
 
-def _unique_object(pairs):
+def unique_object(pairs):
     obj = dict(pairs)
     if len(obj) != len(pairs):
-        raise ValueError("duplicate envelope field")
+        raise ValueError("a field is there twice")
     return obj
 
 
 def decode(raw):
     """The JSON object in ``raw``, or ``None`` if it is not UTF-8, not JSON or not an object."""
     try:
-        env = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
+        env = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
     except (ValueError, RecursionError):
         return None
     return env if isinstance(env, dict) else None
@@ -123,11 +137,26 @@ def _words(value, keep_newline=False):
             and not any(unicodedata.category(ch) == "Cs" for ch in value))
 
 
+def is_post_id(value):
+    """Whether ``value`` can be the id of a post, one that is here or not."""
+    node, _, rest = value.partition(".") if isinstance(value, str) else ("", "", "")
+    request, _, rest = rest.partition(".")
+    return (text.is_node(node) and bool(_REQUEST_ID.fullmatch(request))
+            and rest == "1." + POST)
+
+
+def _destination(env):
+    to = env.get("to_node")
+    if env["kind"] != POST:
+        return text.is_node(to)
+    return isinstance(to, str) and to.startswith(CHANNEL) and text.is_node(to[len(CHANNEL):])
+
+
 def _well_formed(env):
     get = env.get
     if not (_integer(get("v")) and env["v"] == 1 and isinstance(get("id"), str)
             and isinstance(get("kind"), str) and env["kind"] in KINDS
-            and text.is_node(get("from_node")) and text.is_node(get("to_node"))
+            and text.is_node(get("from_node")) and _destination(env)
             and isinstance(get("request"), str) and _REQUEST_ID.fullmatch(env["request"])
             and _integer(get("turn")) and 1 <= env["turn"] <= MAX_TURN
             and text.is_bot(get("bot")) and _time(get("at"))):
@@ -135,6 +164,11 @@ def _well_formed(env):
     if env["kind"] == REQUEST:
         return (_words(get("sender")) and _words(get("subject"))
                 and _words(get("body"), keep_newline=True) and _time(get("ack_by")))
+    if env["kind"] == POST:
+        return (env["turn"] == 1 and _words(get("subject"))
+                and _words(get("body"), keep_newline=True)
+                and len(env["body"]) <= MAX_POST
+                and ("thread" not in env or is_post_id(env["thread"])))
     return env["kind"] == ACK or _words(get("text"))
 
 
@@ -272,6 +306,8 @@ def refusal(data, env, now):
     if agent not in trusted:
         if "signature" in env:
             return "unknown-key"
+        if env["kind"] == POST or env["from_node"] in data.get("roster", {}):
+            return "unsigned"
         until = data.get("unsigned_until")
         if env["kind"] != REQUEST and until and now.date().isoformat() > until:
             return "unsigned-answer"
@@ -281,13 +317,14 @@ def refusal(data, env, now):
     # A bad signature stays bad until the file or the trusted key changes.
     judged = hashlib.sha256(encode([env, trusted[agent]])).hexdigest()
     bad = data.get("bad_signatures", {})
-    if bad.get(env["id"]) == judged:
+    name = env["to_node"] + "/" + env["id"]  # two channels can hold files of one name
+    if bad.get(name) == judged:
         return "bad-signature"
     try:
         if verified(env, trusted[agent]):
-            bad.pop(env["id"], None)
+            bad.pop(name, None)
             return None
     except StoreError:
         return "cannot-verify"  # held like every refusal, and judged again on the next pass
-    data.setdefault("bad_signatures", {})[env["id"]] = judged
+    data.setdefault("bad_signatures", {})[name] = judged
     return "bad-signature"

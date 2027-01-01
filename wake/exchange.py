@@ -16,12 +16,13 @@ Besides ``node`` and ``peers`` the state gets, all optional on load::
 Nothing is ever dropped because a node is not a peer at the moment: a request
 envelope or an answer is held back and written once the node is a peer again.
 """
-from . import clock, envelope, lifecycle, text
+from . import channel, clock, envelope, lifecycle, text
 from .errors import StoreError
 
 _ANSWER_EVENT = {envelope.ACK: "acknowledged", envelope.DECLINE: "declined",
                  envelope.DONE: "done"}
-_ORDER = {envelope.REQUEST: 0, envelope.ACK: 1, envelope.DECLINE: 2, envelope.DONE: 2}
+_ORDER = {envelope.REQUEST: 0, envelope.ACK: 1, envelope.DECLINE: 2, envelope.DONE: 2,
+          envelope.POST: 3}
 _TAKEN, _LEFT = "taken", "left"  # not refusal reasons
 
 
@@ -31,7 +32,7 @@ def peers(data):
 
 
 def settled(data):
-    return set(data.get("mail", {}).get("settled", ()))
+    return set(data.get("mail", {}).get("settled", ())) | channel.known(data)
 
 
 def _mail(data):
@@ -102,11 +103,11 @@ def note_answer(data, req, kind, bot, words, events, now):
 
 # -- one pass ----------------------------------------------------------------------
 
-def due(data, now):
+def due(data, now, posts=()):
     """The envelopes that must be in the mail folder now and do not count as written yet.
 
     A request envelope for each request whose current addressee is on a peer
-    node, and each owed answer whose node is a peer. Nothing is marked here:
+    node, each owed answer whose node is a peer, and ``posts``. Nothing is marked here:
     the pass marks them (``mark_written``) only after the files, and in Git
     mode the push, are safe.
     """
@@ -124,6 +125,7 @@ def due(data, now):
                                         clock.format(clock.parse(req["ack_by"]))))
     out += [item["envelope"] for item in data.get("mail", {}).get("outbox", ())
             if item["envelope"]["to_node"] in accepted]
+    out += posts
     # A revoked author keeps pending mail until rotation. An absent key
     # still permits unsigned delivery for authors who have never enrolled.
     keys = data.get("signing_keys", {})
@@ -154,6 +156,9 @@ def mark_written(data, envelopes, now):
             req = _find(data, env["request"])
             req["carried"] = max(req.get("carried", 0), env["turn"])
             rid, bot = req["id"], text.address(env["bot"], env["to_node"])
+        elif env["kind"] == envelope.POST:
+            _channel(data, env)["out"].remove(env["id"])
+            rid, bot = None, env["bot"]
         else:
             box = data["mail"]["outbox"]
             # Two peers can have given their requests the same id.
@@ -165,13 +170,17 @@ def mark_written(data, envelopes, now):
     return [env["id"] for env in envelopes]
 
 
+def _channel(data, env):
+    return data["channels"][env["to_node"][len(envelope.CHANNEL):]]
+
+
 def note_unwritten(data, written, unwritten, now):
     """Report each destination that could not be written into, once per node and reason.
 
     ``unwritten`` is ``{node: reason}`` from ``mailfolder.write``. Its
     envelopes were not marked and stay due; a later pass writes them once the
     directory is sound, and that write clears what was reported here. A name
-    with a ``/`` is one envelope, cleared as soon as nothing is wrong with it.
+    with a ``/`` is one envelope or post, cleared as soon as nothing is wrong with it.
     """
     seen = data.get("mail", {}).get("unwritten", {})
     whole = {name for name in seen if "/" in name and name not in unwritten}
@@ -187,21 +196,24 @@ def note_unwritten(data, written, unwritten, now):
     return report
 
 
-def take_in(data, entries, now):
+def take_in(data, entries, now, keep=None):
     """Deal with what ``mailfolder.read`` found; return ``(taken ids, refusals to report)``.
 
     Requests first, then answers with every ``ack`` before any ``decline`` or
-    ``done``, whatever order the files were listed in. A refusal is reported
+    ``done``, whatever order the files were listed in. Posts come last, in the
+    order of their times; ``keep`` stores each one taken. A refusal is reported
     and logged once per reason and is not final (except ``unknown-bot``): the
     entry is judged again on every pass and taken in when the reason is gone.
     """
     def order(entry):
         name, _reason, env = entry
-        return (_ORDER[env["kind"]] if env else 0, name)
+        return (_ORDER[env["kind"]] if env else 0,
+                clock.order_key(clock.parse(env["at"]))
+                if env and env["kind"] == envelope.POST else (now, ""), name)
 
     taken, report = [], []
     for name, reason, env in sorted(entries, key=order):
-        verdict = reason or _accept(data, name, env, now)
+        verdict = reason or _accept(data, name, env, now, keep)
         if verdict in (_TAKEN, _LEFT):
             if verdict == _TAKEN:
                 taken.append(env["id"])
@@ -215,16 +227,28 @@ def take_in(data, entries, now):
     return taken, report
 
 
-def _accept(data, name, env, now):
+def _accept(data, name, env, now, keep):
     """Take in one well-formed envelope for this node; ``_TAKEN``, ``_LEFT`` or a reason."""
     if env["from_node"] not in peers(data):
         return "not-a-peer"
+    if env["kind"] == envelope.POST and not _wanted(data, env):
+        return _LEFT
     reason = envelope.refusal(data, env, now)
     if reason:
         return reason
     if env["kind"] == envelope.REQUEST:
         return _accept_request(data, name, env, now)
+    if env["kind"] == envelope.POST:
+        keep(env)
+        _channel(data, env)["posts"].append(env["id"])
+        data["events"].append(lifecycle.event(now, None, "envelope-taken", None, name))
+        return _TAKEN
     return _accept_answer(data, name, env, now)
+
+
+def _wanted(data, env):
+    """Whether to judge a post: the channel may have been left, or the post taken, since the read."""
+    return _channel(data, env)["joined"] and env["id"] not in channel.known(data)
 
 
 def _accept_request(data, name, env, now):

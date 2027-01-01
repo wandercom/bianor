@@ -45,6 +45,9 @@ machines never write the same name, so writing at once never conflicts.
 | `text` | `decline` and `done` only: the reason or the result |
 | `signature` | optional armored OpenSSH signature over all other fields |
 
+The kind `post`, for a channel that several machines read, is described in
+[CHANNELS.md](CHANNELS.md).
+
 One envelope is at most 262144 bytes (256 KiB) of UTF-8.
 
 ## Setting up a second machine
@@ -212,6 +215,7 @@ the pass. The first reason that holds, in this order, is the one named:
 | `bad-signature` | a trusted agent's signature is missing or wrong. This is checked again only when the file or the trusted key changes |
 | `cannot-verify` | the check could not be made now, for example because the disk is full or `ssh-keygen` is missing. The message is held and checked on the next pass |
 | `unknown-key` | a signed message arrived before the receiver trusted the key |
+| `unsigned` | an unsigned message from a node in the [roster](CHANNELS.md), or an unsigned post |
 | `unsigned-answer` | a keyless answer arrived after the receiver's cutoff |
 | `unknown-bot` | a `request` for a bot not registered here |
 | `unknown-request` | an answer that matches no request this root sent to `bot@from_node` in that turn |

@@ -89,8 +89,9 @@ NAME`, `peer remove NAME`, `peers`), and `carry --mail DIR [--git] [--every
 SECONDS]` moves requests and answers through a mail folder that every machine
 sees a copy of: a plain shared directory, or a Git working copy that it pulls
 and pushes. `where` also prints the node name as `"node"` (`null` when none is
-set). Messages are not signed: who can write to the mail folder decides who can
-send. The commands to set up a second machine, what is refused and why, two real
+set). Messages are signed for agents that have a key. Machines can also share a
+channel of posts, and one roster of trusted keys: see [CHANNELS.md](CHANNELS.md).
+The commands to set up a second machine, what is refused and why, two real
 runs with their output, and what was not verified are in
 [ACROSS-MACHINES.md](ACROSS-MACHINES.md). A root with no node name behaves as
 described in the rest of this document.

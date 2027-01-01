@@ -10,7 +10,8 @@ import os
 import re
 import sys
 
-from . import carry, clock, commands, delivery, envelope, errors, serve, text
+from . import (carry, channel, clock, commands, delivery, envelope, errors, roster, serve,
+               text)
 from .errors import GitError, MailError, StoreError, UsageError
 from .store import Store, peek_node
 
@@ -23,12 +24,17 @@ SPEC = {
     "peer": (["add|remove", "NAME"], {}),
     "key": (["create|trust|revoke", "AGENT"], {"--node": False, "--public": False}),
     "unsigned-until": (["DATE"], {}),
+    "roster": (["FILE"], {}),
     "peers": ([], {}),
     "register": (["BOT"], {"--wake": True, "--argv": False}),
     "where": ([], {}),
     "bots": ([], {}),
     "send": ([], {"--from": True, "--to": True, "--subject": True, "--body": True,
                   "--ack-within": False, "--escalate": False}),
+    "channel": (["join|leave", "NAME"], {}),
+    "post": (["CHANNEL"], {"--from": True, "--subject": True, "--body": True,
+                           "--thread": False}),
+    "posts": (["CHANNEL"], {"--after": False, "--thread": False, "--limit": False}),
     "wait": (["BOT"], {"--timeout": False}),
     "ack": (["REQUEST"], {"--bot": True}),
     "decline": (["REQUEST"], {"--bot": True, "--reason": True}),
@@ -165,6 +171,24 @@ def _run(argv, out, program):
             raise UsageError("peer takes add NAME or remove NAME")
         name = text.check_node(pos[1])
         return _emit(out, commands.peer(Store(root), name, pos[0] == "add"))
+    if command == "roster":
+        return _emit(out, roster.apply(Store(root), pos[0]))
+    if command == "channel":
+        if pos[0] not in ("join", "leave"):
+            raise UsageError("channel takes join NAME or leave NAME")
+        return _emit(out, channel.member(Store(root), text.check_node(pos[1], "channel"),
+                                         pos[0] == "join"))
+    if command == "post":
+        return _emit(out, channel.post(
+            Store(root), text.check_node(pos[0], "channel"),
+            text.check_bot(opts["--from"], "--from"), _nonempty(opts["--subject"], "--subject"),
+            _body(opts["--body"]), opts.get("--thread")))
+    if command == "posts":
+        limit = opts.get("--limit", "50")
+        if not re.fullmatch(r"[0-9]{1,4}", limit) or not int(limit):
+            raise UsageError("--limit must be a whole number from 1 to 9999")
+        return _emit(out, channel.posts(Store(root), text.check_node(pos[0], "channel"),
+                                        opts.get("--after"), opts.get("--thread"), int(limit)))
     if command == "register":
         bot = text.check_bot(pos[0])
         wake, raw = opts["--wake"], opts.get("--argv")
