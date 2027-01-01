@@ -51,7 +51,7 @@ def stop(process):
 
 class Stripe(BaseHTTPRequestHandler):
     """What Stripe knows: checkouts, and the present state of each subscription."""
-    checkouts, status, offered = [], {}, []
+    checkouts, status, price, offered = [], {}, {}, []
     up, delay = True, 0
     garble = None  # changes an answer before it is sent
 
@@ -74,7 +74,8 @@ class Stripe(BaseHTTPRequestHandler):
             answer = {"data": [dict(c) for c in found[:50]], "has_more": len(found) > 50}
         else:
             sub = url.path.rpartition("/")[2]
-            answer = {"id": sub, "status": self.status.get(sub)}
+            answer = {"id": sub, "status": self.status.get(sub),
+                      "items": {"data": [{"price": {"id": self.price.get(sub, "price_other")}}]}}
         if self.garble:
             self.garble(answer)
         time.sleep(self.delay)
@@ -127,6 +128,10 @@ def exercise(binary):
     def redis_keys():
         return set(subprocess.run(["redis-cli", "-p", str(redis_port), "--raw", "KEYS", "*"],
                                   check=True, capture_output=True, text=True).stdout.splitlines())
+
+    def redis_dump(name):
+        return subprocess.run(["redis-cli", "-p", str(redis_port), "DUMP", name],
+                              check=True, capture_output=True).stdout
 
     def redis_cli(*args):
         subprocess.run(["redis-cli", "-e", "-p", str(redis_port), *args],
@@ -241,6 +246,13 @@ def exercise(binary):
                 assert deliver(ended("sub_1", "customer.subscription.updated")) == 200
                 assert tiers() == (tier, tier), status
 
+            # A subscription moved to another price counts as what it costs now.
+            prices = {o["metadata[herald_tier]"]: o["line_items[0][price]"] for o in Stripe.offered}
+            for tier in ("enterprise", "standard", "pro"):
+                Stripe.price["sub_1"] = prices[tier]
+                assert deliver(ended("sub_1", "customer.subscription.updated")) == 200
+                assert tiers() == (tier, tier), tier
+
             # Any order of delivery, one at a time or all at once with copies, ends the same.
             numbers = itertools.count()
             with ThreadPoolExecutor(12) as pool:
@@ -338,14 +350,22 @@ def exercise(binary):
             # The operator's comparison names who has more than they pay for, and only reads.
             register("gift")
             assert set_tier("gift", "enterprise") == 0
-            held = redis_keys()
+            register("puzzle")
+            assert set_tier("puzzle", "pro") == 0
+            Stripe.buy("puzzle", "sub_puzzle", status="new")
+
+            def snapshot():  # DUMP gives the whole value of a key of any type
+                return {name: redis_dump(name) for name in redis_keys()}
+
+            held = snapshot()
             lines = subprocess.run([binary, "paid-accounts"], check=True, capture_output=True,
                                    text=True, env=environment).stdout.splitlines()
+            assert snapshot() == held, "a comparison wrote something"
+            assert '"puzzle" has pro and pays for something unclear in Stripe' in lines, lines
             assert '"gift" has enterprise and pays for free' in lines, lines
             assert '"garbled" has pro and pays for pro' in lines, lines
             assert '"old" has pro and pays for pro' in lines, lines
             assert not any('"slow"' in line for line in lines), lines
-            assert redis_keys() <= held, "a comparison wrote something"
 
             upgraded = stored()
             for args in (("nobody", "pro"), ("tier-sample", "gold"), ("tier-sample",)):

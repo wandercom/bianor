@@ -127,8 +127,11 @@ impl Config {
             .ok()
             .filter(|s| !s.is_empty());
 
+        // The Stripe key goes to this address, so nothing but a test's own may replace it.
         let stripe_api_url = std::env::var("STRIPE_API_URL")
-            .unwrap_or_else(|_| "https://api.stripe.com".to_string());
+            .ok()
+            .filter(|url| url.starts_with("http://127.0.0.1:"))
+            .unwrap_or_else(|| "https://api.stripe.com".to_string());
 
         let base_url = std::env::var("HERALD_BASE_URL")
             .unwrap_or_else(|_| "https://proxy.herald.tools".to_string());
