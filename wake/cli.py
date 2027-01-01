@@ -10,7 +10,7 @@ import os
 import re
 import sys
 
-from . import carry, clock, commands, delivery, errors, serve, text
+from . import carry, clock, commands, delivery, envelope, errors, serve, text
 from .errors import GitError, MailError, StoreError, UsageError
 from .store import Store, peek_node
 
@@ -142,6 +142,8 @@ def _run(argv, out, program):
         return _emit(out, commands.node(Store(root), text.check_node(pos[0])))
     if command == "unsigned-until":
         try:
+            if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", pos[0]):
+                raise ValueError
             day = date.fromisoformat(pos[0]).isoformat()
         except ValueError:
             raise UsageError("expected YYYY-MM-DD")
@@ -152,7 +154,7 @@ def _run(argv, out, program):
         node = text.check_node(opts["--node"]) if "--node" in opts else None
         public = opts.get("--public")
         if action == "trust":
-            if not node or not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/]{68}", public or ""):
+            if not node or not envelope.is_public_key(public):
                 raise UsageError("trust requires --node NAME and --public 'ssh-ed25519 ...'")
         elif (action not in ("create", "revoke") or public is not None
               or (action == "create" and node)):

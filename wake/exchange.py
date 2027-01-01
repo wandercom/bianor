@@ -156,7 +156,9 @@ def mark_written(data, envelopes, now):
             rid, bot = req["id"], text.address(env["bot"], env["to_node"])
         else:
             box = data["mail"]["outbox"]
-            item = next(i for i in box if i["envelope"]["id"] == env["id"])
+            # Two peers can have given their requests the same id.
+            item = next(i for i in box if i["envelope"]["id"] == env["id"]
+                        and i["envelope"]["to_node"] == env["to_node"])
             box.remove(item)
             rid, bot = item["request"], env["bot"]
         data["events"].append(lifecycle.event(now, rid, "carried", bot, env["id"]))

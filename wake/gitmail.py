@@ -15,8 +15,10 @@ relies on is passed explicitly instead of trusting the owner's configuration:
   ours to switch off and still run.
 
 Never used: a forced push, a rebase, a reset, an amended commit, a switch of
-branch, or anything that changes, renames or removes a file in the folder.
-Files are only ever added, so two machines adding at once never conflict; the
+branch, or anything that renames or removes a file in the folder. Files are
+only added, except that a node can replace one of its own whose signature its
+author's present key did not make. Nobody else writes that name, so two
+machines writing at once never conflict; the
 one thing done about a merge that did not finish is ``git merge --abort``,
 which puts the working copy back as it was so that the next pass can run.
 """

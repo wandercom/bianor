@@ -1,9 +1,14 @@
 """Authentication across independent temporary roots."""
 import json
+import os
+from unittest import mock
 
 from test_wake_contract import send
 from test_wake_across_refusals import envelope
 from test_wake_across_support import Across
+from wake import carry, envelope as envelopes
+from wake.errors import StoreError
+from wake.store import Store
 
 
 class Keys(Across):
@@ -98,7 +103,9 @@ class Keys(Across):
         self.enroll("a", "b", "sender")
         key, = self.root("a").glob(".signing-*/key")
         backup = key.rename(key.with_name("backup"))
-        self.ok("a", "key", "create", "other")
+        public = self.ok("a", "key", "create", "other")["public"]
+        self.ok("b", "key", "trust", "other", "--node", "a", "--public", public)
+        self.listen("b")
         held = self.issue()
         other = self.ok("a", *send("X@b", sender="other"))["request"]
         incoming = self.issue("X@a", node="b")
@@ -107,6 +114,9 @@ class Keys(Across):
         self.carry("a", written=[f"a.{other}.1.request"], taken=[name])
         path = self.mail / "b" / f"a.{held}.1.request.json"
         self.assertFalse(path.exists())
+        self.carry("b", taken=[f"a.{other}.1.request"])
+        copy, = [r for r in self.ok("b", "status")["open"] if r["from"] == "other@a"]
+        self.assertEqual(copy["authentication"], {f"a.{other}.1.request": "signed"})
         failure, = [e for e in self.events("a") if e["kind"] == "signing-failed"]
         self.assertEqual(failure["bot"], "sender")
         self.assertIsNone(failure["detail"])
@@ -158,6 +168,151 @@ class Keys(Across):
         path.write_text(json.dumps(original))
         self.carry("b", refused=[dict(file=p.name, reason="revoked-key")
                                  for p in (path, copied)])
+
+    def carried(self, node, **patches):
+        """One pass inside this process, with parts of ``wake.envelope`` replaced."""
+        now = {"BIANOR_WAKE_NOW": "2026-01-01T00:00:00Z"}
+        with mock.patch.multiple(envelopes, **patches), mock.patch.dict(os.environ, now):
+            return carry.once(Store(str(self.root(node))), str(self.mail), False)
+
+    def test_delivered_request_says_whether_it_was_signed(self):
+        record = self.recorder("b")
+        self.enroll("a", "b", "sender")
+        for sender, line in (
+                ("sender", "Trust: Signed with the key that this machine trusts for sender@a."),
+                ("stranger", "Trust: NOT SIGNED. Nothing shows that stranger@a wrote this. Anyone "
+                             "who can write to the mail folder could have.")):
+            rid = self.ok("a", *send("X@b", sender=sender))["request"]
+            self.carry("a", written=[f"a.{rid}.1.request"])
+            self.carry("b", taken=[f"a.{rid}.1.request"])
+            self.ok("b", "tick")
+            self.assertEqual(record.read_text().splitlines()[3], line)
+            self.assertIn(line[len("Trust: "):],
+                          [r["trust"] for r in self.ok("b", "status")["open"]])
+            record.unlink()
+
+    def test_failed_check_holds_one_message_until_it_can_be_made(self):
+        self.listen("b")
+        self.enroll("a", "b", "sender")
+        held = self.issue()
+        other = self.ok("a", *send("X@b", sender="other"))["request"]
+        names = [f"a.{rid}.1.request" for rid in (held, other)]
+        self.carry("a", written=names)
+        ssh = envelopes.ssh
+        for patches in (
+                {"tempfile": mock.Mock(**{"TemporaryDirectory.side_effect": OSError(28, "full")})},
+                {"ssh": mock.Mock(side_effect=StoreError("cannot run ssh-keygen"))}):
+            with self.subTest(patches=list(patches)):
+                result = self.carried("b", **patches)
+                self.assertEqual(result["taken"], names[1:])
+                self.assertEqual(result["refused"],
+                                 [{"file": names[0] + ".json", "reason": "cannot-verify"}])
+                names[1:] = []
+                # Said once, and never remembered as a verdict.
+                state = json.loads((self.root("b") / "state.json").read_text())
+                self.assertNotIn("bad_signatures", state)
+                state["mail"]["refused"] = {}
+                (self.root("b") / "state.json").write_text(json.dumps(state))
+        self.assertEqual(self.carried("b", ssh=ssh)["taken"], names)
+
+    def test_bad_signature_is_checked_once_per_content_and_key(self):
+        self.listen("b")
+        self.enroll("a", "b", "sender")
+        rid = self.issue()
+        name = f"a.{rid}.1.request"
+        self.carry("a", written=[name])
+        path = self.mail / "b" / (name + ".json")
+        original = path.read_text()
+        path.write_text(json.dumps(dict(json.loads(original), body="edited")))
+        refused = [{"file": path.name, "reason": "bad-signature"}]
+        ssh = mock.Mock(side_effect=envelopes.ssh)
+        self.assertEqual(self.carried("b", ssh=ssh)["refused"], refused)
+        self.assertEqual(self.carried("b", ssh=ssh)["taken"], [])
+        self.assertEqual(ssh.call_count, 1)
+        path.write_text(json.dumps(dict(json.loads(original), body="edited again")))
+        self.carried("b", ssh=ssh)
+        self.assertEqual(ssh.call_count, 2)
+        other = self.ok("b", "key", "create", "spare")["public"]
+        self.ok("b", "key", "trust", "sender", "--node", "a", "--public", other)
+        self.carried("b", ssh=ssh)
+        self.assertEqual(ssh.call_count, 3)
+        path.write_text(original)
+        self.ok("b", "key", "trust", "sender", "--node", "a", "--public",
+                next(self.root("a").glob(".signing-*/key.pub")).read_text().strip())
+        self.assertEqual(self.carried("b", ssh=ssh)["taken"], [name])
+
+    def test_trust_takes_only_keys_that_openssh_reads(self):
+        good = self.ok("a", "key", "create", "sender")["public"]
+        trust = ("key", "trust", "sender", "--node", "a", "--public")
+        self.ok("b", *trust, good)
+        before = (self.root("b") / "state.json").read_bytes()
+        for bad in ("ssh-ed25519 " + "A" * 68, good[:-4] + "AAA=", good + "\n", good + " x",
+                    good.replace("AAAAC3", "AAAAC4")):
+            with self.subTest(bad=bad):
+                self.cli("b", *trust, bad, code=2)
+        self.assertEqual((self.root("b") / "state.json").read_bytes(), before)
+
+    def test_cutoff_takes_one_way_of_writing_a_date(self):
+        for bad in ("20260102", "2026-W01-5", "2026-1-2", "2026-02-30", "2026-01-02 "):
+            with self.subTest(bad=bad):
+                self.cli("a", "unsigned-until", bad, code=2)
+        self.assertNotIn("unsigned_until", json.loads((self.root("a") / "state.json").read_text()))
+
+    def rotate_between_file_and_record(self, repo_a=None, repo_b=None):
+        """The pass stops after the file is out; the key is replaced before the next one."""
+        self.listen("b")
+        self.enroll("a", "b", "sender")
+        rid = self.issue()
+        name = f"a.{rid}.1.request"
+        state = self.root("a") / "state.json"
+        before = state.read_bytes()
+        self.carry("a", written=[name], repo=repo_a)
+        state.write_bytes(before)
+        self.ok("a", "key", "revoke", "sender")
+        public = self.ok("a", "key", "create", "sender")["public"]
+        self.ok("b", "key", "trust", "sender", "--node", "a", "--public", public)
+        self.carry("b", refused=[dict(file=name + ".json", reason="bad-signature")], repo=repo_b)
+        self.carry("a", written=[name], repo=repo_a)
+        self.carry("b", taken=[name], repo=repo_b)
+        copy, = self.ok("b", "status")["open"]
+        self.assertEqual(copy["authentication"], {name: "signed"})
+        return name
+
+    def test_rotation_in_folder(self):
+        name = self.rotate_between_file_and_record()
+        self.assertEqual([p.name for p in (self.mail / "b").iterdir()], [name + ".json"])
+
+    def test_rotation_in_git_adds_a_commit(self):
+        from test_wake_across_git import GitMail
+        fixture = GitMail()
+        fixture.home, fixture.environment = self.home, self.environment
+        fixture.repositories()
+        name = self.rotate_between_file_and_record(fixture.a, fixture.b)
+        log = fixture.git(fixture.a, "log", "--format=%s", "--", f"b/{name}.json")
+        self.assertEqual(len(log.splitlines()), 2)
+
+    def test_answers_with_one_id_are_counted_per_destination(self):
+        """An answer that is held back must not be dropped because another with its id went out."""
+        for node in ("b", "c"):
+            self.now.setdefault(node, 0)
+        self.ok("c", "node", "c")
+        self.ok("c", "peer", "add", "a")
+        self.ok("a", "peer", "add", "c")
+        self.listen("a")
+        names = {}
+        for node in ("b", "c"):
+            request = dict(envelope("same", source=node), subject=node)
+            (self.mail / "a" / (request["id"] + ".json")).write_text(json.dumps(request))
+            names[node] = request["id"]
+        self.carry("a", taken=list(names.values()))
+        for copy in self.ok("a", "status")["open"]:
+            self.reply("a", "ack", copy["id"])
+        (self.mail / "b").write_text("in the way")
+        self.carry("a", written=["a.same.1.ack"],
+                   unwritten=[{"node": "b", "reason": "not-a-directory"}])
+        (self.mail / "b").unlink()
+        self.carry("a", written=["a.same.1.ack"])
+        self.assertTrue((self.mail / "b" / "a.same.1.ack.json").exists())
 
     def round_trip(self, a=None, b=None):
         self.listen("b")

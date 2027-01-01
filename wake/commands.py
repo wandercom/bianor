@@ -151,6 +151,8 @@ def _view(req):
     shown = lifecycle.view(req)
     if "authentication" in req:
         shown["authentication"] = req["authentication"]
+    if "origin" in req:
+        shown["trust"] = text.trust(req)
     return shown
 
 
