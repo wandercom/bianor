@@ -17,7 +17,7 @@ use serde_json::json;
 use sha2::Sha256;
 
 use crate::auth;
-use crate::config::Tier;
+use crate::config::{Config, Tier};
 use crate::error::HeraldError;
 use crate::state::AppState;
 
@@ -103,26 +103,43 @@ pub async fn upgrade_tier(
     Ok(())
 }
 
-/// Decides on one billing event and writes its result and its receipt together,
-/// so that a copy, a crash or a late delivery can't leave half of it behind.
-/// Events may arrive in any order. Answers 1 when the tier changed.
+/// Decides on one billing event. Events may arrive in any order, in copies and
+/// at the same time. Answers 1 when the tier changed.
+///
+/// Redis runs a script alone but doesn't undo it when a command in it fails. So
+/// everything is read and decided first, every write can be repeated with the
+/// same outcome, and the receipt comes last. Without a receipt the event isn't
+/// answered as handled, and its next delivery finishes the work.
+///
+/// An account with no billing record became paid before there were such records.
+/// The end of a subscription lowers its tier.
 ///
 /// KEYS: receipt, ended subscription, customer's billing record, tier records.
 /// ARGV: seconds to keep, subscription, created, paid or ended, tier values.
 const APPLY_EVENT: &str = r#"
-if not redis.call('SET', KEYS[1], 1, 'NX', 'EX', ARGV[1]) then return 0 end
+if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
 local current = redis.call('HGET', KEYS[3], 'subscription')
-if ARGV[4] == 'paid' then
-  if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
-  local latest = redis.call('HGET', KEYS[3], 'created')
-  if latest and tonumber(ARGV[3]) < tonumber(latest) then return 0 end
-  redis.call('HSET', KEYS[3], 'subscription', ARGV[2], 'created', ARGV[3])
+local paid = ARGV[4] == 'paid'
+local applies
+if paid then
+  local age = tonumber(ARGV[3]) - tonumber(redis.call('HGET', KEYS[3], 'created') or 0)
+  applies = redis.call('EXISTS', KEYS[2]) == 0
+    and (age > 0 or age == 0 and ARGV[2] >= (current or ''))
 else
+  applies = not current or current == ARGV[2]
   redis.call('SET', KEYS[2], 1, 'EX', ARGV[1])
-  if current ~= ARGV[2] then return 0 end
 end
-for i = 4, #KEYS do redis.call('SET', KEYS[i], ARGV[i + 1]) end
-return 1
+if applies then
+  if paid then redis.call('HSET', KEYS[3], 'subscription', ARGV[2], 'created', ARGV[3]) end
+  local records = {}
+  for i = 4, #KEYS do
+    records[#records + 1] = KEYS[i]
+    records[#records + 1] = ARGV[i + 1]
+  end
+  redis.call('MSET', unpack(records))
+end
+redis.call('SET', KEYS[1], 1, 'EX', ARGV[1])
+return applies and 1 or 0
 "#;
 
 /// Apply a signed billing event: `Some(tier)` for a settled payment, `None` for
@@ -211,6 +228,7 @@ pub async fn get_billing(
             if let Some(price_id) = tier_to_price(tier) {
                 // Create Stripe Checkout session
                 match create_checkout_session(
+                    &state.config.stripe_api_url,
                     stripe_key,
                     &state.config.base_url,
                     &account.customer_id,
@@ -306,11 +324,15 @@ pub async fn stripe_webhook(
             // Subscription cancelled (failed payments, manual cancel, etc.)
             // Downgrade to Free
             let subscription = &event["data"]["object"];
-            if let Some(customer_id) = subscription["metadata"]["herald_customer_id"].as_str() {
-                let id = subscription["id"]
-                    .as_str()
-                    .ok_or_else(|| HeraldError::BadRequest("missing subscription id".into()))?;
-                apply_event(&mut conn, &event, customer_id, id, None).await?;
+            let id = subscription["id"]
+                .as_str()
+                .ok_or_else(|| HeraldError::BadRequest("missing subscription id".into()))?;
+            let customer_id = match subscription["metadata"]["herald_customer_id"].as_str() {
+                Some(customer_id) => Some(customer_id.to_string()),
+                None => subscriber(&state.config, id).await?,
+            };
+            if let Some(customer_id) = customer_id {
+                apply_event(&mut conn, &event, &customer_id, id, None).await?;
             }
         }
         _ => {
@@ -326,6 +348,7 @@ pub async fn stripe_webhook(
 
 /// Create a Stripe Checkout session for upgrading to a paid tier.
 async fn create_checkout_session(
+    api_url: &str,
     api_key: &str,
     base_url: &str,
     customer_id: &str,
@@ -349,7 +372,7 @@ async fn create_checkout_session(
     ];
 
     let resp = client
-        .post("https://api.stripe.com/v1/checkout/sessions")
+        .post(format!("{api_url}/v1/checkout/sessions"))
         .basic_auth(api_key, None::<&str>)
         .form(&params)
         .send()
@@ -368,6 +391,28 @@ async fn create_checkout_session(
             let err = body["error"]["message"].as_str().unwrap_or("unknown error");
             HeraldError::Internal(format!("stripe checkout failed: {err}"))
         })
+}
+
+/// The customer whose checkout began a subscription, for subscriptions that are
+/// older than `subscription_data[metadata]` above. None when it isn't Herald's.
+async fn subscriber(config: &Config, subscription: &str) -> Result<Option<String>, HeraldError> {
+    let api_key = config
+        .stripe_api_key
+        .as_deref()
+        .ok_or_else(|| HeraldError::Internal("billing not configured".into()))?;
+    // An error here answers 500, and Stripe delivers the event again.
+    let sessions: serde_json::Value = reqwest::Client::new()
+        .get(format!("{}/v1/checkout/sessions", config.stripe_api_url))
+        .basic_auth(api_key, None::<&str>)
+        .query(&[("subscription", subscription)])
+        .send()
+        .await
+        .and_then(|response| response.error_for_status())
+        .map_err(|e| HeraldError::Internal(format!("stripe request failed: {e}")))?
+        .json()
+        .await
+        .map_err(|e| HeraldError::Internal(format!("stripe response parse failed: {e}")))?;
+    Ok(sessions["data"][0]["client_reference_id"].as_str().map(Into::into))
 }
 
 /// How long a handled event is remembered: 30 days, as long as Stripe keeps one.

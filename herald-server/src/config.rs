@@ -14,6 +14,8 @@ pub struct Config {
     pub stripe_api_key: Option<String>,
     /// Stripe webhook signing secret. Required for webhook verification.
     pub stripe_webhook_secret: Option<String>,
+    /// Where Stripe's API is. Only tests point STRIPE_API_URL elsewhere.
+    pub stripe_api_url: String,
     /// Base URL for Stripe checkout success/cancel redirects.
     pub base_url: String,
 }
@@ -120,6 +122,9 @@ impl Config {
         let stripe_webhook_secret = std::env::var("STRIPE_WEBHOOK_SECRET").ok()
             .filter(|s| !s.is_empty());
 
+        let stripe_api_url = std::env::var("STRIPE_API_URL")
+            .unwrap_or_else(|_| "https://api.stripe.com".to_string());
+
         let base_url = std::env::var("HERALD_BASE_URL")
             .unwrap_or_else(|_| "https://proxy.herald.tools".to_string());
 
@@ -134,6 +139,7 @@ impl Config {
             family_join_digest,
             stripe_api_key,
             stripe_webhook_secret,
+            stripe_api_url,
             base_url,
         }
     }
