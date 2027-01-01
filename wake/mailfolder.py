@@ -6,6 +6,7 @@ the directories of other nodes. Nothing here changes, renames or removes an
 envelope. All paths are opened relative to an open directory, so a link that
 is swapped in between a check and its use is not followed.
 """
+from contextlib import contextmanager, suppress
 import errno
 import os
 import secrets
@@ -199,8 +200,25 @@ def _once(fd, final, data):
         return
     except FileNotFoundError:
         pass
-    tmp = ".%s.%s" % (final, secrets.token_hex(4))
-    _create(fd, tmp, data)
+    published, unlink_error = _publish_by_link(fd, final, data)
+    if not published:
+        # Reuse the temporary file's descriptor slot for the destination.
+        try:
+            with _new_file(fd, final) as handle:
+                _write(handle, data)
+        except FileExistsError:
+            pass
+    if unlink_error is not None:
+        # Report the cleanup failure. The next pass will find the final name.
+        raise unlink_error
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass  # not every share can sync a directory; the file itself is synced
+
+
+def _try_link(fd, tmp, final, opened):
+    """Return False only when the share needs exclusive creation instead."""
     try:
         os.link(tmp, final, src_dir_fd=fd, dst_dir_fd=fd)
     except FileExistsError:
@@ -208,21 +226,69 @@ def _once(fd, final, data):
     except OSError as exc:
         if exc.errno not in _NO_HARD_LINKS:
             raise
-        try:
-            _create(fd, final, data)
-        except FileExistsError:
-            pass
-    finally:
-        os.unlink(tmp, dir_fd=fd)  # the writer's own second name, not an envelope
+        # EPERM can also mean a directory replaced the source. Only fall
+        # back when it was our file that the share refused to link.
+        if not os.path.samestat(opened, os.lstat(tmp, dir_fd=fd)):
+            raise
+        return False
+    return True
+
+
+def _publish_by_link(fd, final, data):
+    """Return (published, unlink_error) so fallback can run before reporting cleanup errors."""
+    name = ".%s.%s" % (final, secrets.token_hex(4))
+    ours = False
     try:
-        os.fsync(fd)
-    except OSError:
-        pass  # not every share can sync a directory; the file itself is synced
+        with _new_file(fd, name) as handle:
+            opened = os.fstat(handle)
+            try:
+                _write(handle, data)
+            except BaseException:
+                # Check while the handle prevents inode reuse. If this fails,
+                # leave the name alone and propagate the original failure.
+                with suppress(OSError):
+                    ours = os.path.samestat(opened, os.lstat(name, dir_fd=fd))
+                raise
+            ours = True
+        # A share can report a delayed write error on close.
+        published = _try_link(fd, name, final, opened)
+    except BaseException:
+        # Cleanup must not turn an interrupt into an ordinary unwritable node.
+        if ours:
+            with suppress(OSError):
+                _remove_temporary(fd, name, opened)
+        raise
+    return published, _remove_temporary(fd, name, opened)
 
 
-def _create(fd, name, data):
+def _remove_temporary(fd, name, opened):
+    """Raise on an unreadable identity. Return any unlink error for reporting after fallback."""
+    # Some shares require close before unlink. Check for a swap during close or link.
+    if os.path.samestat(opened, os.lstat(name, dir_fd=fd)):
+        try:
+            # A same-user writer can still swap the name between this lstat and unlink.
+            os.unlink(name, dir_fd=fd)
+        except OSError as exc:
+            # Even after an unlink error the share may allow exclusive creation.
+            return exc
+    return None
+
+
+@contextmanager
+def _new_file(fd, name):
     handle = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=fd)
-    with os.fdopen(handle, "wb") as out:
+    try:
+        yield handle
+    except BaseException:
+        with suppress(OSError):
+            os.close(handle)
+        raise
+    else:
+        os.close(handle)
+
+
+def _write(handle, data):
+    with os.fdopen(handle, "wb", closefd=False) as out:
         out.write(data)
         out.flush()
         os.fsync(out.fileno())
