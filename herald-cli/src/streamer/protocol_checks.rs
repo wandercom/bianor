@@ -231,6 +231,39 @@ async fn malformed_json_then_two_deliveries_and_clean_close() {
     .unwrap();
 }
 
+fn same_second_messages() -> [TestMessage; 2] {
+    // On sample/inbox, "test" at +110 ms and "next" at +890 ms have distinct
+    // IDs and fingerprints, but the server sends received_at in whole seconds.
+    let received_at = 1_790_000_000;
+    [
+        TestMessage::new(
+            "msg_46223006f4f2e728b32fdb86bdffb8511da35aaf0eadc3a20f55fb84fbc020b1",
+            received_at,
+            "dGVzdA==",
+        ),
+        TestMessage::new(
+            "msg_8f3480a5b621e449f4f78eef0fb64c61656193b9bcc5dcf10516c0c8f0e67e3a",
+            received_at,
+            "bmV4dA==",
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn distinct_messages_received_in_the_same_second_both_reach_the_handler() {
+    let deliveries = same_second_messages().map(|message| {
+        let expected = json!({"type":"ack","message_id":message.id});
+        (message, 1, Outcome::Success, expected)
+    });
+    session(
+        handler("/usr/bin/true", FailureAction::Nack),
+        json!({"type":"auth_ok"}),
+        &deliveries,
+    )
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn nonzero_exit_and_spawn_error_follow_both_failure_policies() {
     for outcome in [Outcome::Nonzero, Outcome::SpawnError] {
@@ -238,17 +271,18 @@ async fn nonzero_exit_and_spawn_error_follow_both_failure_policies() {
             (FailureAction::Nack, "requeue"),
             (FailureAction::NackPermanent, "dlq"),
         ] {
-            let deliveries = [
-                (TestMessage::new("failed", 1113, "dGVzdA=="), 9),
-                (TestMessage::new("another-failure", 1205, "dGVzdA=="), 14),
-                (WIRE_A, 1),
-                (WIRE_B, 2),
-            ]
-            .map(|(message, count)| {
+            let nack = |message: TestMessage, count| {
                 let expected =
                     json!({"type":"nack","message_id":message.id,"disposition":disposition});
                 (message, count, outcome, expected)
-            });
+            };
+            let deliveries = [
+                nack(TestMessage::new("failed", 1113, "dGVzdA=="), 9),
+                nack(TestMessage::new("another-failure", 1205, "dGVzdA=="), 14),
+                nack(WIRE_A, 1),
+                nack(WIRE_B, 2),
+            ];
+            let same_second = same_second_messages().map(|message| nack(message, 1));
             let fixture = if outcome == Outcome::Nonzero {
                 let mut fixture = handler("/bin/sh", policy);
                 fixture.args = vec!["-c".into(), "printf handler-ran; exit 1".into()];
@@ -256,9 +290,11 @@ async fn nonzero_exit_and_spawn_error_follow_both_failure_policies() {
             } else {
                 handler("/dev/null/missing-handler", policy)
             };
-            session(fixture, json!({"type":"auth_ok"}), &deliveries)
-                .await
-                .unwrap();
+            for batch in [deliveries.as_slice(), same_second.as_slice()] {
+                session(fixture.clone(), json!({"type":"auth_ok"}), batch)
+                    .await
+                    .unwrap();
+            }
         }
     }
 }
