@@ -50,6 +50,7 @@ class Channel(test_wake_across_support.Across):
         nested = self.post("c")
         for node, pid in (("b", reply["post"]), ("c", nested["post"])):
             self.carry(node, written=[pid], taken=[] if node == "b" else [reply["post"]])
+        self.now["c"] = 6
         again = self.post("c", "--thread", reply["post"])
         self.assertEqual(again["thread"], first["post"])
         self.carry("c", written=[again["post"]])
