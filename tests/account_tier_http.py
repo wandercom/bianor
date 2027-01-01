@@ -24,7 +24,7 @@ SECRET = "fixture-signing-secret"
 
 class Stripe(BaseHTTPRequestHandler):
     """What Stripe knows: checkouts, and the present state of each subscription."""
-    checkouts, status = [], {}
+    checkouts, status, offered = [], {}, []
     up, delay = True, 0
 
     @classmethod
@@ -53,6 +53,14 @@ class Stripe(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps(answer).encode())
         except BrokenPipeError:
             pass
+
+    def do_POST(self):
+        """The start of a checkout, which decides what every later event can name."""
+        self.offered.append(dict(parse_qsl(self.rfile.read(
+            int(self.headers["Content-Length"])).decode())))
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"url": "https://checkout.invalid/"}')
 
     def log_message(self, *args):
         pass
@@ -156,6 +164,12 @@ def exercise(binary):
                 "type": "invalid_request", "code": "bad_request",
                 "message": "tier changes require a signed payment or a local relay command",
             }}, body
+
+            status, body = request("/account/billing", Authorization=f"Bearer {key}")
+            assert status == 200 and len(json.loads(body)["upgrade_options"]) == 3, body
+            assert [(o["client_reference_id"], o["metadata[herald_tier]"], o["mode"])
+                    for o in Stripe.offered] == [("tier-sample", tier, "subscription")
+                                                 for tier in ("standard", "pro", "enterprise")]
 
             now = int(time.time())
             first = paid(Stripe.buy("tier-sample", "sub_1"))
