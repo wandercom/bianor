@@ -11,6 +11,10 @@ class StoreError(Exception):
     """State could not be read or written; exit code 1."""
 
 
+class KeyToolError(StoreError):
+    """``ssh-keygen`` ran and said no, which is an answer and not a failure to run it."""
+
+
 class MailError(Exception):
     """The mail folder could not be read or written; exit code 1."""
 

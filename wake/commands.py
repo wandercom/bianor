@@ -4,7 +4,7 @@ import tempfile
 from pathlib import Path
 import json
 
-from . import clock, envelope, exchange, lifecycle, roster, text
+from . import clock, envelope, exchange, lifecycle, text
 
 
 def _due_all(data, now):
@@ -151,6 +151,8 @@ def _view(req):
     shown = lifecycle.view(req)
     if "authentication" in req:
         shown["authentication"] = req["authentication"]
+    if "origin" in req:
+        shown["trust"] = text.trust(req)
     return shown
 
 
@@ -195,7 +197,6 @@ def key(store, action, agent, node=None, public=None):
             keys[agent] = None  # Keep the identity out of unsigned compatibility mode.
         elif action == "trust":
             keys[agent] = public
-            roster.forget_bad_signatures(data)
         else:
             if keys.get(agent):
                 return {"ok": False, "reason": "key-exists"}

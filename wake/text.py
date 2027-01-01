@@ -13,7 +13,6 @@ LINE_SEPARATORS = "\u2028\u2029"
 
 _BOT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _NODE = re.compile(r"[a-z0-9-]{1,32}")
-_PUBLIC_KEY = re.compile(r"ssh-ed25519 [A-Za-z0-9+/]{68}")
 # Unicode Cc consists of C0, DEL and C1. Only LF survives in a body.
 _BODY_CONTROLS = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 
@@ -24,10 +23,6 @@ def is_bot(name):
 
 def is_node(name):
     return isinstance(name, str) and bool(_NODE.fullmatch(name))
-
-
-def is_public_key(value):
-    return isinstance(value, str) and bool(_PUBLIC_KEY.fullmatch(value))
 
 
 def check_bot(name, what="bot"):
@@ -132,6 +127,15 @@ def render_notice(env):
     )
 
 
+def trust(req):
+    """One line for whoever reads a request from another machine: does a signature back its sender?"""
+    sender = clean(str(req["from"]))
+    if "signed" in req.get("authentication", {}).values():
+        return "Signed with the key that this machine trusts for %s." % sender
+    return ("NOT SIGNED. Nothing shows that %s wrote this. Anyone who can write to the mail "
+            "folder could have." % sender)
+
+
 def render(req, bot, now, program, root):
     """The text a woken bot receives for ``req``, addressed to ``bot``.
 
@@ -144,6 +148,7 @@ def render(req, bot, now, program, root):
         HEADER,
         "Request: %s" % req["id"],
         "From: %s" % clean(str(req["from"])),
+        *(["Trust: " + trust(req)] if "origin" in req else []),
         "Subject: %s" % clean(req["subject"]),
         "Acknowledge within: %d seconds" % left,
     ]

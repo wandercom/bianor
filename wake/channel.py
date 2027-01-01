@@ -68,6 +68,12 @@ def keep(root, env):
             os.fsync(handle.fileno())
         os.replace(tmp, _file(root, env["id"]))
         tmp = None
+        for place in (folder, root):  # the file's name, and the name of a new folder
+            fd = os.open(place, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
     except OSError as exc:
         raise StoreError("cannot keep post %s: %s" % (env["id"], exc))
     finally:
@@ -97,7 +103,7 @@ def post(store, name, bot, subject, body, thread):
             if thread not in entry["posts"]:
                 return {"ok": False, "reason": "unknown-post"}
             thread = _load(store.root, thread).get("thread", thread)
-        rid = lifecycle.fresh_id(())
+        rid = lifecycle.fresh_id([{"id": pid.split(".")[1]} for pid in known(data)])
         env = envelope.post(data["node"], address(name), rid, bot, clock.format(clock.now()),
                             subject, body, thread)
         if len(body) > envelope.MAX_POST or not envelope.fits(env, data):
@@ -109,9 +115,16 @@ def post(store, name, bot, subject, body, thread):
 
 
 def due(store, data):
-    """This root's own posts that are not in the mail folder yet."""
-    return [_load(store.root, pid) for _, entry in sorted(data.get("channels", {}).items())
-            for pid in entry["out"]]
+    """This root's own posts that are not in the mail folder yet, and ``{name: reason}`` for
+    each that cannot be read: it stays due, and everything else goes on."""
+    found, unreadable = [], {}
+    for name, entry in sorted(data.get("channels", {}).items()):
+        for pid in entry["out"]:
+            try:
+                found.append(_load(store.root, pid))
+            except StoreError:
+                unreadable[address(name) + "/" + pid] = "unreadable-post"
+    return found, unreadable
 
 
 def _shown(env):
@@ -132,9 +145,15 @@ def posts(store, name, after, thread, limit):
         if after not in ids:
             return {"ok": False, "reason": "unknown-post"}
         ids = ids[ids.index(after) + 1:]
-    found = []
+    if thread in ids:
+        thread = _load(store.root, thread).get("thread", thread)
+    found, unreadable = [], []
     for pid in ids if after is not None else reversed(ids):
-        env = _load(store.root, pid)
+        try:
+            env = _load(store.root, pid)
+        except StoreError:
+            unreadable.append(pid)
+            continue
         if thread is None or thread in (env["id"], env.get("thread")):
             found.append(_shown(env))
             if len(found) > limit:
@@ -142,4 +161,5 @@ def posts(store, name, after, thread, limit):
     more, found = len(found) > limit, found[:limit]
     if after is None:
         found.reverse()
-    return {"ok": True, "channel": name, "notice": NOTICE, "posts": found, "more": more}
+    shown = {"ok": True, "channel": name, "notice": NOTICE, "posts": found, "more": more}
+    return dict(shown, unreadable=unreadable) if unreadable else shown

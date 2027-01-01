@@ -23,10 +23,13 @@ The folder holds **envelopes**, one JSON file each:
 
     MAIL/<to_node>/<from_node>.<request>.<turn>.<kind>.json
 
-An envelope is written once and never changed, renamed or removed. Its name
+An envelope is written once and never renamed or removed. Its name
 starts with the writer's node name and follows from one turn of one request, so
 two machines never write the same name and writing again gives the same name.
-Files are only ever added, so two machines adding at once never conflict.
+Files are only added, with one exception: a node replaces its own envelope when
+it is still due and the file's signature isn't by the author's present key. In
+Git mode that is one more commit, and published history stays as it is. Two
+machines never write the same name, so writing at once never conflicts.
 
 | field | value |
 |---|---|
@@ -162,7 +165,8 @@ named bot, with an id of this root's own, a `to` list of that one bot, no
 envelope's. `status` shows it with one more key, `"origin": {"node": ...,
 "request": ...}`. It is delivered by the bot's registered wake (`wait`, `tick`,
 `serve`) exactly as a local request is. The block keeps its first line, shows
-`From: SENDER@FROM_NODE`, and names the receiver's own executable and root in
+`From: SENDER@FROM_NODE`, says on a `Trust:` line whether a trusted key signed
+the request or it is `NOT SIGNED`, and names the receiver's own executable and root in
 the reply commands, with the receiver's id and the plain bot name.
 
 **The sender stays in charge of time.** The limit runs on the sending machine
@@ -204,7 +208,8 @@ the pass. The first reason that holds, in this order, is the one named:
 | `not-for-this-node` | `to_node` is not this node |
 | `not-a-peer` | `from_node` is not in this root's peer list |
 | `revoked-key` | this agent's key on this node was revoked |
-| `bad-signature` | a trusted agent's signature is missing or cannot be verified |
+| `bad-signature` | a trusted agent's signature is missing or wrong. This is checked again only when the file or the trusted key changes |
+| `cannot-verify` | the check could not be made now, for example because the disk is full or `ssh-keygen` is missing. The message is held and checked on the next pass |
 | `unknown-key` | a signed message arrived before the receiver trusted the key |
 | `unsigned` | an unsigned message from a node in the [roster](CHANNELS.md), or an unsigned post |
 | `unsigned-answer` | a keyless answer arrived after the receiver's cutoff |
@@ -355,6 +360,10 @@ Trust takes effect immediately. To stop accepting that key, run
 `key revoke reviewer --node lab` on each receiver. To stop signing, run
 `key revoke reviewer` at lab. Revocation keeps the name reserved and leaves
 the old file on disk. Create a fresh key and trust its public value to rotate.
+Mail that `carry` already reported as written keeps its old signature, so let
+the receivers take it in before they trust the new key. Mail that is still
+due is signed with the new key, also when an interrupted pass left a file with
+the old signature in the folder.
 If a local signing key is revoked, pending requests and answers from that
 agent stay queued until a new key is created. Other agents can still send,
 and incoming mail is processed as usual. If signing fails (for example,
@@ -368,6 +377,8 @@ answers are accepted by default and through the configured date inclusive,
 using the receiver's UTC day at intake. After that day, unsigned `ack`,
 `decline` and `done` are refused. In `status`, the `authentication` map shows
 `signed` or `unsigned` by envelope ID for received requests and applied answers.
+A received request also has `trust` there, the same sentence as the `Trust:`
+line of the block that a bot gets.
 
 Protect the share and Git remote. Writers can still impersonate unkeyed
 names during migration, delete mail or occupy a filename before its writer

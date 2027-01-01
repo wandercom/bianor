@@ -148,7 +148,8 @@ def _pass(store, mail_dir, use_git):
         now = clock.now()
         commands._due_all(data, now)
         node = data["node"]
-        due = exchange.due(data, now, channel.due(store, data))
+        posts, unreadable = channel.due(store, data)
+        due = exchange.due(data, now, posts)
         channels = channel.joined(data)
         settled = exchange.settled(data)
     git = gitmail.Git(mail_dir, node, store.root) if use_git else None
@@ -156,29 +157,23 @@ def _pass(store, mail_dir, use_git):
         git.check()
         git.commit(_recovery_paths(git, mail_dir, due))
         git.pull()
-    entries = [entry for place in [node] + channels
-               for entry in mailfolder.read(mail_dir, place, settled)]
+    entries = mailfolder.read(mail_dir, node, settled)
+    for place in channels:
+        entries += [(name if name == place else place + "/" + name, reason, env)
+                    for name, reason, env in mailfolder.read(mail_dir, place, settled)]
     written, unwritten = mailfolder.write(mail_dir, due)
     if git:
         for env in written:
             if not mailfolder.present(mail_dir, env):
                 unwritten[env["to_node"]] = "unwritable"
         written = [env for env in written if env["to_node"] not in unwritten]
-        paths = [mailfolder.path(env) for env in written]
-        git.commit(paths)
+        git.commit([mailfolder.path(env) for env in written])
         git.push()
     with store.transaction() as data:
         now = clock.now()
         commands._due_all(data, now)
-        if git and written:
-            # mark_written takes the first answer with a matching id. Two peers
-            # can share that id, so put confirmed paths first, preserving the
-            # order of both the written answers and those left due.
-            confirmed = set(paths)
-            outbox = data.get("mail", {}).get("outbox", [])
-            outbox.sort(key=lambda item: mailfolder.path(item["envelope"]) not in confirmed)
         ids = exchange.mark_written(data, written, now)
-        skipped = exchange.note_unwritten(data, written, unwritten, now)
+        skipped = exchange.note_unwritten(data, written, {**unwritten, **unreadable}, now)
         taken, refused = exchange.take_in(data, entries, now,
                                           lambda env: channel.keep(store.root, env))
     return {"ok": True, "written": ids, "taken": taken, "refused": refused, "unwritten": skipped}

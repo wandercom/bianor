@@ -23,6 +23,8 @@ Because the id is built from the writer's node name and from a turn that has
 one addressee, two machines never write the same name, and writing an envelope
 again gives the same name.
 """
+import base64
+import hashlib
 import json
 import os
 import re
@@ -32,7 +34,7 @@ import unicodedata
 from pathlib import Path
 
 from . import clock, text
-from .errors import StoreError
+from .errors import KeyToolError, StoreError
 
 MAX_BYTES = 262144
 MAX_POST = 16384  # characters in a post's body: every reader in the channel reads all of them
@@ -43,6 +45,7 @@ KINDS = (REQUEST, ACK, DECLINE, DONE, POST)
 CHANNEL = "channel."  # no node name holds a dot, so a channel's directory is never a node's
 LONGEST_TIME = "9999-12-31T23:59:59.999999Z"  # for asking whether a request will fit
 
+_PUBLIC_KEY = re.compile(r"ssh-ed25519 [A-Za-z0-9+/]{68}")
 _REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
@@ -93,17 +96,17 @@ def fits(env, data=None):
     return len(encode(env)) <= MAX_BYTES
 
 
-def _unique_object(pairs):
+def unique_object(pairs):
     obj = dict(pairs)
     if len(obj) != len(pairs):
-        raise ValueError("duplicate envelope field")
+        raise ValueError("a field is there twice")
     return obj
 
 
 def decode(raw):
     """The JSON object in ``raw``, or ``None`` if it is not UTF-8, not JSON or not an object."""
     try:
-        env = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
+        env = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
     except (ValueError, RecursionError):
         return None
     return env if isinstance(env, dict) else None
@@ -134,6 +137,14 @@ def _words(value, keep_newline=False):
             and not any(unicodedata.category(ch) == "Cs" for ch in value))
 
 
+def is_post_id(value):
+    """Whether ``value`` can be the id of a post, one that is here or not."""
+    node, _, rest = value.partition(".") if isinstance(value, str) else ("", "", "")
+    request, _, rest = rest.partition(".")
+    return (text.is_node(node) and bool(_REQUEST_ID.fullmatch(request))
+            and rest == "1." + POST)
+
+
 def _destination(env):
     to = env.get("to_node")
     if env["kind"] != POST:
@@ -157,7 +168,7 @@ def _well_formed(env):
         return (env["turn"] == 1 and _words(get("subject"))
                 and _words(get("body"), keep_newline=True)
                 and len(env["body"]) <= MAX_POST
-                and ("thread" not in env or _words(env["thread"])))
+                and ("thread" not in env or is_post_id(env["thread"])))
     return env["kind"] == ACK or _words(get("text"))
 
 
@@ -197,7 +208,7 @@ def ssh(*args, payload=b""):
     except (OSError, subprocess.TimeoutExpired):
         raise StoreError("cannot run ssh-keygen") from None
     if result.returncode:
-        raise StoreError("ssh-keygen failed")
+        raise KeyToolError("ssh-keygen failed")
     return result.stdout
 
 
@@ -216,6 +227,54 @@ def sign(data, env):
     return signed
 
 
+def is_public_key(value):
+    """Whether OpenSSH itself reads ``value`` as one plain ``ssh-ed25519`` public key."""
+    if not isinstance(value, str) or not _PUBLIC_KEY.fullmatch(value):
+        return False
+    try:
+        ssh("-l", "-f", "-", payload=value.encode("ascii") + b"\n")
+    except KeyToolError:
+        return False
+    return True
+
+
+def verified(env, public):
+    """Whether ``public`` signed ``env``; ``StoreError`` if that could not be found out now."""
+    signature = env.get("signature")
+    try:
+        payload, signature = _payload(env), signature.encode("ascii")
+    except (AttributeError, ValueError, RecursionError):
+        return False
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            allowed, sig = Path(folder, "allowed"), Path(folder, "signature")
+            allowed.write_text("author " + public + "\n", encoding="ascii")
+            sig.write_bytes(signature)
+            ssh("-Y", "verify", "-n", "wake-envelope-v1", "-I", "author",
+                "-f", str(allowed), "-s", str(sig), payload=payload)
+    except KeyToolError:
+        return False
+    except OSError as exc:
+        raise StoreError("cannot check a signature: %s" % exc) from None
+    return True
+
+
+def stale(raw, env):
+    """Whether ``raw``, found under the name of this root's signed ``env``, lacks its key's signature.
+
+    An earlier pass can have put a file there and stopped before counting it.
+    If the key was replaced since, nobody would believe that file any more.
+    """
+    if "signature" not in env:
+        return False
+    found = decode(raw)
+    # An armored signature holds the public key that made it, after "SSHSIG" and a version.
+    blob = base64.b64decode("".join(env["signature"].split("\n")[1:-2]))
+    size = int.from_bytes(blob[10:14], "big")
+    public = "ssh-ed25519 " + base64.b64encode(blob[14:14 + size]).decode("ascii")
+    return found is None or found.get("id") != env["id"] or not verified(found, public)
+
+
 def refusal(data, env, now):
     trusted = data.get("trusted_keys", {}).get(env["from_node"], {})
     agent = author(env)
@@ -230,17 +289,17 @@ def refusal(data, env, now):
         return None
     if not trusted[agent]:
         return "revoked-key"
-    signature = env.get("signature")
-    if not isinstance(signature, str) or not signature:
+    # A bad signature stays bad until the file or the trusted key changes.
+    judged = hashlib.sha256(encode([env, trusted[agent]])).hexdigest()
+    bad = data.get("bad_signatures", {})
+    name = env["to_node"] + "/" + env["id"]  # two channels can hold files of one name
+    if bad.get(name) == judged:
         return "bad-signature"
     try:
-        with tempfile.TemporaryDirectory() as folder:
-            allowed = Path(folder, "allowed")
-            allowed.write_text("author " + trusted[agent] + "\n", encoding="ascii")
-            sig = Path(folder, "signature")
-            sig.write_bytes(signature.encode("ascii"))
-            ssh("-Y", "verify", "-n", "wake-envelope-v1", "-I", "author",
-                "-f", str(allowed), "-s", str(sig), payload=_payload(env))
-    except (StoreError, ValueError, RecursionError):
-        return "bad-signature"
-    return None
+        if verified(env, trusted[agent]):
+            bad.pop(name, None)
+            return None
+    except StoreError:
+        return "cannot-verify"  # held like every refusal, and judged again on the next pass
+    data.setdefault("bad_signatures", {})[name] = judged
+    return "bad-signature"

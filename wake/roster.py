@@ -3,7 +3,9 @@
 The file is JSON, ``{"agents": [{"agent": NAME, "node": NODE, "public": "ssh-ed25519 ..."}]}``.
 Applying it makes each node in it a peer and trusts each key. From then on
 nothing unsigned is taken from those nodes. What an earlier roster listed and
-this one does not is revoked. Peers and keys added by hand are left alone.
+this one does not is revoked. Peers and keys added by hand are left alone
+until a roster lists them: from then on the roster decides about them, so that
+taking an agent off it always ends the trust.
 This node's own agents are only compared with the keys kept here.
 
 Whoever can change the file decides who is believed, so it must come from a
@@ -11,7 +13,7 @@ place where changes are reviewed, never from the mail folder itself.
 """
 import json
 
-from . import text
+from . import envelope, text
 from .errors import UsageError
 
 
@@ -19,17 +21,25 @@ def read(path):
     """``{node: {agent: public key}}``, or ``UsageError``: a doubtful roster changes nothing."""
     try:
         with open(path, encoding="utf-8") as handle:
-            entries = json.load(handle)["agents"]
+            roster = json.load(handle, object_pairs_hook=envelope.unique_object)
+        if (not isinstance(roster, dict) or set(roster) != {"agents"}
+                or not isinstance(roster["agents"], list)):
+            raise ValueError('a roster is {"agents": [...]} and nothing else')
         listed = {}
-        for entry in entries:
+        for entry in roster["agents"]:
+            if not isinstance(entry, dict) or set(entry) != {"agent", "node", "public"}:
+                raise ValueError("an entry has an agent, a node and a public key, and nothing else")
             agent, node, public = entry["agent"], entry["node"], entry["public"]
             if (not isinstance(agent, str) or not agent or text.clean(agent) != agent
-                    or not text.is_node(node) or not text.is_public_key(public)):
-                raise ValueError("an entry needs an agent, a node and an ssh-ed25519 public key")
+                    or not text.is_node(node)):
+                raise ValueError("%r at %r is not an agent at a node" % (agent, node))
+            if not envelope.is_public_key(public):
+                raise ValueError("%s has no ssh-ed25519 public key that ssh-keygen can read"
+                                 % text.address(agent, node))
             if agent in listed.setdefault(node, {}):
                 raise ValueError("%s is listed twice" % text.address(agent, node))
             listed[node][agent] = public
-    except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise UsageError("cannot use roster %s: %s: %s" % (path, type(exc).__name__, exc))
     return listed
 
@@ -58,8 +68,6 @@ def apply(store, path):
         peers = (set(data.get("peers", ())) - set(before)) | set(listed)
         data["peers"] = sorted(peers)
         data["roster"] = {node: sorted(agents) for node, agents in listed.items()}
-        if added or changed:
-            forget_bad_signatures(data)
         return {"ok": True, "added": added, "changed": changed, "removed": removed,
                 "own": {agent: _own(data, agent, public) for agent, public in mine.items()}}
 
@@ -74,10 +82,3 @@ def _own(data, agent, public):
             return "matches" if handle.read().strip() == public else "different-key"
     except (OSError, ValueError):
         return "no-key-here"
-
-
-def forget_bad_signatures(data):
-    """After a new key is trusted, judge again the posts that an older key could not open."""
-    refused = data.get("mail", {}).get("refused", {})
-    for name in [n for n, reason in refused.items() if reason == "bad-signature"]:
-        del refused[name]

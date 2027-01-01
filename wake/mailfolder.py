@@ -2,8 +2,9 @@
 
 Every machine sees a copy of the folder. What keeps the copies the same is not
 this module's business; it only reads this node's directory and adds files to
-the directories of other nodes. Nothing here changes, renames or removes an
-envelope. All paths are opened relative to an open directory, so a link that
+the directories of other nodes. Nothing here removes an envelope, and only one
+of this node's own is ever replaced: one that its author's present key did not
+sign (``envelope.stale``). All paths are opened relative to an open directory, so a link that
 is swapped in between a check and its use is not followed.
 """
 import errno
@@ -12,7 +13,7 @@ import secrets
 import stat
 
 from . import envelope
-from .errors import MailError
+from .errors import MailError, StoreError
 
 _DIR = os.O_RDONLY | os.O_DIRECTORY
 _NO_HARD_LINKS = (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS)
@@ -177,15 +178,15 @@ def _write_node(top, node, envelopes):
         fd = os.open(node, _DIR | os.O_NOFOLLOW, dir_fd=top)
         try:
             for env in envelopes:
-                _once(fd, env["id"] + ".json", envelope.encode(env))
+                _once(fd, env)
         finally:
             os.close(fd)
-    except OSError:
+    except (OSError, StoreError):
         return "unwritable"
     return None
 
 
-def _once(fd, final, data):
+def _once(fd, env):
     """Create ``final`` with ``data`` so that a reader never sees half of it.
 
     The bytes go to a name starting with ``.`` (which readers skip), are
@@ -194,15 +195,24 @@ def _once(fd, final, data):
     is created exclusively under its final name instead; a reader that meets
     it half written refuses it as unreadable and takes it on a later pass.
     """
+    final, data = env["id"] + ".json", envelope.encode(env)
     try:
         os.lstat(final, dir_fd=fd)
-        return
+        there = True
     except FileNotFoundError:
-        pass
+        there = False
+    if there:
+        reason, raw = _bytes(fd, final)
+        if reason or not envelope.stale(raw, env):
+            return
     tmp = ".%s.%s" % (final, secrets.token_hex(4))
     _create(fd, tmp, data)
     try:
-        os.link(tmp, final, src_dir_fd=fd, dst_dir_fd=fd)
+        if there:
+            os.replace(tmp, final, src_dir_fd=fd, dst_dir_fd=fd)
+            tmp = None
+        else:
+            os.link(tmp, final, src_dir_fd=fd, dst_dir_fd=fd)
     except FileExistsError:
         pass
     except OSError as exc:
@@ -213,7 +223,8 @@ def _once(fd, final, data):
         except FileExistsError:
             pass
     finally:
-        os.unlink(tmp, dir_fd=fd)  # the writer's own second name, not an envelope
+        if tmp:
+            os.unlink(tmp, dir_fd=fd)  # the writer's own second name, not an envelope
     try:
         os.fsync(fd)
     except OSError:

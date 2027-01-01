@@ -161,7 +161,9 @@ def mark_written(data, envelopes, now):
             rid, bot = None, env["bot"]
         else:
             box = data["mail"]["outbox"]
-            item = next(i for i in box if i["envelope"]["id"] == env["id"])
+            # Two peers can have given their requests the same id.
+            item = next(i for i in box if i["envelope"]["id"] == env["id"]
+                        and i["envelope"]["to_node"] == env["to_node"])
             box.remove(item)
             rid, bot = item["request"], env["bot"]
         data["events"].append(lifecycle.event(now, rid, "carried", bot, env["id"]))
@@ -177,10 +179,12 @@ def note_unwritten(data, written, unwritten, now):
 
     ``unwritten`` is ``{node: reason}`` from ``mailfolder.write``. Its
     envelopes were not marked and stay due; a later pass writes them once the
-    directory is sound, and that write clears what was reported here.
+    directory is sound, and that write clears what was reported here. A name
+    with a ``/`` is one post that could not be read, cleared once it can be.
     """
     seen = data.get("mail", {}).get("unwritten", {})
-    for node in {env["to_node"] for env in written} & set(seen):
+    whole = {name for name in seen if "/" in name and name not in unwritten}
+    for node in ({env["to_node"] for env in written} | whole) & set(seen):
         del seen[node]
     report = []
     for node, reason in sorted(unwritten.items()):
@@ -204,7 +208,8 @@ def take_in(data, entries, now, keep=None):
     def order(entry):
         name, _reason, env = entry
         return (_ORDER[env["kind"]] if env else 0,
-                env["at"] if env and env["kind"] == envelope.POST else "", name)
+                clock.order_key(clock.parse(env["at"]))
+                if env and env["kind"] == envelope.POST else (now, ""), name)
 
     taken, report = [], []
     for name, reason, env in sorted(entries, key=order):
@@ -226,9 +231,8 @@ def _accept(data, name, env, now, keep):
     """Take in one well-formed envelope for this node; ``_TAKEN``, ``_LEFT`` or a reason."""
     if env["from_node"] not in peers(data):
         return "not-a-peer"
-    if (env["kind"] == envelope.POST
-            and data.get("mail", {}).get("refused", {}).get(name) == "bad-signature"):
-        return "bad-signature"  # a file never changes; a newly trusted key clears this
+    if env["kind"] == envelope.POST and not _wanted(data, env):
+        return _LEFT
     reason = envelope.refusal(data, env, now)
     if reason:
         return reason
@@ -240,6 +244,11 @@ def _accept(data, name, env, now, keep):
         data["events"].append(lifecycle.event(now, None, "envelope-taken", None, name))
         return _TAKEN
     return _accept_answer(data, name, env, now)
+
+
+def _wanted(data, env):
+    """Whether to judge a post: the channel may have been left, or the post taken, since the read."""
+    return _channel(data, env)["joined"] and env["id"] not in channel.known(data)
 
 
 def _accept_request(data, name, env, now):
