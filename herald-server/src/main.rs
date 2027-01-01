@@ -18,20 +18,26 @@ use redis::aio::MultiplexedConnection;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
-use crate::billing::TierChangeRequest;
-use crate::config::Config;
+use crate::config::{Config, Tier};
 use crate::error::HeraldError;
 use crate::state::AppState;
 
-fn parse_command(args: &[String]) -> Result<Option<TierChangeRequest<'_>>, &'static str> {
+/// What a relay operator can run on the relay itself.
+enum Command<'a> {
+    SetTier { customer_id: &'a str, tier: Tier },
+    PaidAccounts,
+}
+
+fn parse_command(args: &[String]) -> Result<Option<Command<'_>>, &'static str> {
     match args {
         [] => Ok(None),
-        [command, customer_id, tier] if command == "set-tier" => Ok(Some(TierChangeRequest {
+        [command, customer_id, tier] if command == "set-tier" => Ok(Some(Command::SetTier {
             customer_id,
             tier: billing::parse_tier(tier)
                 .map_err(|_| "expected tier free, standard, pro or enterprise")?,
         })),
-        _ => Err("usage: herald-server [set-tier CUSTOMER_ID TIER]"),
+        [command] if command == "paid-accounts" => Ok(Some(Command::PaidAccounts)),
+        _ => Err("usage: herald-server [set-tier CUSTOMER_ID TIER | paid-accounts]"),
     }
 }
 
@@ -74,16 +80,29 @@ async fn execute(
     args: &[String],
     connect: impl AsyncFnOnce(&str) -> Result<MultiplexedConnection, &'static str>,
 ) -> Result<(), &'static str> {
-    if let Some(change) = parse_command(args)? {
+    if let Some(command) = parse_command(args)? {
         // Match Config::from_env's Redis default without loading server secrets.
         let url = std::env::var("HERALD_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1/".into());
         let mut redis = connect(&url).await?;
-        return billing::upgrade_tier(&mut redis, change.customer_id, change.tier)
-            .await
-            .map_err(|err| match err {
-                HeraldError::NotFound(_) => "unknown account",
-                _ => "failed to update tier",
-            });
+        match command {
+            Command::SetTier { customer_id, tier } => {
+                billing::upgrade_tier(&mut redis, customer_id, tier)
+                    .await
+                    .map_err(|err| match err {
+                        HeraldError::NotFound(_) => "unknown account",
+                        _ => "failed to update tier",
+                    })?
+            }
+            Command::PaidAccounts => {
+                for line in billing::paid_accounts(&mut redis, &Config::from_env())
+                    .await
+                    .map_err(|_| "failed to compare accounts with Stripe")?
+                {
+                    println!("{line}");
+                }
+            }
+        }
+        return Ok(());
     }
 
     let config = Config::from_env();
@@ -307,6 +326,7 @@ mod tier_behavior {
                 register_secret: Some(REGISTER_SECRET.into()),
                 stripe_api_key: None,
                 stripe_webhook_secret: Some(SIGNING_SECRET.into()),
+                stripe_api_url: String::new(),
                 base_url: String::new(),
             },
         }
@@ -448,71 +468,39 @@ mod tier_behavior {
     fn webhook(event: &serde_json::Value, secret: &str) -> Request<Body> {
         let body = event.to_string();
         let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
-        mac.update(format!("1700000000.{body}").as_bytes());
+        let now = chrono::Utc::now().timestamp();
+        mac.update(format!("{now}.{body}").as_bytes());
         let signature = hex::encode(mac.finalize().into_bytes());
         Request::post("/stripe/webhook")
-            .header("stripe-signature", format!("t=1700000000,v1={signature}"))
+            .header("stripe-signature", format!("t={now},v1={signature}"))
             .body(Body::from(body))
             .unwrap()
     }
 
-    fn checkout_events() -> [(serde_json::Value, &'static str); 2] {
-        let form = billing::checkout_params("https://relay.invalid", "sample", "pro", "price_test");
-        assert_eq!(form["mode"], "subscription");
-        let checkout = json!({
-            "type": "checkout.session.completed",
-            "data": {"object": {
-                "client_reference_id": form["client_reference_id"],
-                "metadata": {"herald_tier": form["metadata[herald_tier]"]}
-            }}
-        });
-        let deletion = json!({
-            "type": "customer.subscription.deleted",
-            "data": {"object": {"metadata": {
-                "herald_customer_id": form["subscription_data[metadata][herald_customer_id]"]
-            }}}
-        });
-        [(checkout, "pro"), (deletion, "free")]
-    }
-
+    // tests/account_tier_http.py covers paid events, which ask Stripe.
     #[tokio::test]
-    async fn only_signed_events_change_tiers_and_keep_creation_time() {
+    async fn unsigned_and_unpaid_checkouts_change_nothing() {
         let state = fixture().await;
         let app = router(state.clone());
-        for (event, tier) in checkout_events() {
-            let before = stored(&state).await;
-            check_response(&app, webhook(&event, "wrong"), StatusCode::UNAUTHORIZED).await;
-            assert_eq!(stored(&state).await, before);
-            check_response(&app, webhook(&event, SIGNING_SECRET), StatusCode::OK).await;
-            assert_tier(&state, tier).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn signed_checkout_repairs_a_missing_reverse_mapping() {
-        let state = legacy_fixture().await;
-        let mut conn = state.redis.clone();
-        add_account(&mut conn, "another-key", "other").await;
-        let app = router(state.clone());
-        let [(checkout, _), (deletion, _)] = checkout_events();
+        let form = billing::checkout_params("https://relay.invalid", "sample", "pro", "price_test");
+        assert_eq!(form["mode"], "subscription");
         let before = stored(&state).await;
-        check_response(&app, webhook(&checkout, "wrong"), StatusCode::UNAUTHORIZED).await;
-        assert_eq!(stored(&state).await, before);
-        assert!(mapping(&state, "sample").await.is_none());
-
-        check_response(&app, webhook(&checkout, SIGNING_SECRET), StatusCode::OK).await;
-        assert_tier(&state, "pro").await;
-        assert!(mapping(&state, "sample").await.as_deref() == Some(ACCOUNT_KEY));
-        assert!(mapping(&state, "other").await.is_none());
-        assert_eq!(
-            auth::lookup_account(&mut conn, "another-key")
-                .await
-                .unwrap()
-                .tier,
-            config::Tier::Free
-        );
-        check_response(&app, webhook(&deletion, SIGNING_SECRET), StatusCode::OK).await;
-        assert_tier(&state, "free").await;
+        for (payment, secret, status) in [
+            ("paid", "wrong", StatusCode::UNAUTHORIZED),
+            ("unpaid", SIGNING_SECRET, StatusCode::OK),
+        ] {
+            let checkout = json!({
+                "type": "checkout.session.completed",
+                "data": {"object": {
+                    "client_reference_id": form["client_reference_id"],
+                    "metadata": {"herald_tier": form["metadata[herald_tier]"]},
+                    "payment_status": payment,
+                    "subscription": "sub_fixture"
+                }}
+            });
+            check_response(&app, webhook(&checkout, secret), status).await;
+            assert_eq!(stored(&state).await, before);
+        }
     }
 
     #[tokio::test]
@@ -652,6 +640,7 @@ mod health_behavior {
                 register_secret: None,
                 stripe_api_key: None,
                 stripe_webhook_secret: None,
+                stripe_api_url: String::new(),
                 base_url: String::new(),
             },
         };
