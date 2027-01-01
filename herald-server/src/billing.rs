@@ -116,14 +116,8 @@ async fn reconcile(
     let known = format!("stripe_subscriptions:{customer_id}");
     // Accounts that paid before this record existed are looked up once.
     if !conn.hexists(&known, COMPLETE).await? {
-        let mut found = vec![(COMPLETE.into(), String::new())];
-        found.extend(
-            checkouts(&state.config)
-                .await?
-                .into_iter()
-                .filter(|(customer, _)| customer == customer_id)
-                .map(|(_, bought)| bought),
-        );
+        let mut found = purchases(&checkouts(&state.config).await?, customer_id)?;
+        found.push((COMPLETE.into(), String::new()));
         let _: () = conn.hset_multiple(&known, &found).await?;
     }
     if let Some((subscription, tier)) = paid {
@@ -165,7 +159,8 @@ async fn reconcile(
 const COMPLETE: &str = "complete";
 
 /// The highest tier among the subscriptions that Stripe still counts as running.
-/// While Stripe retries a failed payment, the subscription keeps its tier.
+/// While Stripe retries a failed payment, the subscription keeps its tier. An
+/// answer that doesn't say whether one runs is an error, never an ended one.
 async fn entitled(
     config: &Config,
     subscriptions: &[(String, String)],
@@ -173,8 +168,11 @@ async fn entitled(
     let mut tier = Tier::Free;
     for (id, name) in subscriptions.iter().filter(|(id, _)| id != COMPLETE) {
         let subscription = stripe_get(config, &format!("/v1/subscriptions/{id}"), &[]).await?;
-        if matches!(subscription["status"].as_str(), Some("active" | "trialing" | "past_due")) {
-            tier = tier.max(parse_tier(name)?);
+        match subscription["status"].as_str() {
+            _ if subscription["id"] != **id => return Err(unclear("another subscription")),
+            Some("active" | "trialing" | "past_due") => tier = tier.max(parse_tier(name)?),
+            Some("canceled" | "unpaid" | "paused" | "incomplete" | "incomplete_expired") => {}
+            _ => return Err(unclear("no known status of a subscription")),
         }
     }
     Ok(tier)
@@ -201,12 +199,10 @@ pub async fn paid_accounts(
         let stored: String = conn.get(&key).await?;
         let customer_id = &key["tier:".len()..];
         if stored != "free" {
-            let own: Vec<_> = bought
-                .iter()
-                .filter(|(customer, _)| customer == customer_id)
-                .map(|(_, bought)| bought.clone())
-                .collect();
-            let paid = tier_name(entitled(config, &own).await?);
+            let paid = match purchases(&bought, customer_id) {
+                Ok(own) => tier_name(entitled(config, &own).await?),
+                Err(_) => "something unclear in Stripe",
+            };
             lines.push(format!("{customer_id:?} has {stored} and pays for {paid}"));
         }
     }
@@ -369,13 +365,18 @@ async fn handle_event(state: &AppState, event: &serde_json::Value) -> Result<(),
                 .as_str()
                 .ok_or_else(|| HeraldError::BadRequest("missing subscription id".into()))?;
             // The checkout that began the subscription names the customer.
-            let checkout = stripe_get(
-                &state.config,
-                "/v1/checkout/sessions",
-                &[("subscription", subscription)],
-            )
-            .await?;
-            match checkout["data"][0]["client_reference_id"].as_str() {
+            let (found, more) =
+                checkout_page(&state.config, &[("subscription", subscription)]).await?;
+            let owner = found.first().map(|checkout| &checkout["client_reference_id"]);
+            if more
+                || found.iter().any(|checkout| {
+                    checkout["subscription"] != *subscription
+                        || Some(&checkout["client_reference_id"]) != owner
+                })
+            {
+                return Err(unclear("no single owner of a subscription"));
+            }
+            match owner.and_then(|owner| owner.as_str()) {
                 Some(customer_id) => reconcile(state, customer_id, None).await,
                 None => Ok(()), // not one of Herald's
             }
@@ -458,35 +459,74 @@ async fn stripe_get(
         .map_err(|e| HeraldError::Internal(format!("stripe response parse failed: {e}")))
 }
 
-/// The customer, subscription and tier of every paid checkout.
-async fn checkouts(config: &Config) -> Result<Vec<(String, (String, String))>, HeraldError> {
-    let mut found = Vec::new();
+/// Stripe answered, but not in a way that may change anyone's tier. The event
+/// fails, so that Stripe delivers it again.
+fn unclear(what: &str) -> HeraldError {
+    HeraldError::Internal(format!("unclear answer from stripe: {what}"))
+}
+
+/// One page of checkouts, and whether more follow.
+async fn checkout_page(
+    config: &Config,
+    query: &[(&str, &str)],
+) -> Result<(Vec<serde_json::Value>, bool), HeraldError> {
+    let mut page = stripe_get(config, "/v1/checkout/sessions", query).await?;
+    let more = page["has_more"].as_bool();
+    match (page["data"].take(), more) {
+        (serde_json::Value::Array(found), Some(more))
+            if found.iter().all(|checkout| {
+                let owner = &checkout["client_reference_id"];
+                checkout["id"].is_string() && (owner.is_string() || owner.is_null())
+            }) =>
+        {
+            Ok((found, more))
+        }
+        _ => Err(unclear("an incomplete list of checkouts")),
+    }
+}
+
+/// Every completed checkout.
+async fn checkouts(config: &Config) -> Result<Vec<serde_json::Value>, HeraldError> {
+    let mut all = Vec::new();
     let mut last = String::new();
     loop {
         let mut query = vec![("status", "complete"), ("limit", "100")];
         if !last.is_empty() {
             query.push(("starting_after", &last));
         }
-        let page = stripe_get(config, "/v1/checkout/sessions", &query).await?;
-        let sessions = page["data"]
-            .as_array()
-            .ok_or_else(|| HeraldError::Internal("stripe listed no checkouts".into()))?;
-        for session in sessions {
-            if session["payment_status"] == "paid" {
-                if let (Some(customer), Some(subscription), Some(tier)) = (
-                    session["client_reference_id"].as_str(),
-                    session["subscription"].as_str(),
-                    session["metadata"]["herald_tier"].as_str(),
-                ) {
-                    found.push((customer.into(), (subscription.into(), tier.into())));
-                }
-            }
+        let (found, more) = checkout_page(config, &query).await?;
+        let next = found.last().and_then(|checkout| checkout["id"].as_str()).unwrap_or(&last);
+        if more && next == last {
+            return Err(unclear("a list of checkouts that doesn't go on"));
         }
-        match sessions.last().and_then(|session| session["id"].as_str()) {
-            Some(id) if page["has_more"] == true => last = id.into(),
-            _ => return Ok(found),
+        last = next.to_string();
+        all.extend(found);
+        if !more {
+            return Ok(all);
         }
     }
+}
+
+/// The subscription and tier of each of a customer's paid checkouts.
+fn purchases(
+    checkouts: &[serde_json::Value],
+    customer_id: &str,
+) -> Result<Vec<(String, String)>, HeraldError> {
+    let mut bought = Vec::new();
+    for checkout in checkouts.iter().filter(|c| c["client_reference_id"] == *customer_id) {
+        match (
+            checkout["payment_status"].as_str(),
+            checkout["subscription"].as_str(),
+            checkout["metadata"]["herald_tier"].as_str(),
+        ) {
+            (Some("unpaid" | "no_payment_required"), _, _) => {}
+            (Some("paid"), Some(subscription), Some(tier)) if parse_tier(tier).is_ok() => {
+                bought.push((subscription.into(), tier.into()));
+            }
+            _ => return Err(unclear("a checkout without its subscription or tier")),
+        }
+    }
+    Ok(bought)
 }
 
 /// Stripe signs every delivery, retries included, with the time it was sent.

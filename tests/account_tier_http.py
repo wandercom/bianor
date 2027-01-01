@@ -26,6 +26,7 @@ class Stripe(BaseHTTPRequestHandler):
     """What Stripe knows: checkouts, and the present state of each subscription."""
     checkouts, status, offered = [], {}, []
     up, delay = True, 0
+    garble = None  # changes an answer before it is sent
 
     @classmethod
     def buy(cls, customer, sub, tier="pro", payment="paid", status="active"):
@@ -43,9 +44,12 @@ class Stripe(BaseHTTPRequestHandler):
                      if query.get("subscription") in (None, c["subscription"])]
             if "starting_after" in query:
                 found = found[[c["id"] for c in found].index(query["starting_after"]) + 1:]
-            answer = {"data": found[:50], "has_more": len(found) > 50}
+            answer = {"data": [dict(c) for c in found[:50]], "has_more": len(found) > 50}
         else:
-            answer = {"status": self.status.get(url.path.rpartition("/")[2])}
+            sub = url.path.rpartition("/")[2]
+            answer = {"id": sub, "status": self.status.get(sub)}
+        if self.garble:
+            self.garble(answer)
         time.sleep(self.delay)
         self.send_response(200 if self.up else 500)
         self.end_headers()
@@ -257,6 +261,36 @@ def exercise(binary):
             assert deliver(ended("sub_old")) == 200
             assert tiers(*old) == ("pro", "pro")
 
+            # Stripe answers, but not clearly: nothing changes until an answer is whole.
+            def garbled(event, account, *changes):
+                held = stored(*account), redis_keys()
+                for change in changes:
+                    Stripe.garble = staticmethod(change)
+                    assert deliver(event) == 500, change
+                    assert (stored(*account), redis_keys() - held[1]) == (held[0], set()), change
+                Stripe.garble = None
+                assert deliver(event) == 200
+
+            def each(**fields):
+                return lambda answer: [c.update(fields) for c in answer.get("data", ())]
+
+            lists = (lambda a: a.pop("data", a.pop("status", None)),
+                     lambda a: a.update(data=None, status=None),
+                     lambda a: a.pop("has_more", a.pop("status", None)),
+                     lambda a: a.update(data=[], has_more=True, status=None),
+                     each(client_reference_id=7), each(id=None))
+            fresh = register("garbled"), "garbled"
+            assert set_tier("garbled", "pro") == 0
+            Stripe.buy("garbled", "sub_garbled", "pro")
+            garbled(ended("sub_garbled", "customer.subscription.updated"), fresh, *lists,
+                    each(subscription="sub_else"), each(payment_status=None), each(metadata={}),
+                    lambda a: a.update(data=a["data"] + [dict(a["data"][0], client_reference_id="x")])
+                    if a.get("data") else None)
+            garbled(paid(Stripe.checkouts[-1]), fresh,
+                    *(lambda a, s=status: a.update(status=s) for status in (None, 1, "new")),
+                    lambda a: a.update(id="sub_else"))
+            assert tiers(*fresh) == ("pro", "pro")
+
             # The operator's comparison names who has more than they pay for, and only reads.
             register("gift")
             assert set_tier("gift", "enterprise") == 0
@@ -264,6 +298,7 @@ def exercise(binary):
             lines = subprocess.run([binary, "paid-accounts"], check=True, capture_output=True,
                                    text=True, env=environment).stdout.splitlines()
             assert '"gift" has enterprise and pays for free' in lines, lines
+            assert '"garbled" has pro and pays for pro' in lines, lines
             assert '"old" has pro and pays for pro' in lines, lines
             assert not any('"slow"' in line for line in lines), lines
             assert redis_keys() <= held, "a comparison wrote something"
