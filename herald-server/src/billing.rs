@@ -66,9 +66,9 @@ fn tier_name(tier: Tier) -> &'static str {
     }
 }
 
-// Registration writes the account and its reverse mapping separately. On a
-// missing mapping, look for one unambiguous account, never a tier record alone.
-async fn legacy_api_key(
+// Find a candidate to update in Rust so that JSON fields other than the tier
+// survive unchanged. The atomic write below checks uniqueness at commit time.
+async fn legacy_candidate(
     conn: &mut redis::aio::MultiplexedConnection,
     customer_id: &str,
 ) -> Result<Option<String>, HeraldError> {
@@ -78,7 +78,6 @@ async fn legacy_api_key(
     }
 
     let mut cursor = 0_u64;
-    let mut found = None;
     loop {
         let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
             .arg(cursor)
@@ -99,21 +98,70 @@ async fn legacy_api_key(
                 else {
                     continue;
                 };
-                if owner.customer_id != customer_id {
-                    continue;
+                if owner.customer_id == customer_id {
+                    return Ok(Some(api_key.to_owned()));
                 }
-                // SCAN may return the same key more than once.
-                if found.as_deref().is_some_and(|other| other != api_key) {
-                    return Err(HeraldError::Internal("ambiguous account mapping".into()));
-                }
-                found = Some(api_key.to_owned());
             }
         }
         if next == 0 {
-            return Ok(found);
+            return Ok(None);
         }
         cursor = next;
     }
+}
+
+// Registration can publish a different key while the scan is running. Check
+// the mapping and the exact record we validated in the same Redis operation
+// that makes the repaired mapping and both views of the tier visible.
+async fn repair_and_set_tier(
+    conn: &mut redis::aio::MultiplexedConnection,
+    keys: [&str; 3],
+    customer_id: &str,
+    stored: &str,
+    values: [&str; 3],
+) -> redis::RedisResult<i32> {
+    const REPAIR: &str = r#"
+        local mapping, account, limit = unpack(KEYS)
+        local customer, original, api_key, updated, tier = unpack(ARGV)
+        if redis.call('EXISTS', mapping) ~= 0 or redis.call('GET', account) ~= original then
+            return 0
+        end
+
+        -- A registration may have stored its account since the scan but
+        -- not yet published its reverse mapping.
+        local cursor = '0'
+        repeat
+            local page = redis.call('SCAN', cursor, 'MATCH', 'apikey:*', 'COUNT', 100)
+            cursor = page[1]
+            if #page[2] > 0 then
+                local records = redis.call('MGET', unpack(page[2]))
+                for i, key in ipairs(page[2]) do
+                    if key ~= account and key ~= 'apikey:' and records[i] then
+                        local ok, other = pcall(cjson.decode, records[i])
+                        if ok and type(other) == 'table' and other.customer_id == customer then
+                            return -1
+                        end
+                    end
+                end
+            end
+        until cursor == '0'
+
+        redis.call('MSET', mapping, api_key, account, updated, limit, tier)
+        return 1
+    "#;
+    let mut repair = redis::cmd("EVAL");
+    repair
+        .arg(REPAIR)
+        .arg(keys.len())
+        .arg(&keys)
+        .arg(customer_id)
+        .arg(stored)
+        .arg(&values);
+    #[cfg(test)]
+    if let Some(result) = tests::eval_on_fixture(conn, &repair, keys).await? {
+        return Ok(result);
+    }
+    repair.query_async(conn).await
 }
 
 /// Change an existing account's tier and its ingestion limit together.
@@ -129,32 +177,43 @@ pub async fn upgrade_tier(
     let api_key = match mapping {
         Some(key) if !key.is_empty() => key,
         Some(_) => return Err(unknown()),
-        None => legacy_api_key(conn, customer_id)
+        None => legacy_candidate(conn, customer_id)
             .await?
             .ok_or_else(unknown)?,
     };
     let account_key = format!("apikey:{api_key}");
     let stored: Option<String> = conn.get(&account_key).await?;
-    let mut account: serde_json::Value = serde_json::from_str(&stored.ok_or_else(unknown)?)
+    let stored = stored.ok_or_else(unknown)?;
+    let mut account: serde_json::Value = serde_json::from_str(&stored)
         .map_err(|_| HeraldError::Internal("invalid account record".into()))?;
     if account["customer_id"].as_str() != Some(customer_id) {
         return Err(unknown());
     }
-    // Never overwrite a mapping created while the scan was running.
-    if missing_mapping && !conn.set_nx::<_, _, bool>(&reverse_key, &api_key).await? {
-        return Err(HeraldError::Internal("account mapping changed".into()));
-    }
 
-    // Preserve created_at and any other account fields. MSET publishes both
-    // views of the tier in one write, after validating the reverse mapping.
+    // Preserve created_at and any other account fields.
+    let tier_key = format!("tier:{customer_id}");
     let tier = tier_name(new_tier);
     account["tier"] = tier.into();
-    let _: () = conn
-        .mset(&[
-            (account_key, account.to_string()),
-            (format!("tier:{customer_id}"), tier.to_string()),
-        ])
+    let updated = account.to_string();
+    if missing_mapping {
+        let result = repair_and_set_tier(
+            conn,
+            [&reverse_key, &account_key, &tier_key],
+            customer_id,
+            &stored,
+            [&api_key, &updated, tier],
+        )
         .await?;
+        match result {
+            1 => (),
+            -1 => return Err(HeraldError::Internal("ambiguous account mapping".into())),
+            _ => return Err(HeraldError::Internal("account mapping changed".into())),
+        }
+    } else {
+        let _: () = conn
+            .mset(&[(account_key, updated.as_str()), (tier_key, tier)])
+            .await?;
+    }
 
     tracing::info!(tier, "tier updated");
     Ok(())
@@ -412,5 +471,280 @@ fn verify_stripe_signature(
         Err(HeraldError::Unauthorized(
             "stripe signature mismatch".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::routes::register::register;
+    use redis::aio::MultiplexedConnection;
+    use redis::{Cmd, Value};
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+    use tokio::sync::Barrier;
+
+    // Exercise the actual Redis write on a private socket with no TCP listener
+    // or persistence. Each test owns a fresh database.
+    struct TestRedis {
+        child: Child,
+        dir: PathBuf,
+    }
+
+    impl TestRedis {
+        async fn start() -> (Self, MultiplexedConnection) {
+            let dir = std::env::temp_dir().join(format!("redis-{:016x}", rand::random::<u64>()));
+            std::fs::create_dir(&dir).unwrap();
+            let socket = dir.join("db.sock");
+            let child = Command::new("redis-server")
+                .current_dir(&dir)
+                .args(["--port", "0", "--save", "", "--appendonly", "no"])
+                .args(["--loglevel", "warning", "--unixsocket"])
+                .arg(&socket)
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("start a private redis-server");
+            let mut server = Self { child, dir };
+            let client = redis::Client::open(format!("redis+unix://{}", socket.display())).unwrap();
+            for _ in 0..200 {
+                if let Ok(conn) = client.get_multiplexed_async_connection().await {
+                    return (server, conn);
+                }
+                if let Some(status) = server.child.try_wait().unwrap() {
+                    let log = std::io::read_to_string(server.child.stdout.take().unwrap()).unwrap();
+                    panic!("Redis exited with {status}\n{log}");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("Redis did not start");
+        }
+    }
+
+    impl Drop for TestRedis {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_file(self.dir.join("db.sock"));
+            let _ = std::fs::remove_dir(&self.dir);
+        }
+    }
+
+    async fn scan(
+        conn: &mut MultiplexedConnection,
+        pattern: &str,
+    ) -> redis::RedisResult<Vec<String>> {
+        let mut iter = conn.scan_match(pattern).await?;
+        let mut keys = Vec::new();
+        while let Some(key) = iter.next_item().await {
+            keys.push(key);
+        }
+        Ok(keys)
+    }
+
+    // main.rs's in-memory Redis accepts CLIENT commands with a blanket OK
+    // (Redis returns an integer ID) and has no EVAL. Run the same script on
+    // its snapshot and reflect all effects, including any unintended writes.
+    pub(super) async fn eval_on_fixture(
+        conn: &mut MultiplexedConnection,
+        repair: &Cmd,
+        keys: [&str; 3],
+    ) -> redis::RedisResult<Option<i32>> {
+        let id: Value = redis::cmd("CLIENT").arg("ID").query_async(conn).await?;
+        if id != Value::Okay {
+            return Ok(None);
+        }
+        let (_server, mut db) = TestRedis::start().await;
+        let mut inputs = scan(conn, "apikey:*").await?;
+        inputs.extend([keys[0].to_owned(), keys[2].to_owned()]);
+        let records: Vec<Option<Vec<u8>>> = conn.mget(&inputs).await?;
+        let snapshot: Vec<_> = inputs
+            .into_iter()
+            .zip(records)
+            .filter_map(|(key, record)| record.map(|value| (key, value)))
+            .collect();
+        db.mset::<_, _, ()>(&snapshot).await?;
+        let result = repair.query_async(&mut db).await;
+        let outputs = scan(&mut db, "*").await?;
+        assert!(snapshot.iter().all(|(key, _)| outputs.contains(key)));
+        let values: Vec<Vec<u8>> = db.mget(&outputs).await?;
+        let records: Vec<_> = outputs.into_iter().zip(values).collect();
+        conn.mset::<_, _, ()>(&records).await?;
+        result.map(Some)
+    }
+
+    enum Pause {
+        AfterLookup,
+        AfterWrite,
+    }
+
+    async fn race<T>(
+        mut conn: MultiplexedConnection,
+        pause: Pause,
+        registration: impl std::future::Future<Output = T>,
+    ) -> (Result<(), HeraldError>, T) {
+        let gate = Barrier::new(2);
+        let billing = async {
+            let mut probe = conn.clone();
+            let mut repair = tokio_test::task::spawn(upgrade_tier(&mut conn, "sample", Tier::Pro));
+            // Drive one Redis round trip per poll. Probes on the same
+            // connection run after the command sent by that poll.
+            loop {
+                tokio_test::assert_pending!(repair.poll());
+                let ready = match pause {
+                    Pause::AfterLookup => {
+                        // The first MGET reads the candidate from the scan.
+                        let stats: String = redis::cmd("INFO")
+                            .arg("commandstats")
+                            .query_async(&mut probe)
+                            .await
+                            .unwrap();
+                        stats.contains("cmdstat_mget:")
+                    }
+                    Pause::AfterWrite => probe.exists("customer_apikey:sample").await.unwrap(),
+                };
+                if ready {
+                    break;
+                }
+            }
+            gate.wait().await;
+            gate.wait().await;
+            repair.await
+        };
+        let register = async {
+            gate.wait().await;
+            let observed = registration.await;
+            gate.wait().await;
+            observed
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(billing, register)
+        })
+        .await
+        .expect("billing and registration must both finish")
+    }
+
+    async fn legacy_account() -> (TestRedis, MultiplexedConnection) {
+        let (server, mut conn) = TestRedis::start().await;
+        auth::register_account(&mut conn, "old-key", "sample", Tier::Free, 123)
+            .await
+            .unwrap();
+        (server, conn)
+    }
+
+    async fn register_sample(redis: MultiplexedConnection) -> (StatusCode, String) {
+        let state = AppState {
+            redis,
+            config: Config {
+                redis_url: String::new(),
+                listen_addr: String::new(),
+                service_encryption_key: [0; 32],
+                register_secret: None,
+                stripe_api_key: None,
+                stripe_webhook_secret: None,
+                base_url: String::new(),
+            },
+        };
+        let response = register(
+            State(state),
+            HeaderMap::new(),
+            Bytes::from_static(br#"{"customer_id":"sample"}"#),
+        )
+        .await
+        .unwrap()
+        .into_response();
+        let (parts, body) = response.into_parts();
+        let bytes = axum::body::to_bytes(body, 4096).await.unwrap();
+        let account: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        (
+            parts.status,
+            account["api_key"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    async fn assert_registration_won(conn: &mut MultiplexedConnection, key: &str) {
+        assert_ne!(key, "old-key");
+        let stored: String = conn.get("customer_apikey:sample").await.unwrap();
+        assert_eq!(stored, key);
+        for api_key in ["old-key", key] {
+            let account = auth::lookup_account(conn, api_key).await.unwrap();
+            assert_eq!(account.tier, Tier::Free);
+        }
+        assert!(!conn.exists::<_, bool>("tier:sample").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn registration_winning_the_race_prevents_legacy_tier_changes() {
+        let (_server, mut conn) = legacy_account().await;
+        let (result, (status, key)) = race(
+            conn.clone(),
+            Pause::AfterLookup,
+            register_sample(conn.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert!(
+            matches!(result, Err(HeraldError::Internal(msg)) if msg == "account mapping changed")
+        );
+        assert_registration_won(&mut conn, &key).await;
+    }
+
+    #[tokio::test]
+    async fn registration_sees_the_repaired_key_and_both_tiers_together() {
+        let (_server, mut conn) = legacy_account().await;
+        // Exercise more than one page of the ownership check.
+        let others: Vec<_> = (0..210)
+            .map(|n| {
+                let record = json!({
+                    "customer_id": format!("other-{n}"), "tier": "free", "created_at": n
+                });
+                (format!("apikey:other-{n}"), record.to_string())
+            })
+            .collect();
+        conn.mset::<_, _, ()>(&others).await.unwrap();
+        let (result, ()) = race(conn.clone(), Pause::AfterWrite, async {
+            let (status, key) = register_sample(conn.clone()).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(key, "old-key");
+            let account = auth::lookup_account(&mut conn, &key).await.unwrap();
+            assert_eq!(account.tier, Tier::Pro);
+            assert_eq!(account.created_at, 123);
+            assert_eq!(conn.get::<_, String>("tier:sample").await.unwrap(), "pro");
+        })
+        .await;
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn registration_between_its_two_writes_makes_the_owner_ambiguous() {
+        let (_server, mut conn) = legacy_account().await;
+        let mut registration = tokio_test::task::spawn(register_sample(conn.clone()));
+        let (result, ()) = race(conn.clone(), Pause::AfterLookup, async {
+            // Poll the real handler one Redis round trip at a time. The
+            // shared connection orders each probe after the handler's write.
+            loop {
+                tokio_test::assert_pending!(registration.poll());
+                let keys = scan(&mut conn, "apikey:*").await.unwrap();
+                if keys.iter().any(|key| key != "apikey:old-key") {
+                    break;
+                }
+            }
+            assert!(!conn
+                .exists::<_, bool>("customer_apikey:sample")
+                .await
+                .unwrap());
+        })
+        .await;
+        assert!(
+            matches!(result, Err(HeraldError::Internal(msg)) if msg == "ambiguous account mapping")
+        );
+        assert!(!conn
+            .exists::<_, bool>("customer_apikey:sample")
+            .await
+            .unwrap());
+        let (status, key) = registration.await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_registration_won(&mut conn, &key).await;
     }
 }
