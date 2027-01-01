@@ -13,6 +13,7 @@ LINE_SEPARATORS = "\u2028\u2029"
 
 _BOT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _NODE = re.compile(r"[a-z0-9-]{1,32}")
+_PUBLIC_KEY = re.compile(r"ssh-ed25519 [A-Za-z0-9+/]{68}")
 # Unicode Cc consists of C0, DEL and C1. Only LF survives in a body.
 _BODY_CONTROLS = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 
@@ -23,6 +24,10 @@ def is_bot(name):
 
 def is_node(name):
     return isinstance(name, str) and bool(_NODE.fullmatch(name))
+
+
+def is_public_key(value):
+    return isinstance(value, str) and bool(_PUBLIC_KEY.fullmatch(value))
 
 
 def check_bot(name, what="bot"):

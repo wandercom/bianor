@@ -33,7 +33,7 @@ import json
 import os
 import time
 
-from . import clock, commands, exchange, gitmail, mailfolder, serve
+from . import channel, clock, commands, exchange, gitmail, mailfolder, serve
 from .errors import MailError, StoreError, UsageError
 
 
@@ -148,14 +148,16 @@ def _pass(store, mail_dir, use_git):
         now = clock.now()
         commands._due_all(data, now)
         node = data["node"]
-        due = exchange.due(data, now)
+        due = exchange.due(data, now, channel.due(store, data))
+        channels = channel.joined(data)
         settled = exchange.settled(data)
     git = gitmail.Git(mail_dir, node, store.root) if use_git else None
     if git:
         git.check()
         git.commit(_recovery_paths(git, mail_dir, due))
         git.pull()
-    entries = mailfolder.read(mail_dir, node, settled)
+    entries = [entry for place in [node] + channels
+               for entry in mailfolder.read(mail_dir, place, settled)]
     written, unwritten = mailfolder.write(mail_dir, due)
     if git:
         for env in written:
@@ -177,5 +179,6 @@ def _pass(store, mail_dir, use_git):
             outbox.sort(key=lambda item: mailfolder.path(item["envelope"]) not in confirmed)
         ids = exchange.mark_written(data, written, now)
         skipped = exchange.note_unwritten(data, written, unwritten, now)
-        taken, refused = exchange.take_in(data, entries, now)
+        taken, refused = exchange.take_in(data, entries, now,
+                                          lambda env: channel.keep(store.root, env))
     return {"ok": True, "written": ids, "taken": taken, "refused": refused, "unwritten": skipped}
