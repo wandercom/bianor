@@ -1,4 +1,5 @@
-use serde::{Deserialize, Serialize};
+use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::CliError;
 
@@ -9,13 +10,44 @@ pub struct HeraldClient {
     http: reqwest::Client,
 }
 
-#[derive(Debug, Deserialize)]
+/// A poll result with an explicit `data` array, even when the queue is empty.
+#[derive(Debug)]
 pub struct PollResponse {
     pub data: Vec<QueueMessage>,
-    #[serde(default)]
     pub has_more: bool,
-    #[serde(default)]
     pub queue_depth: u64,
+}
+
+impl<'de> Deserialize<'de> for PollResponse {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ListVisitor;
+
+        impl<'de> Visitor<'de> for ListVisitor {
+            type Value = PollResponse;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a list object with a data field")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<PollResponse, A::Error> {
+                // Derived structs also accept positional arrays. Use the derived
+                // field checks only once we know the response is an object.
+                #[derive(Deserialize)]
+                #[serde(remote = "PollResponse")]
+                struct Fields {
+                    data: Vec<QueueMessage>,
+                    #[serde(default)]
+                    has_more: bool,
+                    #[serde(default)]
+                    queue_depth: u64,
+                }
+
+                Fields::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+
+        deserializer.deserialize_map(ListVisitor)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -207,6 +239,9 @@ impl HeraldClient {
         &self.api_key
     }
 }
+
+#[cfg(test)]
+mod catalog_orders;
 
 #[cfg(test)]
 mod tests {
