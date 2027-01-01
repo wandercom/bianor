@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Command line entry point for bianor-wake; see docs/WAKE.md."""
 import codecs
+import errno
+import gc
 import io
 import os
 import sys
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 
 program = os.path.realpath(__file__)
 sys.path.insert(0, os.path.dirname(os.path.dirname(program)))
@@ -12,9 +14,86 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(program)))
 from wake.cli import main  # noqa: E402
 
 
+def _paired_writer(pair):
+    # BufferedRWPair exposes neither the write end nor a file descriptor.
+    for child in gc.get_referents(pair):
+        if type(child) is io.BufferedWriter:
+            return child
+
+    # Older CPython omits both ends from GC traversal. Read only the built-in
+    # pair's own storage and match identities against live BufferedWriters.
+    # Never turn an address from the pair into a Python object.
+    if (type(pair) is io.BufferedRWPair and sys.implementation.name == "cpython"
+            and sys.version_info < (3, 12)):
+        import ctypes
+        size = io.BufferedRWPair.__basicsize__ // ctypes.sizeof(ctypes.c_void_p)
+        refs = set((ctypes.c_void_p * size).from_address(id(pair)))
+        for child in gc.get_objects():
+            if type(child) is io.BufferedWriter and id(child) in refs:
+                return child
+    raise BrokenPipeError("cannot check paired stdout")
+
+
+@contextmanager
+def _replace(stream, name, method):
+    overridden = name in vars(stream)
+    original = getattr(stream, name)
+    setattr(stream, name, method)
+    try:
+        yield
+    finally:
+        if overridden:
+            setattr(stream, name, original)
+        else:
+            delattr(stream, name)
+
+
+def _write_once(write, data):
+    count = write(data)
+    if count != len(data):
+        raise BlockingIOError(errno.EAGAIN, "incomplete stdout write", count or 0)
+    return count
+
+
+@contextmanager
+def _stage(stream):
+    # A pair can itself wrap a buffered file. Flush each layer, outermost
+    # first, so earlier output never gets mixed up with the new line.
+    raw = stream
+    buffers = []
+    while isinstance(raw, (io.BufferedWriter, io.BufferedRWPair)):
+        if raw is not stream:
+            raw.flush()
+        buffers.append(raw)
+        if isinstance(raw, io.BufferedRWPair):
+            raw = _paired_writer(raw)
+        raw = raw.raw
+
+    # Keep the caller's binary writers in the path. Only the last write
+    # goes to memory, so even a forwarded prefix can be discarded safely.
+    pending = io.BytesIO()
+    try:
+        with _replace(raw, "write", pending.write):
+            try:
+                yield
+            finally:
+                for buffer in buffers:
+                    buffer.flush()
+    except BlockingIOError as exc:
+        # A forwarding writer can count bytes that are still in memory.
+        if pending.tell():
+            raise BrokenPipeError("incomplete buffered write") from exc
+        raise
+
+    # All buffers are empty. A short write can't leave a tail to retry.
+    if pending.tell():
+        _write_once(raw.write, pending.getvalue())
+
+
 class _CheckedStdout:
-    def __init__(self, out, *, buffered_encoder):
+    def __init__(self, out, stream, *, buffered_encoder):
         self._text = out
+        self._stream = stream
         self._buffered_encoder = buffered_encoder
 
     def __getattr__(self, name):
@@ -23,56 +102,72 @@ class _CheckedStdout:
     def write(self, text):
         try:
             return self._write_line(text)
-        except UnicodeError as exc:
-            # The same codec may also make a diagnostic on stderr impossible.
-            raise BrokenPipeError("cannot encode stdout response") from exc
+        except (BlockingIOError, BrokenPipeError, UnicodeError):
+            # The line is already out of Python's buffers. Exit here so carry
+            # and serve don't redirect a shared stdout for shutdown cleanup.
+            raise SystemExit(1) from None
 
     def _write_line(self, text):
-        # TextIOWrapper ignores short raw writes. Check only JSON text writes,
-        # since wait handles its own binary retries.
-        raw = self._text.buffer
-        if isinstance(raw, io.BufferedWriter):
-            # Don't leave a blocked line for Python to retry at shutdown.
-            self._text.flush()
-            raw = raw.raw
-        write = raw.write
+        self._text.flush()
+        encoder = next((obj for obj in gc.get_referents(self._text)
+                        if isinstance(obj, codecs.IncrementalEncoder)), None)
+        if encoder is not None:
+            state = encoder.getstate()
 
-        def checked_write(data):
-            count = write(data)
-            if count != len(data):
-                raise BrokenPipeError("incomplete stdout write")
-            return count
-
-        # flush() doesn't finalize a buffered encoder such as IDNA. Each write
-        # is a whole JSON line, so encode it in full before sending any bytes.
-        if self._buffered_encoder:
-            checked_write(text.encode(self._text.encoding, self._text.errors))
-            return len(text)
-
-        # Keep stdout's encoder state (including any BOM already written).
-        overridden = "write" in vars(raw)
-        raw.write = checked_write
+        prefix = b""
         try:
-            count = self._text.write(text)
-            self._text.flush()
-            return count
-        finally:
-            if overridden:
-                raw.write = write
-            else:
-                del raw.write
+            with _stage(self._stream):
+                write = self._stream.write
+
+                def checked_write(data):
+                    nonlocal prefix
+                    if not prefix:
+                        # The longest Unicode signature is four bytes.
+                        prefix = bytes(data[:4])
+                    return _write_once(write, data)
+
+                self._encode_line(text, checked_write)
+            return len(text)
+        except BaseException as exc:
+            if not getattr(exc, "characters_written", 0):
+                if encoder is not None:
+                    encoder.setstate(state)
+                self._restore_signature(prefix)
+            raise
+
+    def _encode_line(self, text, write):
+        if self._buffered_encoder:
+            # flush() doesn't finalize a codec such as IDNA.
+            write(text.encode(self._text.encoding, self._text.errors))
+            return
+        with _replace(self._stream, "write", write):
+            try:
+                self._text.write(text)
+            finally:
+                self._text.flush()
+
+    def _restore_signature(self, data):
+        if isinstance(self._text, codecs.StreamWriter):
+            if data.startswith((codecs.BOM_UTF8, codecs.BOM_UTF16, codecs.BOM_UTF32)):
+                self._text.reset()
+        elif data.startswith((codecs.BOM_UTF16, codecs.BOM_UTF32)):
+            # TextIOWrapper tracks the native UTF-16/32 BOM separately from
+            # its encoder. Rewind only that wrapper, even if dup2 has since
+            # replaced the original file with a pipe that can't seek.
+            with _replace(self._stream, "seek", lambda offset: offset):
+                self._text.seek(0)
 
 
 out = sys.stdout
-stream = getattr(out, "buffer", None)
-if isinstance(stream, (io.FileIO, io.BufferedWriter)):
+stream = out.stream if isinstance(out, codecs.StreamWriter) else getattr(out, "buffer", None)
+if isinstance(stream, (io.FileIO, io.BufferedWriter, io.BufferedRWPair)):
     encoding = getattr(out, "encoding", None)
     buffered = encoding and issubclass(codecs.getincrementalencoder(encoding),
                                       codecs.BufferedIncrementalEncoder)
-    # A duplicate can make stdout nonblocking while a command waits for the
-    # state lock. Check unbuffered writes regardless of the initial flags.
-    if buffered or isinstance(stream, io.FileIO):
-        out = _CheckedStdout(out, buffered_encoder=buffered)
+    # A duplicate can change the flags while waiting for the lock. Check
+    # JSON writes regardless of the initial flags. The wait command still
+    # handles its own binary retries through out.buffer.
+    out = _CheckedStdout(out, stream, buffered_encoder=buffered)
 
 with redirect_stdout(out):
     sys.exit(main(program=program))
