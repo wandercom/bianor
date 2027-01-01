@@ -245,10 +245,18 @@ async fn entitled(
         match subscription["status"].as_str() {
             _ if subscription["id"] != **id => return Err(unclear("another subscription")),
             Some("active" | "trialing" | "past_due") => {
-                let price = &subscription["items"]["data"][0]["price"]["id"];
-                let now = ["standard", "pro", "enterprise"]
+                // Every item has to name its price. Only a price that was read and
+                // isn't one of Herald's leaves the tier to what was bought.
+                let items = subscription["items"]["data"].as_array();
+                let prices: Option<Vec<&str>> = items
+                    .filter(|_| subscription["items"]["has_more"] == false)
+                    .and_then(|items| items.iter().map(|i| i["price"]["id"].as_str()).collect());
+                let prices = prices
+                    .filter(|prices| !prices.is_empty())
+                    .ok_or_else(|| unclear("no price of a subscription"))?;
+                let now = ["enterprise", "pro", "standard"]
                     .into_iter()
-                    .find(|tier| tier_to_price(tier).is_some_and(|id| *price == *id));
+                    .find(|tier| tier_to_price(tier).is_some_and(|id| prices.contains(&id)));
                 tier = tier.max(parse_tier(now.unwrap_or(name))?);
             }
             Some("canceled" | "unpaid" | "paused" | "incomplete" | "incomplete_expired") => {}
