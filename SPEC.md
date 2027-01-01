@@ -846,7 +846,11 @@ No authentication required — the returned API key is the credential.
 
 **Rate limit:** `/register` is per-IP capped at 5/minute and 50/day to defend against bulk credential generation. Source IP is read from `X-Forwarded-For` (first hop) or `X-Real-IP`; deployments fronted by a proxy must set one.
 
-### Account Management (herald-tools only)
+<a id="account-management-herald-tools-only"></a>
+
+### Account Management
+
+Both hosted and self-hosted relays always return HTTP 403 Forbidden for `POST /account/tier`. The other routes in this list are specific to `herald-tools`.
 
 ```
 POST   /account/endpoints          — create endpoint
@@ -854,9 +858,17 @@ GET    /account/endpoints          — list endpoints
 DELETE /account/endpoints/<name>   — delete endpoint
 POST   /account/keys/byok          — upload BYOK public key
 POST   /account/keys/rotate        — rotate API key
+POST   /account/tier               — reserved, always returns HTTP 403 Forbidden
 GET    /account/usage              — usage metrics
 GET    /account/audit              — audit log (Pro+)
 ```
+
+Only a signed payment webhook from Stripe or the local `set-tier` command can change an account's tier.
+
+- On `checkout.session.completed`, the relay applies the tier selected at checkout.
+- A cancellation returns the account to `free` only when the relay receives `customer.subscription.deleted` with `herald_customer_id` in the subscription metadata. Scheduling a cancellation leaves the tier unchanged.
+
+On the relay host, run `herald-server set-tier CUSTOMER_ID TIER` with the same `HERALD_REDIS_URL` as the server. Replace `CUSTOMER_ID` with an existing account's `customer_id` and `TIER` with `free`, `standard`, `pro`, or `enterprise`.
 
 ### Payload Size Limits
 
