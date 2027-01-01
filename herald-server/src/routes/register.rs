@@ -42,25 +42,17 @@ const REGISTER_DAILY_LIMIT: u64 = 50;
 
 /// POST /register
 /// Creates a new account with a generated API key. Returns the key.
-/// Idempotent: if the customer_id already has a key, returns it (HTTP 200).
+/// Existing accounts require their current bearer key for updates (200), otherwise 409.
 /// Brand-new accounts return HTTP 201.
 ///
-/// If HERALD_REGISTER_SECRET is set, requires Authorization: Bearer {secret}.
+/// If HERALD_REGISTER_SECRET is set, send it in X-Register-Secret alongside
+/// the owner's bearer key. Creation also accepts the secret as a bearer token.
 pub async fn register(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, HeraldError> {
-    // Guard: if register_secret is configured, require matching Bearer token
-    if let Some(ref expected) = state.config.register_secret {
-        let provided = auth::extract_bearer_from_headers(&headers)
-            .map_err(|_| HeraldError::Unauthorized("register requires authorization".into()))?;
-        if !bool::from(provided.as_bytes().ct_eq(expected.as_bytes())) {
-            return Err(HeraldError::Unauthorized(
-                "invalid register secret".into(),
-            ));
-        }
-    }
+    check_register_secret(&headers, state.config.register_secret.as_deref())?;
 
     let mut conn = state.redis.clone();
 
@@ -76,42 +68,6 @@ pub async fn register(
 
     validate_customer_id(&body.customer_id)?;
 
-    // Store/update ingest auth if provided (do this for both new and existing accounts)
-    if let Some(ref ingest_auth) = body.ingest_auth {
-        auth::store_ingest_auth(
-            &mut conn,
-            &body.customer_id,
-            ingest_auth,
-            &state.config.service_encryption_key,
-        )
-        .await?;
-    }
-
-    // Store/update customer config if provided
-    if let Some(ref config) = body.config {
-        auth::store_customer_config(&mut conn, &body.customer_id, config).await?;
-    }
-
-    // Check if customer already has a key
-    let existing_key: Option<String> = redis::cmd("GET")
-        .arg(format!("customer_apikey:{}", body.customer_id))
-        .query_async(&mut conn)
-        .await?;
-
-    if let Some(key) = existing_key {
-        // Look up the account to surface its real created_at.
-        let account = auth::lookup_account(&mut conn, &key).await?;
-        return Ok((
-            StatusCode::OK,
-            Json(json!({
-                "object": "account",
-                "customer_id": body.customer_id,
-                "api_key": key,
-                "created": account.created_at,
-            })),
-        ));
-    }
-
     // Generate API key: hrl_sk_{random_hex}
     let mut key_bytes = [0u8; 24];
     rand::thread_rng().fill_bytes(&mut key_bytes);
@@ -119,16 +75,57 @@ pub async fn register(
 
     let created_at = queue::now_seconds();
 
-    // Register the account
-    auth::register_account(&mut conn, &api_key, &body.customer_id, Tier::Free, created_at)
-        .await?;
+    // Prepare both values before the claim so encoding cannot strand a name.
+    let ingest_auth = body
+        .ingest_auth
+        .as_ref()
+        .map(|auth| auth::encode_ingest_auth(auth, &state.config.service_encryption_key))
+        .transpose()?;
+    let config = body.config.as_ref().map(auth::encode_customer_config).transpose()?;
 
-    // Store reverse mapping for idempotency
-    let _: () = redis::cmd("SET")
-        .arg(format!("customer_apikey:{}", body.customer_id))
-        .arg(&api_key)
-        .query_async(&mut conn)
-        .await?;
+    let claimed = auth::claim_account(
+        &mut conn,
+        &api_key,
+        &body.customer_id,
+        Tier::Free,
+        created_at,
+        ingest_auth.as_deref(),
+        config.as_deref(),
+    )
+    .await?;
+    let existing = if claimed {
+        None
+    } else {
+        let current: String = conn.get(format!("customer_apikey:{}", body.customer_id)).await?;
+        if !is_owner(&headers, &current) {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(json!({"error": {
+                    "type": "invalid_request",
+                    "code": "customer_id_taken",
+                    "message": "customer_id is taken"
+                }})),
+            ));
+        }
+        Some(auth::lookup_account(&mut conn, &current).await?)
+    };
+
+    if let Some(account) = existing {
+        if let Some(encoded) = ingest_auth.as_deref() {
+            auth::store_ingest_auth(&mut conn, &body.customer_id, encoded).await?;
+        }
+        if let Some(json) = config.as_deref() {
+            auth::store_customer_config(&mut conn, &body.customer_id, json).await?;
+        }
+        return Ok((
+            StatusCode::OK,
+            Json(json!({
+                "object": "account",
+                "customer_id": body.customer_id,
+                "created": account.created_at,
+            })),
+        ));
+    }
 
     tracing::info!(
         customer_id = %body.customer_id,
@@ -145,6 +142,33 @@ pub async fn register(
             "created": created_at,
         })),
     ))
+}
+
+fn check_register_secret(headers: &HeaderMap, secret: Option<&str>) -> Result<(), HeraldError> {
+    let Some(expected) = secret else {
+        return Ok(());
+    };
+
+    // An explicit secret takes precedence, even when invalid.
+    let token;
+    let provided = match headers.get("x-register-secret") {
+        Some(value) => value.as_bytes(),
+        None => {
+            token = auth::extract_bearer_from_headers(headers)
+                .map_err(|_| HeraldError::Unauthorized("register requires authorization".into()))?;
+            token.as_bytes()
+        }
+    };
+
+    if !bool::from(provided.ct_eq(expected.as_bytes())) {
+        return Err(HeraldError::Unauthorized("invalid register secret".into()));
+    }
+    Ok(())
+}
+
+fn is_owner(headers: &HeaderMap, current: &str) -> bool {
+    auth::extract_bearer_from_headers(headers)
+        .is_ok_and(|token| bool::from(token.as_bytes().ct_eq(current.as_bytes())))
 }
 
 fn validate_customer_id(id: &str) -> Result<(), HeraldError> {
@@ -226,6 +250,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn registration_secret_and_owner_key_are_independent() {
+        let mut headers = HeaderMap::new();
+        let secret = Some("sample-secret");
+        headers.insert("authorization", "Bearer sample-key".parse().unwrap());
+        assert!(check_register_secret(&headers, secret).is_err());
+        headers.insert("x-register-secret", "wrong".parse().unwrap());
+        assert!(check_register_secret(&headers, secret).is_err());
+        headers.insert("x-register-secret", "sample-secret".parse().unwrap());
+        assert!(check_register_secret(&headers, secret).is_ok());
+        assert!(is_owner(&headers, "sample-key"));
+        assert!(!is_owner(&headers, "different-key"));
+
+        headers.insert("authorization", "Bearer sample-secret".parse().unwrap());
+        headers.insert("x-register-secret", "wrong".parse().unwrap());
+        assert!(check_register_secret(&headers, secret).is_err());
+        headers.remove("x-register-secret");
+        assert!(check_register_secret(&headers, secret).is_ok());
+        assert!(!is_owner(&headers, "sample-key"));
+    }
+
+    #[test]
+    fn only_current_bearer_can_update() {
+        let mut headers = HeaderMap::new();
+        assert!(!is_owner(&headers, "sample-key"));
+        for token in ["Bearer other-key", "Basic sample-key", "Bearer sample-key"] {
+            headers.insert("authorization", token.parse().unwrap());
+            assert_eq!(is_owner(&headers, "sample-key"), token == "Bearer sample-key");
+        }
+    }
+
+    #[test]
     fn test_validate_customer_id_accepts_simple() {
         assert!(validate_customer_id("my-agent").is_ok());
         assert!(validate_customer_id("agent42").is_ok());
@@ -292,5 +347,345 @@ mod tests {
     fn test_client_ip_none_when_missing() {
         let h = HeaderMap::new();
         assert!(client_ip(&h).is_none());
+    }
+}
+
+#[cfg(test)]
+mod registration_http {
+    use super::*;
+    use crate::config::Config;
+    use axum::{routing::post, Router};
+    use serde_json::Value;
+    use std::process::{Child, Command};
+    use std::time::Duration;
+
+    struct Server {
+        redis: Child,
+        socket: String,
+        conn: redis::aio::MultiplexedConnection,
+        url: String,
+        client: reqwest::Client,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.task.abort();
+            let _ = self.redis.kill();
+            let _ = self.redis.wait();
+            let _ = std::fs::remove_file(&self.socket);
+        }
+    }
+
+    impl Server {
+        async fn start(secret: Option<&str>, fail_publish: bool) -> Self {
+            let socket = format!("/tmp/register-{}.sock", uuid::Uuid::new_v4());
+            let mut command = Command::new("redis-server");
+            command.args([
+                "--loglevel",
+                "warning",
+                "--port",
+                "0",
+                "--unixsocket",
+                &socket,
+                "--save",
+                "",
+                "--appendonly",
+                "no",
+            ]);
+            if fail_publish {
+                // Fail the final settings write after the claim and account writes.
+                command.args(["--rename-command", "MSET", ""]);
+            }
+            let mut redis = command.spawn().unwrap();
+            let redis_url = format!("redis+unix://{socket}");
+            let client = redis::Client::open(redis_url.as_str()).unwrap();
+            let connection = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(conn) = client.get_multiplexed_async_connection().await {
+                        break conn;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            let conn = connection.unwrap_or_else(|_| {
+                let _ = redis.kill();
+                let _ = redis.wait();
+                panic!("private Redis failed to start")
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listen_addr = listener.local_addr().unwrap().to_string();
+            let url = format!("http://{listen_addr}/register");
+            let app = Router::new()
+                .route("/register", post(register))
+                .layer(tower_http::trace::TraceLayer::new_for_http())
+                .with_state(AppState {
+                    redis: conn.clone(),
+                    config: Config {
+                        redis_url,
+                        listen_addr,
+                        service_encryption_key: [42; 32],
+                        register_secret: secret.map(str::to_owned),
+                        stripe_api_key: None,
+                        stripe_webhook_secret: None,
+                        base_url: String::new(),
+                    },
+                });
+            let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self {
+                redis,
+                socket,
+                conn,
+                url,
+                task,
+                client: reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(5))
+                    .build()
+                    .unwrap(),
+            }
+        }
+
+        fn request(&self, days: u32) -> reqwest::RequestBuilder {
+            self.client.post(&self.url).json(&json!({
+                "customer_id": "sample-agent",
+                "ingest_auth": {"type": "bearer", "secret": format!("sample-{days}")},
+                "config": {"retention_days": days}
+            }))
+        }
+
+        async fn check_settings(&mut self, days: u32) {
+            let auth = auth::load_ingest_auth(&mut self.conn, "sample-agent", &[42; 32])
+                .await
+                .unwrap();
+            assert!(
+                matches!(auth, Some(IngestAuth::Bearer {secret}) if secret == format!("sample-{days}"))
+            );
+            let config = auth::load_customer_config(&mut self.conn, "sample-agent")
+                .await
+                .unwrap();
+            assert_eq!(config.retention_days, Some(days));
+        }
+    }
+
+    async fn response(request: reqwest::RequestBuilder, expected: StatusCode) -> Value {
+        let result = request.send().await.unwrap();
+        assert_eq!(result.status(), expected);
+        assert_eq!(result.headers()["content-type"], "application/json");
+        let body: Value = result.json().await.unwrap();
+        if expected != StatusCode::CREATED {
+            let text = body.to_string();
+            assert!(!text.contains("api_key") && !text.contains("hrl_sk_"));
+        }
+        body
+    }
+
+    #[tokio::test]
+    async fn registration_http_owner_and_conflict() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Logs(Mutex<Vec<u8>>);
+
+        impl std::io::Write for &Logs {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let logs = Arc::new(Logs::default());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish();
+        // With only one dispatcher, tracing can cache a parallel test thread's
+        // lack of interest when it first encounters the same log statement.
+        let _other_threads = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let mut server = Server::start(None, false).await;
+        let created = response(server.request(2), StatusCode::CREATED).await;
+        let key = created["api_key"].as_str().unwrap();
+        assert!(key.starts_with("hrl_sk_"));
+        assert_eq!(created["customer_id"], "sample-agent");
+        assert_eq!(created["object"], "account");
+        assert!(created["created"].is_number());
+        server.check_settings(2).await;
+        let records = [
+            "customer_apikey:sample-agent",
+            &format!("apikey:{key}"),
+            "ingest_auth:sample-agent",
+            "config:sample-agent",
+        ];
+        let before: Vec<String> = server.conn.mget(&records).await.unwrap();
+        for request in [server.request(3), server.request(3).bearer_auth("wrong")] {
+            let denied = response(request, StatusCode::CONFLICT).await;
+            let after: Vec<String> = server.conn.mget(&records).await.unwrap();
+            assert!(before == after, "denial changed stored account data");
+            server.check_settings(2).await;
+            assert_eq!(denied["error"]["code"], "customer_id_taken");
+            assert_eq!(denied["error"]["type"], "invalid_request");
+        }
+        let updated = response(server.request(4).bearer_auth(key), StatusCode::OK).await;
+        assert_eq!(updated["created"], created["created"]);
+        server.check_settings(4).await;
+        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("sample-agent"), "missing registration log");
+        assert!(output.contains("status=409"), "missing conflict trace");
+        assert!(!output.contains(key) && !output.contains("hrl_sk_"));
+    }
+
+    #[tokio::test]
+    async fn registration_guards_writes_and_only_issues_one_key() {
+        let mut server = Server::start(Some("sample-secret"), false).await;
+        // An account created before the atomic claim has two independent records.
+        let key = "hrl_sk_0123456789abcdef0123456789abcdef0123456789abcdef";
+        let created = 1_700_000_123;
+        auth::register_account(&mut server.conn, key, "sample-agent", Tier::Pro, created)
+            .await
+            .unwrap();
+        let _: () = server
+            .conn
+            .set("customer_apikey:sample-agent", key)
+            .await
+            .unwrap();
+
+        // The registration secret alone must not recover a lost key or grant an update.
+        let denied = response(
+            server.request(3).bearer_auth("sample-secret"),
+            StatusCode::CONFLICT,
+        )
+        .await;
+        assert_eq!(
+            denied,
+            json!({"error": {
+                "type": "invalid_request",
+                "code": "customer_id_taken",
+                "message": "customer_id is taken"
+            }})
+        );
+        for pattern in ["ingest_auth:*", "config:*"] {
+            let keys: Vec<String> = server.conn.keys(pattern).await.unwrap();
+            assert!(keys.is_empty());
+        }
+
+        let owner = server
+            .request(4)
+            .bearer_auth(key)
+            .header("x-register-secret", "sample-secret");
+        let updated = response(owner, StatusCode::OK).await;
+        assert!(!updated.to_string().contains(key));
+        assert_eq!(updated["created"], created);
+        server.check_settings(4).await;
+        let account = auth::lookup_account(&mut server.conn, key).await.unwrap();
+        assert_eq!(account.tier, Tier::Pro);
+        let accounts: Vec<String> = server.conn.keys("apikey:*").await.unwrap();
+        assert_eq!(accounts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn registration_http_secret_before_claim_or_update() {
+        let mut server = Server::start(Some("sample-secret"), false).await;
+        response(server.request(1), StatusCode::UNAUTHORIZED).await;
+        response(
+            server.request(1).bearer_auth("wrong"),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+        response(
+            server.client.post(&server.url).body("{"),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+        let keys: Vec<String> = server.conn.keys("*").await.unwrap();
+        assert!(
+            keys.is_empty(),
+            "invalid secrets must be rejected before any Redis writes"
+        );
+        let created = response(
+            server.request(2).bearer_auth("sample-secret"),
+            StatusCode::CREATED,
+        )
+        .await;
+        let owner = || {
+            server
+                .request(3)
+                .bearer_auth(created["api_key"].as_str().unwrap())
+        };
+        response(owner(), StatusCode::UNAUTHORIZED).await;
+        response(
+            owner().header("x-register-secret", "wrong"),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+        let update = owner().header("x-register-secret", "sample-secret");
+        server.check_settings(2).await;
+        response(update, StatusCode::OK).await;
+        server.check_settings(3).await;
+    }
+
+    #[tokio::test]
+    async fn registration_http_concurrent_claim() {
+        let mut server = Server::start(None, false).await;
+        let (a, b) = tokio::join!(server.request(2).send(), server.request(3).send());
+        let mut results = [(a.unwrap(), 2), (b.unwrap(), 3)];
+        results.sort_by_key(|(r, _)| r.status().as_u16());
+        let [(winner, days), (loser, _)] = results;
+        assert_eq!(winner.status(), StatusCode::CREATED);
+        assert_eq!(loser.status(), StatusCode::CONFLICT);
+        let denial = loser.text().await.unwrap();
+        assert!(!denial.contains("api_key") && !denial.contains("hrl_sk_"));
+        let body = winner.json::<Value>().await.unwrap();
+        let key: String = server
+            .conn
+            .get("customer_apikey:sample-agent")
+            .await
+            .unwrap();
+        assert!(body["api_key"] == key);
+        let accounts: Vec<String> = server.conn.keys("apikey:*").await.unwrap();
+        assert_eq!(accounts.len(), 1);
+        server.check_settings(days).await;
+    }
+
+    #[tokio::test]
+    async fn registration_http_rollback() {
+        let mut server = Server::start(None, true).await;
+        response(server.request(2), StatusCode::INTERNAL_SERVER_ERROR).await;
+        for pattern in ["customer_apikey:*", "apikey:*", "ingest_auth:*", "config:*"] {
+            let keys: Vec<String> = server.conn.keys(pattern).await.unwrap();
+            assert!(keys.is_empty(), "unexpected records for {pattern}");
+        }
+        response(
+            server
+                .client
+                .post(&server.url)
+                .json(&json!({"customer_id":"sample-agent"})),
+            StatusCode::CREATED,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn new_registration_cannot_fail_on_a_later_settings_write() {
+        let mut server = Server::start(None, true).await;
+        // An interrupted legacy registration could leave settings without a claim.
+        let config = r#"{"encryption":"service","retention_days":5}"#;
+        let _: () = server
+            .conn
+            .set("config:sample-agent", config)
+            .await
+            .unwrap();
+        response(server.request(2), StatusCode::INTERNAL_SERVER_ERROR).await;
+        let stored: String = server.conn.get("config:sample-agent").await.unwrap();
+        assert_eq!(stored, config);
+        for pattern in ["customer_apikey:*", "apikey:*", "ingest_auth:*"] {
+            let keys: Vec<String> = server.conn.keys(pattern).await.unwrap();
+            assert!(keys.is_empty(), "unexpected records for {pattern}");
+        }
     }
 }
