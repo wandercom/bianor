@@ -48,7 +48,8 @@ class Stripe(BaseHTTPRequestHandler):
         else:
             sub = url.path.rpartition("/")[2]
             answer = {"id": sub, "status": self.status.get(sub),
-                      "items": {"data": [{"price": {"id": self.price.get(sub, "price_other")}}]}}
+                      "items": {"has_more": False, "data": [
+                          {"price": {"id": self.price.get(sub, "price_older")}}]}}
         if self.garble:
             self.garble(answer)
         time.sleep(self.delay)
@@ -301,7 +302,13 @@ def exercise(binary):
                     if a.get("data") else None)
             garbled(paid(Stripe.checkouts[-1]), fresh,
                     *(lambda a, s=status: a.update(status=s) for status in (None, 1, "new")),
-                    lambda a: a.update(id="sub_else"))
+                    lambda a: a.update(id="sub_else"),
+                    *(lambda a, i=items: "items" in a and a.update(items=i) for items in (
+                        None, {}, {"has_more": False}, {"has_more": False, "data": []},
+                        {"data": [{"price": {"id": prices["standard"]}}]},
+                        {"has_more": True, "data": [{"price": {"id": prices["standard"]}}]},
+                        *({"has_more": False, "data": [{"price": {"id": prices["standard"]}}, item]}
+                          for item in ({}, {"price": None}, {"price": {"id": None}})))))
             assert tiers(*fresh) == ("pro", "pro")
             Stripe.buy(None, "sub_unrelated", status="canceled")
             assert deliver(ended("sub_unrelated")) == 200
