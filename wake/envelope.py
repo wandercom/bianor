@@ -1,7 +1,7 @@
 """The envelope: one request, or one answer, on its way to another machine.
 
 An envelope is a JSON object in a file that is written once and never changed.
-This module knows its fields and nothing about files: it builds an envelope,
+This module builds and signs an envelope,
 encodes it, and says what is wrong with one that arrived. Field by field::
 
     v          the integer 1
@@ -15,16 +15,24 @@ encodes it, and says what is wrong with one that arrived. Field by field::
     at         when it was written
     sender, subject, body, ack_by    request only
     text       decline and done only: the reason or the result
+    signature  optional armored SSH signature over all other fields
 
 Because the id is built from the writer's node name and from a turn that has
 one addressee, two machines never write the same name, and writing an envelope
 again gives the same name.
 """
+import base64
+import hashlib
 import json
+import os
 import re
+import subprocess
+import tempfile
 import unicodedata
+from pathlib import Path
 
 from . import clock, text
+from .errors import KeyToolError, StoreError
 
 MAX_BYTES = 262144
 MAX_TURN = 10 ** 9  # far beyond any --to list; keeps a hostile number out of the state file
@@ -32,6 +40,7 @@ REQUEST, ACK, DECLINE, DONE = "request", "ack", "decline", "done"
 KINDS = (REQUEST, ACK, DECLINE, DONE)
 LONGEST_TIME = "9999-12-31T23:59:59.999999Z"  # for asking whether a request will fit
 
+_PUBLIC_KEY = re.compile(r"ssh-ed25519 [A-Za-z0-9+/]{68}")
 _REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
@@ -66,14 +75,24 @@ def encode(env):
     return (json.dumps(env, ensure_ascii=False) + "\n").encode("utf-8", "backslashreplace")
 
 
-def fits(env):
+def fits(env, data=None):
+    if data and author(env) in data.get("signing_keys", {}):
+        # Reserve room for the armored Ed25519 signature before queuing.
+        env = dict(env, signature="x" * 350)
     return len(encode(env)) <= MAX_BYTES
+
+
+def _unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate envelope field")
+    return obj
 
 
 def decode(raw):
     """The JSON object in ``raw``, or ``None`` if it is not UTF-8, not JSON or not an object."""
     try:
-        env = json.loads(raw.decode("utf-8"))
+        env = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
     except (ValueError, RecursionError):
         return None
     return env if isinstance(env, dict) else None
@@ -135,3 +154,140 @@ def check(env, file_name, node):
     if env["to_node"] != node:
         return "not-for-this-node"
     return None
+
+
+def author(env):
+    return env["sender"] if env["kind"] == REQUEST else env["bot"]
+
+
+def _payload(env):
+    fields = {k: v for k, v in env.items() if k != "signature"}
+    return json.dumps(fields, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def ssh(*args, payload=b""):
+    # No agent, prompt or diagnostic text from the key tool in command output.
+    try:
+        result = subprocess.run(["ssh-keygen", *args], input=payload, capture_output=True,
+                                env={"PATH": os.defpath, "SSH_ASKPASS_REQUIRE": "never"},
+                                timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        raise StoreError("cannot run ssh-keygen") from None
+    if result.returncode:
+        raise KeyToolError(result.stderr.decode("utf-8", "replace"))
+    return result.stdout
+
+
+def sign(data, env):
+    keys = data.get("signing_keys", {})
+    agent = author(env)
+    if agent not in keys:
+        return env
+    if not keys[agent]:
+        raise StoreError("signing key revoked")
+    signature = ssh("-Y", "sign", "-n", "wake-envelope-v1", "-f", keys[agent],
+                    payload=_payload(env)).decode("ascii")
+    signed = dict(env, signature=signature)
+    if not fits(signed):
+        raise StoreError("signed envelope too large")
+    return signed
+
+
+def is_public_key(value):
+    """Whether OpenSSH itself reads ``value`` as one plain ``ssh-ed25519`` public key."""
+    if not isinstance(value, str) or not _PUBLIC_KEY.fullmatch(value):
+        return False
+    try:
+        ssh("-l", "-f", "-", payload=value.encode("ascii") + b"\n")
+    except KeyToolError:
+        return False
+    return True
+
+
+def _signer(signature):
+    """The public key inside an armored signature, or ``None`` if it has no readable one."""
+    try:
+        first, *middle, last, end = signature.split("\n")
+        blob = base64.b64decode("".join(middle), validate=True)
+    except (AttributeError, ValueError):
+        return None
+    if (first, last, end) != ("-----BEGIN SSH SIGNATURE-----", "-----END SSH SIGNATURE-----", ""):
+        return None
+    # "SSHSIG", a version, and the length of the key that follows.
+    size = int.from_bytes(blob[10:14], "big")
+    if blob[:10] != b"SSHSIG\x00\x00\x00\x01" or len(blob) < 14 + size:
+        return None
+    return "ssh-ed25519 " + base64.b64encode(blob[14:14 + size]).decode("ascii")
+
+
+# What ssh-keygen says when it has judged a signature. Any other failure says
+# only that it could not finish.
+_JUDGED = re.compile(
+    r"(: (incorrect signature|namespace does not match|invalid format|incomplete message"
+    r"|string is too large|key type does not match|signature algorithm not supported)"
+    r"|^Signature contains trailing data)\r?$", re.MULTILINE)
+
+
+def verified(env, public):
+    """Whether ``public`` signed ``env``; ``StoreError`` if that could not be found out now."""
+    signature = env.get("signature")
+    try:
+        payload = _payload(env)
+    except (ValueError, RecursionError):
+        return False
+    if _signer(signature) != public:
+        return False
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            allowed, sig = Path(folder, "allowed"), Path(folder, "signature")
+            allowed.write_text("author " + public + "\n", encoding="ascii")
+            sig.write_text(signature, encoding="ascii")
+            ssh("-Y", "verify", "-n", "wake-envelope-v1", "-I", "author",
+                "-f", str(allowed), "-s", str(sig), payload=payload)
+    except KeyToolError as exc:
+        if _JUDGED.search(exc.said):
+            return False
+        raise StoreError("cannot check a signature: ssh-keygen failed") from None
+    except OSError as exc:
+        raise StoreError("cannot check a signature: %s" % exc) from None
+    return True
+
+
+def stale(raw, env):
+    """Whether ``raw``, found under the name of this root's signed ``env``, lacks its key's signature.
+
+    An earlier pass can have put a file there and stopped before counting it.
+    If the key was replaced since, nobody would believe that file any more.
+    """
+    if "signature" not in env:
+        return False
+    found = decode(raw)
+    return (found is None or found.get("id") != env["id"]
+            or not verified(found, _signer(env["signature"])))
+
+
+def refusal(data, env, now):
+    trusted = data.get("trusted_keys", {}).get(env["from_node"], {})
+    agent = author(env)
+    if agent not in trusted:
+        if "signature" in env:
+            return "unknown-key"
+        until = data.get("unsigned_until")
+        if env["kind"] != REQUEST and until and now.date().isoformat() > until:
+            return "unsigned-answer"
+        return None
+    if not trusted[agent]:
+        return "revoked-key"
+    # A bad signature stays bad until the file or the trusted key changes.
+    judged = hashlib.sha256(encode([env, trusted[agent]])).hexdigest()
+    bad = data.get("bad_signatures", {})
+    if bad.get(env["id"]) == judged:
+        return "bad-signature"
+    try:
+        if verified(env, trusted[agent]):
+            bad.pop(env["id"], None)
+            return None
+    except StoreError:
+        return "cannot-verify"  # held like every refusal, and judged again on the next pass
+    data.setdefault("bad_signatures", {})[env["id"]] = judged
+    return "bad-signature"

@@ -2,8 +2,9 @@
 
 Every machine sees a copy of the folder. What keeps the copies the same is not
 this module's business; it only reads this node's directory and adds files to
-the directories of other nodes. Nothing here changes, renames or removes an
-envelope. All paths are opened relative to an open directory, so a link that
+the directories of other nodes. Nothing here removes an envelope, and only one
+of this node's own is ever replaced: one that its author's present key did not
+sign (``envelope.stale``). All paths are opened relative to an open directory, so a link that
 is swapped in between a check and its use is not followed.
 """
 import errno
@@ -12,7 +13,7 @@ import secrets
 import stat
 
 from . import envelope
-from .errors import MailError
+from .errors import MailError, StoreError
 
 _DIR = os.O_RDONLY | os.O_DIRECTORY
 _NO_HARD_LINKS = (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS)
@@ -24,13 +25,13 @@ def path(env):
 
 
 def present(mail_dir, env):
-    """Whether the envelope is in the folder as a regular file not reached through a link."""
+    """Whether the envelope is in the folder as a file that can be read, not through a link."""
     try:
         top = os.open(mail_dir, _DIR)
         try:
             fd = os.open(env["to_node"], _DIR | os.O_NOFOLLOW, dir_fd=top)
             try:
-                return stat.S_ISREG(os.lstat(env["id"] + ".json", dir_fd=fd).st_mode)
+                return _bytes(fd, env["id"] + ".json")[0] is None
             finally:
                 os.close(fd)
         finally:
@@ -137,22 +138,30 @@ def write(mail_dir, envelopes):
     """Add ``envelopes`` to the folder; return ``(written, unwritten)``.
 
     ``written`` are the envelopes that are in the folder now. A name that
-    already exists counts and is left alone: an earlier pass that failed later
+    already exists counts if it can be read: an earlier pass that failed later
     on put it there. ``unwritten`` is ``{node: reason}`` for each destination
     directory that could not be written into; none of its envelopes counts,
-    and the other destinations are not affected. A destination is made if
+    and the other destinations are not affected. It is ``{node/id: reason}``
+    for one envelope whose existing file could not be confirmed. A destination is made if
     missing and is never entered through a symbolic link.
     """
     top = _open(mail_dir)
     try:
         unwritten = {}
         for node in sorted({env["to_node"] for env in envelopes}):
-            reason = _write_node(top, node, [e for e in envelopes if e["to_node"] == node])
+            reason, held = _write_node(top, node, [e for e in envelopes if e["to_node"] == node])
+            unwritten.update(held)
             if reason:
                 unwritten[node] = reason
     finally:
         os.close(top)
-    return [env for env in envelopes if env["to_node"] not in unwritten], unwritten
+    return [env for env in envelopes
+            if env["to_node"] not in unwritten and place(env) not in unwritten], unwritten
+
+
+def place(env):
+    """How ``unwritten`` names one envelope whose own file is in the way."""
+    return env["to_node"] + "/" + env["id"]
 
 
 def _open(mail_dir):
@@ -163,7 +172,9 @@ def _open(mail_dir):
 
 
 def _write_node(top, node, envelopes):
-    """Write into ``MAIL/<node>``; ``None``, or why that directory cannot be written into."""
+    """Write into ``MAIL/<node>``; why that directory cannot be written into, or ``None``,
+    and ``{place: reason}`` for each envelope whose name is taken by something else."""
+    held = {}
     try:
         try:
             os.mkdir(node, dir_fd=top)
@@ -171,21 +182,23 @@ def _write_node(top, node, envelopes):
             pass
         seen = os.lstat(node, dir_fd=top)
         if stat.S_ISLNK(seen.st_mode):
-            return "symlink"
+            return "symlink", held
         if not stat.S_ISDIR(seen.st_mode):
-            return "not-a-directory"
+            return "not-a-directory", held
         fd = os.open(node, _DIR | os.O_NOFOLLOW, dir_fd=top)
         try:
             for env in envelopes:
-                _once(fd, env["id"] + ".json", envelope.encode(env))
+                reason = _once(fd, env)
+                if reason:
+                    held[place(env)] = reason
         finally:
             os.close(fd)
     except OSError:
-        return "unwritable"
-    return None
+        return "unwritable", held
+    return None, held
 
 
-def _once(fd, final, data):
+def _once(fd, env):
     """Create ``final`` with ``data`` so that a reader never sees half of it.
 
     The bytes go to a name starting with ``.`` (which readers skip), are
@@ -193,16 +206,34 @@ def _once(fd, final, data):
     replaces if the name exists. Where hard links are not supported the file
     is created exclusively under its final name instead; a reader that meets
     it half written refuses it as unreadable and takes it on a later pass.
+
+    Returns why a file that is there already cannot be counted: it cannot be
+    read, or its signature cannot be checked just now. It is left alone, and
+    the envelope stays due until the file is known to be right.
     """
+    final, data = env["id"] + ".json", envelope.encode(env)
     try:
         os.lstat(final, dir_fd=fd)
-        return
+        there = True
     except FileNotFoundError:
-        pass
+        there = False
+    if there:
+        reason, raw = _bytes(fd, final)
+        if reason:
+            return reason
+        try:
+            if not envelope.stale(raw, env):
+                return None
+        except StoreError:
+            return "cannot-verify"
     tmp = ".%s.%s" % (final, secrets.token_hex(4))
     _create(fd, tmp, data)
     try:
-        os.link(tmp, final, src_dir_fd=fd, dst_dir_fd=fd)
+        if there:
+            os.replace(tmp, final, src_dir_fd=fd, dst_dir_fd=fd)
+            tmp = None
+        else:
+            os.link(tmp, final, src_dir_fd=fd, dst_dir_fd=fd)
     except FileExistsError:
         pass
     except OSError as exc:
@@ -213,11 +244,13 @@ def _once(fd, final, data):
         except FileExistsError:
             pass
     finally:
-        os.unlink(tmp, dir_fd=fd)  # the writer's own second name, not an envelope
+        if tmp:
+            os.unlink(tmp, dir_fd=fd)  # the writer's own second name, not an envelope
     try:
         os.fsync(fd)
     except OSError:
         pass  # not every share can sync a directory; the file itself is synced
+    return None
 
 
 def _create(fd, name, data):

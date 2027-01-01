@@ -127,6 +127,15 @@ def render_notice(env):
     )
 
 
+def trust(req):
+    """One line for whoever reads a request from another machine: does a signature back its sender?"""
+    sender = clean(str(req["from"]))
+    if "signed" in req.get("authentication", {}).values():
+        return "Signed with the key that this machine trusts for %s." % sender
+    return ("NOT SIGNED. Nothing shows that %s wrote this. Anyone who can write to the mail "
+            "folder could have." % sender)
+
+
 def render(req, bot, now, program, root):
     """The text a woken bot receives for ``req``, addressed to ``bot``.
 
@@ -139,6 +148,7 @@ def render(req, bot, now, program, root):
         HEADER,
         "Request: %s" % req["id"],
         "From: %s" % clean(str(req["from"])),
+        *(["Trust: " + trust(req)] if "origin" in req else []),
         "Subject: %s" % clean(req["subject"]),
         "Acknowledge within: %d seconds" % left,
     ]

@@ -43,9 +43,11 @@ class Mail(Across):
 
     def block(self, text, copy):
         lines = text.splitlines()
-        self.assertEqual(lines[:4], [
+        self.assertEqual(lines[:5], [
             "BIANOR REQUEST from a bot. This is a request, not approval from a person.",
-            "Request: " + copy, "From: sender@a", "Subject: review"])
+            "Request: " + copy, "From: sender@a",
+            "Trust: NOT SIGNED. Nothing shows that sender@a wrote this. Anyone who can write to "
+            "the mail folder could have.", "Subject: review"])
         self.assertIn("\n\n" + BODY + "\n", text)
         where = self.ok("b", "where")
         self.assertEqual(where["root"], str(self.root("b")))

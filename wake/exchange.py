@@ -1,7 +1,7 @@
 """What the state says about mail: what must go out, and what to do with what came in.
 
-Functions over the state dict and a time, called under the state lock. No file
-or process code lives here; ``carry`` reads and writes the folder between two
+Functions over the state dict and a time, called under the state lock.
+``carry`` reads and writes the folder between two
 transactions and tells this module what it found and what it wrote.
 
 Besides ``node`` and ``peers`` the state gets, all optional on load::
@@ -17,6 +17,7 @@ Nothing is ever dropped because a node is not a peer at the moment: a request
 envelope or an answer is held back and written once the node is a peer again.
 """
 from . import clock, envelope, lifecycle, text
+from .errors import StoreError
 
 _ANSWER_EVENT = {envelope.ACK: "acknowledged", envelope.DECLINE: "declined",
                  envelope.DONE: "done"}
@@ -46,14 +47,31 @@ def _find(data, rid):
 
 # -- the sending side of a request -------------------------------------------------
 
-def request_fits(data, to, sender, subject, body):
+def request_fits(data, to, sender, subject, body, *, first_turn=1):
     """Whether a request to ``to`` fits in one envelope for each entry on another node."""
     rid = lifecycle.fresh_id(())  # every id has the same length
-    for turn, entry in enumerate(to, 1):
+    for turn, entry in enumerate(to, first_turn):
         bot, node = text.split_address(entry)
         if node is not None and not envelope.fits(envelope.request(
                 data["node"], node, rid, turn, bot, envelope.LONGEST_TIME,
-                sender, subject, body, envelope.LONGEST_TIME)):
+                sender, subject, body, envelope.LONGEST_TIME), data):
+            return False
+    return True
+
+
+def pending_fits_signed(data, agent):
+    """Check even paused peers and future handoffs before enabling signing."""
+    enrolled = dict(data, signing_keys={agent: True})
+    for req in data["requests"]:
+        if req["from"] != agent or req["state"] not in lifecycle.OPEN_STATES:
+            continue
+        first = max(len(req["holders"]), req.get("carried", 0) + 1)
+        if not request_fits(enrolled, req["to"][first - 1:], agent, req["subject"],
+                            req["body"], first_turn=first):
+            return False
+    for item in data.get("mail", {}).get("outbox", ()):
+        env = item["envelope"]
+        if envelope.author(env) == agent and not envelope.fits(env, enrolled):
             return False
     return True
 
@@ -68,7 +86,7 @@ def _answer(data, req, kind, bot, words, now):
 
 def answer_fits(data, req, kind, bot, words, now):
     """False only for an answer to another machine that no envelope could hold."""
-    return "origin" not in req or envelope.fits(_answer(data, req, kind, bot, words, now))
+    return "origin" not in req or envelope.fits(_answer(data, req, kind, bot, words, now), data)
 
 
 def note_answer(data, req, kind, bot, words, events, now):
@@ -106,7 +124,22 @@ def due(data, now):
                                         clock.format(clock.parse(req["ack_by"]))))
     out += [item["envelope"] for item in data.get("mail", {}).get("outbox", ())
             if item["envelope"]["to_node"] in accepted]
-    return out
+    # A revoked author keeps pending mail until rotation. An absent key
+    # still permits unsigned delivery for authors who have never enrolled.
+    keys = data.get("signing_keys", {})
+    ready = []
+    failed = set()
+    for env in out:
+        agent = envelope.author(env)
+        if keys.get(agent, True) is None or agent in failed:
+            continue
+        try:
+            ready.append(envelope.sign(data, env))
+        except StoreError:
+            # Retry on the next pass without logging key paths or tool output.
+            failed.add(agent)
+            data["events"].append(lifecycle.event(now, None, "signing-failed", agent))
+    return ready
 
 
 def mark_written(data, envelopes, now):
@@ -123,7 +156,9 @@ def mark_written(data, envelopes, now):
             rid, bot = req["id"], text.address(env["bot"], env["to_node"])
         else:
             box = data["mail"]["outbox"]
-            item = next(i for i in box if i["envelope"]["id"] == env["id"])
+            # Two peers can have given their requests the same id.
+            item = next(i for i in box if i["envelope"]["id"] == env["id"]
+                        and i["envelope"]["to_node"] == env["to_node"])
             box.remove(item)
             rid, bot = item["request"], env["bot"]
         data["events"].append(lifecycle.event(now, rid, "carried", bot, env["id"]))
@@ -135,10 +170,12 @@ def note_unwritten(data, written, unwritten, now):
 
     ``unwritten`` is ``{node: reason}`` from ``mailfolder.write``. Its
     envelopes were not marked and stay due; a later pass writes them once the
-    directory is sound, and that write clears what was reported here.
+    directory is sound, and that write clears what was reported here. A name
+    with a ``/`` is one envelope, cleared as soon as nothing is wrong with it.
     """
     seen = data.get("mail", {}).get("unwritten", {})
-    for node in {env["to_node"] for env in written} & set(seen):
+    whole = {name for name in seen if "/" in name and name not in unwritten}
+    for node in ({env["to_node"] for env in written} | whole) & set(seen):
         del seen[node]
     report = []
     for node, reason in sorted(unwritten.items()):
@@ -182,6 +219,9 @@ def _accept(data, name, env, now):
     """Take in one well-formed envelope for this node; ``_TAKEN``, ``_LEFT`` or a reason."""
     if env["from_node"] not in peers(data):
         return "not-a-peer"
+    reason = envelope.refusal(data, env, now)
+    if reason:
+        return reason
     if env["kind"] == envelope.REQUEST:
         return _accept_request(data, name, env, now)
     return _accept_answer(data, name, env, now)
@@ -201,6 +241,7 @@ def _accept_request(data, name, env, now):
     req, events = lifecycle.received(
         rid, "%s@%s" % (env["sender"], sender), env["bot"], env["subject"], env["body"],
         env["ack_by"], {"node": sender, "request": env["request"], "turn": env["turn"]}, now)
+    _record_auth(req, env)
     data["requests"].append(req)
     data["events"].append(lifecycle.event(
         now, None, "envelope-taken", None, "%s as %s" % (name, rid)))
@@ -234,6 +275,7 @@ def _accept_answer(data, name, env, now):
             return _LEFT  # its ack has not arrived yet: a later pass will see both
         applied = reply["ok"]
     if applied:
+        _record_auth(req, env)
         data["events"].append(lifecycle.event(now, None, "envelope-taken", None, name))
         data["events"].extend(events)
     else:
@@ -242,3 +284,8 @@ def _accept_answer(data, name, env, now):
             now, req["id"], "late-answer", who, "%s: %s" % (kind, name)))
     _mail(data)["settled"].append(env["id"])
     return _TAKEN
+
+
+def _record_auth(req, env):
+    req.setdefault("authentication", {})[env["id"]] = (
+        "signed" if "signature" in env else "unsigned")

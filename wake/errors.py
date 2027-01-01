@@ -11,6 +11,14 @@ class StoreError(Exception):
     """State could not be read or written; exit code 1."""
 
 
+class KeyToolError(StoreError):
+    """``ssh-keygen`` ran and failed; ``said`` is what it wrote, which is not for output."""
+
+    def __init__(self, said=""):
+        super().__init__("ssh-keygen failed")
+        self.said = said
+
+
 class MailError(Exception):
     """The mail folder could not be read or written; exit code 1."""
 

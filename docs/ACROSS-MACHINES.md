@@ -23,10 +23,13 @@ The folder holds **envelopes**, one JSON file each:
 
     MAIL/<to_node>/<from_node>.<request>.<turn>.<kind>.json
 
-An envelope is written once and never changed, renamed or removed. Its name
+An envelope is written once and never renamed or removed. Its name
 starts with the writer's node name and follows from one turn of one request, so
 two machines never write the same name and writing again gives the same name.
-Files are only ever added, so two machines adding at once never conflict.
+Files are only added, with one exception: a node replaces its own envelope when
+it is still due and the file's signature isn't by the author's present key. In
+Git mode that is one more commit, and published history stays as it is. Two
+machines never write the same name, so writing at once never conflicts.
 
 | field | value |
 |---|---|
@@ -40,6 +43,7 @@ Files are only ever added, so two machines adding at once never conflict.
 | `at` | when it was written (RFC 3339) |
 | `sender`, `subject`, `body`, `ack_by` | `request` only: the `--from` text, subject, body, and the sender's limit for this turn |
 | `text` | `decline` and `done` only: the reason or the result |
+| `signature` | optional armored OpenSSH signature over all other fields |
 
 One envelope is at most 262144 bytes (256 KiB) of UTF-8.
 
@@ -146,7 +150,11 @@ the node in `unwritten` with a reason: `symlink` (`MAIL/<NODE>` is a symbolic
 link, which is never written through), `not-a-directory` (it exists and is
 something else), `unwritable` (any other failure to create it or to write in
 it). It is reported and logged once per node and reason, as `{"request": null,
-"kind": "envelope-unwritten", "bot": null, "detail": "REASON: NODE"}`. Once the
+"kind": "envelope-unwritten", "bot": null, "detail": "REASON: NODE"}`. When only
+one envelope's own file is in the way, `node` is `NODE/ID` and the reason says
+why: the file there can't be read (the reasons under "Refusals"), or its
+signature can't be checked just now (`cannot-verify`). That file is left alone,
+the envelope stays due, and everything else is still written. Once the
 directory is sound a later pass writes the envelopes and lists them in
 `written`. A pass fails as a whole (exit 1, the `mail` error) only when the
 mail folder itself is missing or cannot be opened, and in Git mode for a `git`
@@ -158,7 +166,8 @@ named bot, with an id of this root's own, a `to` list of that one bot, no
 envelope's. `status` shows it with one more key, `"origin": {"node": ...,
 "request": ...}`. It is delivered by the bot's registered wake (`wait`, `tick`,
 `serve`) exactly as a local request is. The block keeps its first line, shows
-`From: SENDER@FROM_NODE`, and names the receiver's own executable and root in
+`From: SENDER@FROM_NODE`, says on a `Trust:` line whether a trusted key signed
+the request or it is `NOT SIGNED`, and names the receiver's own executable and root in
 the reply commands, with the receiver's id and the plain bot name.
 
 **The sender stays in charge of time.** The limit runs on the sending machine
@@ -199,6 +208,11 @@ the pass. The first reason that holds, in this order, is the one named:
 | `id-mismatch` | `id` is not built from the envelope's own fields, or the file is not named `<id>.json` |
 | `not-for-this-node` | `to_node` is not this node |
 | `not-a-peer` | `from_node` is not in this root's peer list |
+| `revoked-key` | this agent's key on this node was revoked |
+| `bad-signature` | a trusted agent's signature is missing or wrong. This is checked again only when the file or the trusted key changes |
+| `cannot-verify` | the check could not be made now, for example because the disk is full or `ssh-keygen` is missing. The message is held and checked on the next pass |
+| `unknown-key` | a signed message arrived before the receiver trusted the key |
+| `unsigned-answer` | a keyless answer arrived after the receiver's cutoff |
 | `unknown-bot` | a `request` for a bot not registered here |
 | `unknown-request` | an answer that matches no request this root sent to `bot@from_node` in that turn |
 
@@ -310,15 +324,65 @@ kind.
 
 ## Trust
 
-**Messages are not signed. Who can write to the mail folder decides who can
-send.** Anyone who can add a file to `MAIL/<node>/` can send a request under any
-peer's node name to any bot there, can forge an `ack`, `decline` or `done` for a
-request, and can put a file at a name before its real writer does, which then
-counts as written and is never replaced. The peer list limits which node names
-are accepted, not who wrote the file. Protect the folder (share permissions,
-who may push to the Git remote) accordingly. A request is still only a request:
-the block says so on its first line and nothing here can carry a person's
-approval.
+A peer name alone proves nothing about the writer. Pin a public key for each
+agent on each node. Requests use the exact `--from` name and answers use the
+answering bot's name. Keep the root private and separate from the mail folder.
+Anyone who controls the root can act for its agents.
+
+For example, create a key for `reviewer` at `lab` and copy only the returned
+`public` value to `desk` over a trusted channel outside mail. Use the launcher
+as `$WAKE` and the corresponding local root on each machine.
+
+```sh
+# On lab
+"$WAKE" --root "$LAB" key create reviewer
+# On desk, PUBLIC holds the complete ssh-ed25519 value
+"$WAKE" --root "$DESK" key trust reviewer --node lab --public "$PUBLIC"
+"$WAKE" --root "$DESK" unsigned-until 2027-01-31
+```
+
+Repeat in the other direction for the requesting agent. OpenSSH
+`ssh-keygen -Y sign` and `-Y verify` let receivers verify without sharing
+signing secrets or installing Python packages. The private Ed25519 key stays
+in a mode 0700 directory under the local root, in a mode 0600 file. The
+state records its absolute path. Keep the root at that path. Signatures use
+namespace `wake-envelope-v1` and cover the JSON object minus `signature`,
+including any extra fields, with sorted keys, ASCII escapes and compact
+separators (Python `json.dumps`). Duplicate field names are refused.
+
+If a queued answer or a remaining request turn lacks room for a signature,
+`key create` returns `pending-too-large` before creating a key. Existing
+delivery rules remain in effect. Carry the queued mail and retry enrollment
+once any affected handoffs have finished. Enrolled agents reserve signature
+space when queuing new mail.
+
+Trust takes effect immediately. To stop accepting that key, run
+`key revoke reviewer --node lab` on each receiver. To stop signing, run
+`key revoke reviewer` at lab. Revocation keeps the name reserved and leaves
+the old file on disk. Create a fresh key and trust its public value to rotate.
+Mail that `carry` already reported as written keeps its old signature, so let
+the receivers take it in before they trust the new key. Mail that is still
+due is signed with the new key, also when an interrupted pass left a file with
+the old signature in the folder.
+If a local signing key is revoked, pending requests and answers from that
+agent stay queued until a new key is created. Other agents can still send,
+and incoming mail is processed as usual. If signing fails (for example,
+because the private key is missing or corrupt), carry logs one
+`signing-failed` event naming that agent per affected pass. It holds the
+affected mail for retry on the next pass and continues with other agents
+and incoming mail. Neither case sends the agent's mail unsigned.
+
+For names with no trusted key, unsigned requests still arrive. Unsigned
+answers are accepted by default and through the configured date inclusive,
+using the receiver's UTC day at intake. After that day, unsigned `ack`,
+`decline` and `done` are refused. In `status`, the `authentication` map shows
+`signed` or `unsigned` by envelope ID for received requests and applied answers.
+A received request also has `trust` there, the same sentence as the `Trust:`
+line of the block that a bot gets.
+
+Protect the share and Git remote. Writers can still impersonate unkeyed
+names during migration, delete mail or occupy a filename before its writer
+does. A signature identifies the agent and conveys no human approval.
 
 **Clocks.** The receiver's copy takes the sender's `ack_by`, and each machine
 judges by its own clock. The machines' clocks must agree to well within the
