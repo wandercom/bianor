@@ -8,6 +8,7 @@ import itertools
 import json
 from pathlib import Path
 import socket
+from socketserver import StreamRequestHandler, ThreadingTCPServer
 import subprocess
 import sys
 import tempfile
@@ -24,7 +25,7 @@ SECRET = "fixture-signing-secret"
 
 class Stripe(BaseHTTPRequestHandler):
     """What Stripe knows: checkouts, and the present state of each subscription."""
-    checkouts, status, offered = [], {}, []
+    checkouts, status, price, offered = [], {}, {}, []
     up, delay = True, 0
     garble = None  # changes an answer before it is sent
 
@@ -47,7 +48,9 @@ class Stripe(BaseHTTPRequestHandler):
             answer = {"data": [dict(c) for c in found[:50]], "has_more": len(found) > 50}
         else:
             sub = url.path.rpartition("/")[2]
-            answer = {"id": sub, "status": self.status.get(sub)}
+            answer = {"id": sub, "status": self.status.get(sub),
+                      "items": {"has_more": False, "data": [
+                          {"price": {"id": self.price.get(sub, "price_older")}}]}}
         if self.garble:
             self.garble(answer)
         time.sleep(self.delay)
@@ -68,6 +71,22 @@ class Stripe(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+
+class BrokenScan(StreamRequestHandler):
+    """Redis, except that it fails to give the second page of a list of keys."""
+
+    def handle(self):
+        with socket.create_connection(("127.0.0.1", self.server.redis_port)) as redis:
+            pages = 0
+            while sent := self.request.recv(65536):
+                pages += b"SCAN" in sent
+                if pages == 2:
+                    self.server.failed = True
+                    self.request.sendall(b"-ERR no second page\r\n")
+                else:
+                    redis.sendall(sent)
+                    self.request.sendall(redis.recv(65536))
 
 
 class StripeServer(ThreadingHTTPServer):
@@ -100,6 +119,10 @@ def exercise(binary):
     def redis_keys():
         return set(subprocess.run(["redis-cli", "-p", str(redis_port), "--raw", "KEYS", "*"],
                                   check=True, capture_output=True, text=True).stdout.splitlines())
+
+    def redis_dump(name):
+        return subprocess.run(["redis-cli", "-p", str(redis_port), "DUMP", name],
+                              check=True, capture_output=True).stdout
 
     def redis_cli(*args):
         subprocess.run(["redis-cli", "-e", "-p", str(redis_port), *args],
@@ -214,6 +237,13 @@ def exercise(binary):
                 assert deliver(ended("sub_1", "customer.subscription.updated")) == 200
                 assert tiers() == (tier, tier), status
 
+            # A subscription moved to another price counts as what it costs now.
+            prices = {o["metadata[herald_tier]"]: o["line_items[0][price]"] for o in Stripe.offered}
+            for tier in ("enterprise", "standard", "pro"):
+                Stripe.price["sub_1"] = prices[tier]
+                assert deliver(ended("sub_1", "customer.subscription.updated")) == 200
+                assert tiers() == (tier, tier), tier
+
             # Any order of delivery, one at a time or all at once with copies, ends the same.
             numbers = itertools.count()
             with ThreadPoolExecutor(12) as pool:
@@ -289,7 +319,13 @@ def exercise(binary):
                     if a.get("data") else None)
             garbled(paid(Stripe.checkouts[-1]), fresh,
                     *(lambda a, s=status: a.update(status=s) for status in (None, 1, "new")),
-                    lambda a: a.update(id="sub_else"))
+                    lambda a: a.update(id="sub_else"),
+                    *(lambda a, i=items: "items" in a and a.update(items=i) for items in (
+                        None, {}, {"has_more": False}, {"has_more": False, "data": []},
+                        {"data": [{"price": {"id": prices["standard"]}}]},
+                        {"has_more": True, "data": [{"price": {"id": prices["standard"]}}]},
+                        *({"has_more": False, "data": [{"price": {"id": prices["standard"]}}, item]}
+                          for item in ({}, {"price": None}, {"price": {"id": None}}, {"price": {"id": ""}})))))
             assert tiers(*fresh) == ("pro", "pro")
             Stripe.buy(None, "sub_unrelated", status="canceled")
             assert deliver(ended("sub_unrelated")) == 200
@@ -297,14 +333,42 @@ def exercise(binary):
             # The operator's comparison names who has more than they pay for, and only reads.
             register("gift")
             assert set_tier("gift", "enterprise") == 0
-            held = redis_keys()
-            lines = subprocess.run([binary, "paid-accounts"], check=True, capture_output=True,
-                                   text=True, env=environment).stdout.splitlines()
+            register("puzzle")
+            assert set_tier("puzzle", "pro") == 0
+            Stripe.buy("puzzle", "sub_puzzle", status="new")
+
+            def snapshot():  # DUMP gives the whole value of a key of any type
+                return {name: redis_dump(name) for name in redis_keys()}
+
+            def compare(**changes):
+                run = subprocess.run([binary, "paid-accounts"], capture_output=True, text=True,
+                                     env=dict(environment, **changes))
+                # An account's line begins with its quoted name, and a log line doesn't.
+                return run.returncode, [x for x in run.stdout.splitlines() if x[0] == '"']
+
+            held = snapshot()
+            code, lines = compare()
+            assert code == 1, "an account that couldn't be compared passed for a clean result"
+            assert snapshot() == held, "a comparison wrote something"
+            assert '"puzzle" has pro and pays for something unclear in Stripe' in lines, lines
             assert '"gift" has enterprise and pays for free' in lines, lines
             assert '"garbled" has pro and pays for pro' in lines, lines
             assert '"old" has pro and pays for pro' in lines, lines
             assert not any('"slow"' in line for line in lines), lines
-            assert redis_keys() <= held, "a comparison wrote something"
+            Stripe.status["sub_puzzle"] = "active"
+            code, lines = compare()
+            assert code == 0 and '"puzzle" has pro and pays for pro' in lines, lines
+
+            # Part of the accounts is no answer, and the Stripe key goes nowhere else.
+            with ThreadingTCPServer(("127.0.0.1", 0), BrokenScan) as broken:
+                broken.daemon_threads, broken.redis_port, broken.failed = True, redis_port, False
+                threading.Thread(target=broken.serve_forever, daemon=True).start()
+                url = f"redis://127.0.0.1:{broken.server_address[1]}/"
+                assert compare(HERALD_REDIS_URL=url) == (1, []) and broken.failed
+                broken.shutdown()
+            for url in ("http://127.0.0.1:80@stripe.invalid", "https://stripe.invalid", "x"):
+                code, lines = compare(STRIPE_API_URL=url)
+                assert code not in (0, 1) and not lines, (url, code, lines)
 
             upgraded = stored()
             for args in (("nobody", "pro"), ("tier-sample", "gold"), ("tier-sample",)):

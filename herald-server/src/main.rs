@@ -6,6 +6,7 @@ mod error;
 mod queue;
 mod routes;
 mod state;
+mod stripe;
 
 use std::time::Duration;
 
@@ -40,13 +41,13 @@ async fn run_command(args: &[String]) -> Result<(), &'static str> {
         .await
         .map_err(|_| "failed to connect to Redis")?;
     let Some((customer_id, tier)) = change else {
-        for line in billing::paid_accounts(&mut conn, &Config::from_env())
+        let (lines, settled) = billing::paid_accounts(&mut conn, &Config::from_env())
             .await
-            .map_err(|_| "failed to compare accounts with Stripe")?
-        {
+            .map_err(|_| "failed to compare accounts with Stripe")?;
+        for line in lines {
             println!("{line}");
         }
-        return Ok(());
+        return if settled { Ok(()) } else { Err("some accounts couldn't be compared") };
     };
     match conn.exists(format!("customer_apikey:{customer_id}")).await {
         Ok(true) => {}
