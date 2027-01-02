@@ -24,29 +24,14 @@ fn run_failure(args: &[&OsStr]) -> String {
 }
 
 #[test]
-fn unknown_tier_exits_one_before_redis_without_echoing_the_argument() {
-    let input = "fixture-account-key";
-    let text = run_failure(&["set-tier".as_ref(), "sample".as_ref(), input.as_ref()]);
-    assert!(text.contains("tier"));
-    assert!(!text.contains(input));
-    assert!(!text.contains("Redis"));
-}
-
-#[cfg(unix)]
-#[test]
-fn non_utf8_tier_exits_one_without_panicking_or_echoing_raw_input() {
-    use std::os::unix::ffi::OsStrExt;
-
-    let tier = OsStr::from_bytes(b"fixture-argument\xff");
-    let text = run_failure(&["set-tier".as_ref(), "sample".as_ref(), tier]);
+fn any_argument_exits_one_before_redis_without_echoing_it() {
+    let text = run_failure(&["fixture-argument".as_ref()]);
+    assert!(text.contains("no arguments"));
     assert!(!text.contains("fixture-argument"));
     assert!(!text.contains("Redis"));
 }
 
 #[test]
-fn server_and_valid_command_both_read_the_configured_redis_url() {
-    let command = ["set-tier".as_ref(), "sample".as_ref(), "pro".as_ref()];
-    for args in [&[][..], &command[..]] {
-        assert!(run_failure(args).contains("invalid Redis URL"));
-    }
+fn the_server_reads_the_configured_redis_url() {
+    assert!(run_failure(&[]).contains("invalid Redis URL"));
 }

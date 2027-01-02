@@ -83,21 +83,6 @@ components:
     dependencies: ["auth_module"]
     constraints: ["C007"]
 
-  - name: "billing_module"
-    description: "herald-server::billing — handles GET /account/billing, POST /account/tier, POST /stripe/webhook. Stripe integration for tier changes."
-    type: module
-    port: null
-    protocol: in_process
-    data_access:
-      reads: [AUTH, COMPLIANCE]
-      writes: [COMPLIANCE]
-      rationale: "Reads account identity; writes tier state and persists Stripe references."
-    authority:
-      domains: ["tier_management", "stripe_webhook_processing"]
-      rationale: "Sole owner of billing state."
-    dependencies: ["auth_module"]
-    constraints: []
-
   - name: "queue_module"
     description: "herald-server::queue — Redis-backed FIFO queue, inflight tracking, dedup set, DLQ, visibility-timeout reaper. Encapsulates all Redis schema (queue:, inflight:, dead:, meta:, dedup:, visibility:, rate: keys)."
     type: module
@@ -240,11 +225,6 @@ edges:
     protocol: https
     description: "Operator (or self-registration) provisions an account at /register."
 
-  - from: "stripe"
-    to: "billing_module"
-    protocol: https
-    description: "Stripe POSTs subscription/customer events to /stripe/webhook."
-
   # Internal (in-process function calls, no network)
   - from: "ingest_module"
     to: "auth_module"
@@ -306,11 +286,6 @@ edges:
     to: "redis"
     protocol: redis
     description: "apikey:, customer_apikey:, ingest_auth:, config: keys."
-
-  - from: "billing_module"
-    to: "stripe_api"
-    protocol: https
-    description: "Tier change → Stripe subscription update."
 
   # Operational background
   - from: "herald_server"

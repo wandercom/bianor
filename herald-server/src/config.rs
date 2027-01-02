@@ -1,5 +1,4 @@
 use std::env::VarError;
-use std::time::Duration;
 
 use rand::RngCore;
 
@@ -11,83 +10,15 @@ pub struct Config {
     /// If set, POST /register requires this as a Bearer token.
     /// Unset = open registration (hosted service behavior).
     pub register_secret: Option<String>,
-    /// Stripe API key for billing. Unset = billing disabled.
-    /// Read from STRIPE_API_KEY env var. Never logged or serialized.
-    pub stripe_api_key: Option<String>,
-    /// Stripe webhook signing secret. Required for webhook verification.
-    pub stripe_webhook_secret: Option<String>,
-    /// Where Stripe's API is. Only tests point STRIPE_API_URL elsewhere.
-    pub stripe_api_url: String,
-    /// Base URL for Stripe checkout success/cancel redirects.
-    pub base_url: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Tier {
-    Free,
-    Standard,
-    Pro,
-    Enterprise,
-}
-
-#[derive(Debug, Clone)]
-pub struct TierLimits {
-    pub max_endpoints: u32,
-    pub max_messages_per_day: u64,
-    pub burst_per_minute: u64,
-    pub max_queue_depth: u64,
-    pub max_payload_bytes: usize,
-    pub retention: Duration,
-    pub websocket_allowed: bool,
-    pub headers_included: bool,
-}
-
-impl Tier {
-    pub fn limits(&self) -> TierLimits {
-        match self {
-            Tier::Free => TierLimits {
-                max_endpoints: 1,
-                max_messages_per_day: 100,
-                burst_per_minute: 10,
-                max_queue_depth: 100,
-                max_payload_bytes: 64 * 1024,
-                retention: Duration::from_secs(7 * 24 * 3600),
-                websocket_allowed: false,
-                headers_included: false,
-            },
-            Tier::Standard => TierLimits {
-                max_endpoints: 10,
-                max_messages_per_day: 10_000,
-                burst_per_minute: 100,
-                max_queue_depth: 10_000,
-                max_payload_bytes: 1024 * 1024,
-                retention: Duration::from_secs(30 * 24 * 3600),
-                websocket_allowed: true,
-                headers_included: true,
-            },
-            Tier::Pro => TierLimits {
-                max_endpoints: u32::MAX,
-                max_messages_per_day: 500_000,
-                burst_per_minute: 5_000,
-                max_queue_depth: 100_000,
-                max_payload_bytes: 10 * 1024 * 1024,
-                retention: Duration::from_secs(90 * 24 * 3600),
-                websocket_allowed: true,
-                headers_included: true,
-            },
-            Tier::Enterprise => TierLimits {
-                max_endpoints: u32::MAX,
-                max_messages_per_day: u64::MAX,
-                burst_per_minute: u64::MAX,
-                max_queue_depth: u64::MAX,
-                max_payload_bytes: 100 * 1024 * 1024,
-                retention: Duration::from_secs(365 * 24 * 3600),
-                websocket_allowed: true,
-                headers_included: true,
-            },
-        }
-    }
-}
+/// What every account gets. Nothing stored with an account, sent by it or set for
+/// it changes these, except that it may ask for a shorter retention.
+pub const MAX_MESSAGES_PER_DAY: u64 = 1_000;
+/// Messages waiting in one endpoint's queue.
+pub const MAX_QUEUE_DEPTH: u64 = 1_000;
+pub const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
+pub const MAX_RETENTION_SECS: u64 = 7 * 24 * 3600;
 
 impl Config {
     pub fn from_env() -> Self {
@@ -119,32 +50,11 @@ impl Config {
             .ok()
             .filter(|s| !s.is_empty());
 
-        let stripe_api_key = std::env::var("STRIPE_API_KEY")
-            .ok()
-            .filter(|s| !s.is_empty());
-
-        let stripe_webhook_secret = std::env::var("STRIPE_WEBHOOK_SECRET")
-            .ok()
-            .filter(|s| !s.is_empty());
-
-        // The Stripe key goes to this address, so nothing but a test's own may replace it.
-        let stripe_api_url = std::env::var("STRIPE_API_URL")
-            .ok()
-            .filter(|url| url.starts_with("http://127.0.0.1:"))
-            .unwrap_or_else(|| "https://api.stripe.com".to_string());
-
-        let base_url = std::env::var("HERALD_BASE_URL")
-            .unwrap_or_else(|_| "https://proxy.herald.tools".to_string());
-
         Config {
             redis_url,
             listen_addr,
             service_encryption_key,
             register_secret,
-            stripe_api_key,
-            stripe_webhook_secret,
-            stripe_api_url,
-            base_url,
         }
     }
 }

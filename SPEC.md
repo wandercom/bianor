@@ -25,14 +25,13 @@ Herald is self-hostable. The hosted instance runs at `proxy.herald.tools`.
 11. [Replay Protection](#replay-protection)
 12. [Headers and Body Separation](#headers-and-body-separation)
 13. [Rate Limiting](#rate-limiting)
-14. [Tier Separation and Infrastructure](#tier-separation-and-infrastructure)
-15. [Account Tiers](#account-tiers)
-16. [Herald CLI (Local Daemon)](#herald-cli-local-daemon)
-17. [Kindex Integration](#kindex-integration)
-18. [Security Model](#security-model)
-19. [API Surface](#api-surface)
-20. [Competitive Positioning](#competitive-positioning)
-21. [Resolved Decisions](#resolved-decisions)
+14. [Account Limits](#account-limits)
+15. [Herald CLI (Local Daemon)](#herald-cli-local-daemon)
+16. [Kindex Integration](#kindex-integration)
+17. [Security Model](#security-model)
+18. [API Surface](#api-surface)
+19. [Competitive Positioning](#competitive-positioning)
+20. [Resolved Decisions](#resolved-decisions)
 
 ---
 
@@ -77,7 +76,7 @@ Herald is a relay. It does not inspect, route on, transform, or act on payload c
 
 ### nginx
 
-Edge layer. TLS termination, rate limiting (`limit_req_zone`), and request size enforcement happen here before anything touches the application. Free-tier and paid-tier subdomains route to separate upstream pools.
+Edge layer. TLS termination, rate limiting (`limit_req_zone`), and request size enforcement happen here before anything touches the application.
 
 ### Rust
 
@@ -90,7 +89,7 @@ Herald-cli is also Rust. Single static binary, cross-compiled for macOS (aarch64
 Primary storage for the hosted service. Native list and hash primitives map directly to the queue model:
 
 - `LPUSH` / `BRPOPLPUSH` for reliable FIFO with atomic in-flight tracking
-- `EXPIRE` for retention enforcement per tier
+- `EXPIRE` for retention enforcement
 - `INCR` / `EXPIRE` for rate limiting counters
 - Pub/Sub for WebSocket fan-out (notify connected agents of new messages)
 
@@ -116,9 +115,8 @@ The hosted product at herald.tools.
 
 Contents:
 - Landing page and documentation site
-- Account management (signup, billing, API key management, endpoint configuration)
+- Account management (signup, API key management, endpoint configuration)
 - Hosted relay at `proxy.herald.tools` (runs `herald-server` with nginx + Redis)
-- Tier enforcement, usage metering, billing integration
 
 ---
 
@@ -132,17 +130,6 @@ POST https://proxy.herald.tools/<customer_id>/<endpoint_name>
 
 - `customer_id`: unique account identifier (URL-safe, assigned at signup)
 - `endpoint_name`: user-defined name for the endpoint (e.g., `github`, `stripe`, `orchestrator`)
-
-### Free Tier Subdomain Separation
-
-```
-POST https://free.proxy.herald.tools/<customer_id>/<endpoint_name>
-```
-
-Free-tier traffic routes to separate infrastructure. This allows:
-- Dedicated hardware allocation for paid tiers
-- Different rate limiting, queue depth, and retention configurations
-- Isolation of free-tier abuse from paid-tier reliability
 
 ### Self-Hosted
 
@@ -213,7 +200,7 @@ Agent sends ACK for each processed message:
 POST /endpoints/<endpoint>/messages/<message_id>/ack
 ```
 
-ACK removes the message from the active queue. On tiers with retention, the message moves to a read-only archive (queryable but not re-delivered).
+ACK removes the message from the active queue. Where acknowledged messages are archived, the message moves to a read-only archive (queryable but not re-delivered).
 
 ### 5. Expiration
 
@@ -253,7 +240,7 @@ rate:{customer_id}                  # Counter with EXPIRE for rate limiting
 **ACK:**
 1. `LREM inflight:{cid}:{ep} 1 {message_id}` — remove from in-flight
 2. `DEL visibility:{message_id}` — cancel reaper
-3. If retention tier: move `meta:{message_id}` to archive. Otherwise: `DEL meta:{message_id}`
+3. If acknowledged messages are archived: move `meta:{message_id}` to archive. Otherwise: `DEL meta:{message_id}`
 
 **NACK / Reaper (visibility timeout expired):**
 1. `LREM inflight:{cid}:{ep} 1 {message_id}` — remove from in-flight
@@ -267,7 +254,7 @@ A background task (tokio interval) scans for expired `visibility:{message_id}` k
 
 ### Retention Enforcement
 
-A periodic task runs `SCARD dedup:{cid}:{ep}` and purges entries + meta keys older than the tier's retention window. The dedup set uses sorted sets (`ZADD` with timestamp scores) for efficient range-based expiration when needed at scale.
+A periodic task runs `SCARD dedup:{cid}:{ep}` and purges entries + meta keys older than the account's retention window. The dedup set uses sorted sets (`ZADD` with timestamp scores) for efficient range-based expiration when needed at scale.
 
 ---
 
@@ -298,9 +285,9 @@ Self-hosters choose what fits their deployment. The hosted service (`proxy.heral
 
 ## Encryption Model
 
-All tiers encrypt on receipt. Plaintext payloads are never stored at rest.
+Every payload is encrypted on receipt. Plaintext payloads are never stored at rest.
 
-### Service-Managed Encryption (Free, Standard)
+### Service-Managed Encryption
 
 - Herald generates a per-account AES-256-GCM key, stored in the server's key management layer.
 - Body is encrypted on receipt with the account's service key.
@@ -308,7 +295,7 @@ All tiers encrypt on receipt. Plaintext payloads are never stored at rest.
 - Headers are encrypted separately with the same service key.
 - **Herald has access to plaintext during delivery.** This is the tradeoff for zero-config encryption.
 
-### Bring-Your-Own-Key Encryption (Pro, Enterprise)
+### Bring-Your-Own-Key Encryption
 
 - Account holder provides a public key (RSA-4096 or X25519) via account settings.
 - On receipt, Herald encrypts the body with the customer's public key. Herald cannot decrypt it.
@@ -408,19 +395,7 @@ Headers and body are stored and served as distinct fields.
 - Under BYOK, body is encrypted with the customer's key; headers are encrypted with the service key.
 - Separating them enables Herald to route, deduplicate, and serve metadata without touching the body.
 
-### Tier Access
-
-| Field   | Free | Standard | Pro | Enterprise |
-|---------|------|----------|-----|------------|
-| Body    | Yes  | Yes      | Yes | Yes        |
-| Headers | No   | Yes      | Yes | Yes        |
-
-**Free tier receives body only.** This is a deliberate constraint:
-- Free tier has no signature verification (no headers = no signature to check).
-- Keeps the Free tier simple: fetch body, process, ACK.
-- Upgrading to Standard unlocks headers, enabling signature verification and richer metadata.
-
-**Self-hosted:** All features available regardless of tier (it's your instance).
+Every account receives both, by polling and by WebSocket.
 
 ---
 
@@ -432,104 +407,34 @@ Rate limiting operates at two layers:
 
 Applied to inbound POST requests before they touch the queue.
 
-| Tier       | Messages/Day | Burst Rate     |
-|------------|-------------|----------------|
-| Free       | 100         | 10/minute      |
-| Standard   | 10,000      | 100/minute     |
-| Pro        | 500,000     | 5,000/minute   |
-| Enterprise | Custom      | Custom         |
+Each account can receive 1,000 messages a day.
 
 Exceeding the rate limit returns `HTTP 429 Too Many Requests` with `Retry-After` header.
 
 ### Queue Depth Limiting
 
-Maximum messages in the active queue per endpoint:
-
-| Tier       | Max Queue Depth |
-|------------|----------------|
-| Free       | 100            |
-| Standard   | 10,000         |
-| Pro        | 100,000        |
-| Enterprise | Custom         |
+Each endpoint holds up to 1,000 messages in its active queue.
 
 If the queue is full, new messages are rejected with `HTTP 429 Too Many Requests` carrying a `Retry-After` header and a body of the form `{ "error": { "type": "resource_exhausted", "code": "queue_depth_exceeded", "message": "..." } }`. The `code` field distinguishes this from rate-limit 429s (which use `code: "rate_limit_exceeded"`); the retry strategy differs — rate limits recover by waiting, queue-full recovers when the agent drains messages.
 
 ### Self-Hosted
 
-Rate limiting is configurable. The operator can use application-level limits (built into Herald), reverse proxy limits (nginx, Caddy), or external rate limiting (Cloudflare, API gateway). Herald exposes configuration for all built-in limits.
+The same limits apply, and the operator can change them in `herald-server/src/config.rs`. Reverse proxy limits (nginx, Caddy) or external rate limiting (Cloudflare, API gateway) can add to them.
 
 ---
 
-## Tier Separation and Infrastructure
+## Account Limits
 
-### Subdomain-Based Routing
+Every account has the same limits:
 
-The hosted service uses subdomains to separate tiers onto different infrastructure:
+| Limit                | Value                                    |
+|----------------------|------------------------------------------|
+| Messages             | 1,000 a day                              |
+| Active queue         | 1,000 messages per endpoint              |
+| Payload              | 256 KB                                   |
+| Retention            | 7 days, or fewer if the account asks     |
 
-```
-free.proxy.herald.tools   →  Free tier (shared, best-effort)
-proxy.herald.tools        →  Standard, Pro, Enterprise (dedicated, SLA-backed)
-```
-
-This enables:
-- **Different hardware allocation:** Free on smaller instances, paid on dedicated.
-- **Different configuration:** Free with aggressive rate limits and short retention; paid with tuned performance.
-- **Isolation:** Free-tier abuse (accidental or intentional) cannot degrade paid-tier service.
-- **Independent scaling:** Each tier scales based on its own load profile.
-
-### Self-Hosted
-
-Single deployment. No tier separation. The operator configures limits and resources to match their needs.
-
----
-
-## Account Tiers
-
-### Free
-
-- 1 endpoint
-- HTTP polling only
-- 100 messages/day, 10/minute burst
-- 7-day retention
-- Body only (no headers)
-- Encrypted at rest (service-managed key)
-- No signature verification
-- No SLA
-- Subdomain: `free.proxy.herald.tools`
-
-### Standard ($12/month)
-
-- 10 endpoints
-- HTTP polling + WebSocket
-- 10,000 messages/day, 100/minute burst
-- 30-day retention
-- Body + headers
-- Encrypted at rest (service-managed key)
-- Webhook signature verification
-- Retry logic (configurable, default 3 retries)
-- Dead letter queue
-- Basic delivery guarantees
-
-### Pro ($49/month)
-
-- Unlimited endpoints
-- WebSocket + priority polling
-- 500,000 messages/day, 5,000/minute burst
-- 90-day retention
-- Body + headers
-- BYOK encryption
-- Delivery receipts
-- Retry logic + DLQ
-- Webhook signature verification
-- Audit log
-- Priority support
-
-### Enterprise
-
-- Custom volume, retention, SLA
-- Private deployment available
-- Custom rate limits
-- Dedicated infrastructure
+Every account can poll or stream, and receives headers as well as bodies. No request can change an account's limits. They are constants in `herald-server/src/config.rs`.
 
 ---
 
@@ -712,7 +617,7 @@ Webhook payloads are untrusted input. When an AI agent processes a webhook, the 
 
 ### Audit Log
 
-Available on Pro and Enterprise tiers. Records:
+Records:
 - All inbound messages (message_id, endpoint, timestamp, source IP, size).
 - All deliveries (message_id, timestamp, consumer identity).
 - All ACK/NACK events.
@@ -855,17 +760,12 @@ DELETE /account/endpoints/<name>   — delete endpoint
 POST   /account/keys/byok          — upload BYOK public key
 POST   /account/keys/rotate        — rotate API key
 GET    /account/usage              — usage metrics
-GET    /account/audit              — audit log (Pro+)
+GET    /account/audit              — audit log
 ```
 
 ### Payload Size Limits
 
-| Tier       | Max Body Size |
-|------------|--------------|
-| Free       | 64 KB        |
-| Standard   | 1 MB         |
-| Pro        | 10 MB        |
-| Enterprise | Custom       |
+A payload can be up to 256 KB.
 
 Exceeding the limit returns `HTTP 413 Payload Too Large`.
 
@@ -916,7 +816,7 @@ Decisions resolved via adversarial review (Advocate, 6-persona, 22 findings):
 
 2. **Message ID vs. fingerprint:** Resolved. Two hashes per message: `fingerprint` (SHA-256 of body, for dedup) and `message_id` (SHA-256 of endpoint + timestamp + body, for unique primary key). Prevents the theoretical collision where two endpoints receiving identical payloads would share an ID.
 
-3. **Batch ACK:** Resolved. `POST /endpoints/<endpoint>/messages/ack` accepts `{ "message_ids": [...] }` for batch acknowledgment. Needed at Pro-tier volumes (500K messages/day).
+3. **Batch ACK:** Resolved. `POST /endpoints/<endpoint>/messages/ack` accepts `{ "message_ids": [...] }` for batch acknowledgment. Needed at high volumes.
 
 4. **BYOK headers transparency:** Resolved. Headers are encrypted with service key even under BYOK. This is documented explicitly in the Encryption Model section. Users expecting BYOK to cover all data should understand that headers remain Herald-readable to enable signature verification and content-type serving.
 

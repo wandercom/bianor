@@ -44,7 +44,7 @@ classifications:
     authoritative_component: "queue_module"
     canary_eligible: false
     canary_pattern: null
-    rationale: "Rate limits enforce SLA compliance and tier boundaries"
+    rationale: "Rate limits keep every account within the same limits"
 
 soak:
   base_durations:
@@ -69,8 +69,8 @@ authority_map:
     rationale: "Owns message queuing semantics and delivery guarantees"
   
   - component: "queue_module"
-    domains: ["rate_limit_config", "tier_boundaries", "abuse_detection"]
-    rationale: "Owns tier isolation and system protection"
+    domains: ["rate_limit_config", "account_limits", "abuse_detection"]
+    rationale: "Owns account limits and system protection"
 
 human_gates:
   always:

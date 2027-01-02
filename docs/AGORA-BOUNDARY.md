@@ -103,8 +103,8 @@ follows from this document.
 
 1. Complete the currently separate Herald work on persona/product login, local
    communications and usage presentation through its own ordinary gates.
-   Retain known limitations. The existing billing component is an inventory
-   fact, not a mandate to enable a payments UI or remove metering.
+   Retain known limitations. The billing component has since been removed;
+   metering stays.
 2. Agree on a nonsecret, synthetic communication receipt schema and a
    separate source observation representation. Record immutable source/product
    identity, availability, scope and disposition; distinguish transport receipt

@@ -53,7 +53,6 @@ pub async fn poll_messages(
     let api_key = auth::extract_api_key(&req)?;
     let mut conn = state.redis.clone();
     let account = auth::lookup_account(&mut conn, &api_key).await?;
-    let limits = account.tier.limits();
 
     let limit = params.limit.min(100);
     let visibility_timeout = params.visibility_timeout.clamp(30, 43200);
@@ -83,21 +82,15 @@ pub async fn poll_messages(
         let body_b64 =
             base64::engine::general_purpose::STANDARD.encode(&plaintext_body);
 
-        // Decrypt headers if tier allows
-        let headers = if limits.headers_included {
-            msg.headers
-                .as_ref()
-                .and_then(|h| {
-                    base64::engine::general_purpose::STANDARD.decode(h).ok()
-                })
-                .and_then(|encrypted| {
-                    crypto::decrypt(&state.config.service_encryption_key, &encrypted).ok()
-                })
-                .and_then(|decrypted| String::from_utf8(decrypted).ok())
-                .and_then(|json_str| serde_json::from_str(&json_str).ok())
-        } else {
-            None
-        };
+        let headers = msg
+            .headers
+            .as_ref()
+            .and_then(|h| base64::engine::general_purpose::STANDARD.decode(h).ok())
+            .and_then(|encrypted| {
+                crypto::decrypt(&state.config.service_encryption_key, &encrypted).ok()
+            })
+            .and_then(|decrypted| String::from_utf8(decrypted).ok())
+            .and_then(|json_str| serde_json::from_str(&json_str).ok());
 
         responses.push(MessageResponse {
             object: "message",

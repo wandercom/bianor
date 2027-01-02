@@ -87,15 +87,6 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, endpoint_name: St
         }
     };
 
-    // Check WebSocket permission
-    if !account.tier.limits().websocket_allowed {
-        let msg = ServerMessage::AuthError {
-            reason: "WebSocket not available on your tier".into(),
-        };
-        let _ = send_json(&mut socket, &msg).await;
-        return;
-    }
-
     // Send auth confirmation
     if send_json(&mut socket, &ServerMessage::AuthOk)
         .await
@@ -157,7 +148,6 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, endpoint_name: St
                     };
                     let Some(server_msg) = delivery_frame(
                         &state.config.service_encryption_key, &msg, stored_body.as_deref(),
-                        account.tier.limits().headers_included,
                     ) else {
                         continue;
                     };
@@ -307,7 +297,6 @@ fn delivery_frame(
     key: &[u8; 32],
     msg: &queue::Message,
     stored_body: Option<&str>,
-    include_headers: bool,
 ) -> Option<ServerMessage> {
     if msg.encryption == "none" && crypto::fingerprint(&msg.body) != msg.fingerprint {
         tracing::error!(message_id = %msg.message_id, "plaintext WebSocket body fingerprint mismatch");
@@ -315,16 +304,13 @@ fn delivery_frame(
     }
     let body_b64 = encode_body(key, &msg.encryption, &msg.body, stored_body)?;
 
-    let headers = if include_headers {
-        msg.headers
-            .as_ref()
-            .and_then(|h| base64::engine::general_purpose::STANDARD.decode(h).ok())
-            .and_then(|encrypted| crypto::decrypt(key, &encrypted).ok())
-            .and_then(|decrypted| String::from_utf8(decrypted).ok())
-            .and_then(|json_str| serde_json::from_str(&json_str).ok())
-    } else {
-        None
-    };
+    let headers = msg
+        .headers
+        .as_ref()
+        .and_then(|h| base64::engine::general_purpose::STANDARD.decode(h).ok())
+        .and_then(|encrypted| crypto::decrypt(key, &encrypted).ok())
+        .and_then(|decrypted| String::from_utf8(decrypted).ok())
+        .and_then(|json_str| serde_json::from_str(&json_str).ok());
 
     Some(ServerMessage::Message(Delivery {
         message_id: crypto::wire_message_id(&msg.message_id),
@@ -378,7 +364,7 @@ mod tests {
             received_at: 0,
             deliver_count: 1,
         };
-        let frame = delivery_frame(&[7; 32], &msg, None, false).unwrap();
+        let frame = delivery_frame(&[7; 32], &msg, None).unwrap();
         let json = serde_json::to_value(frame).unwrap();
         assert_eq!(json["type"], "message");
         assert_eq!(json["body"], "aGVsbG8=");
@@ -386,7 +372,7 @@ mod tests {
         msg.body = base64::engine::general_purpose::STANDARD
             .decode("aGVsbG4=")
             .unwrap();
-        assert!(delivery_frame(&[7; 32], &msg, None, false).is_none());
+        assert!(delivery_frame(&[7; 32], &msg, None).is_none());
     }
 
     #[test]
