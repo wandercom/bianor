@@ -8,6 +8,7 @@ import itertools
 import json
 from pathlib import Path
 import socket
+from socketserver import StreamRequestHandler, ThreadingTCPServer
 import subprocess
 import sys
 import tempfile
@@ -70,6 +71,22 @@ class Stripe(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+
+class BrokenScan(StreamRequestHandler):
+    """Redis, except that it fails to give the second page of a list of keys."""
+
+    def handle(self):
+        with socket.create_connection(("127.0.0.1", self.server.redis_port)) as redis:
+            pages = 0
+            while sent := self.request.recv(65536):
+                pages += b"SCAN" in sent
+                if pages == 2:
+                    self.server.failed = True
+                    self.request.sendall(b"-ERR no second page\r\n")
+                else:
+                    redis.sendall(sent)
+                    self.request.sendall(redis.recv(65536))
 
 
 class StripeServer(ThreadingHTTPServer):
@@ -308,7 +325,7 @@ def exercise(binary):
                         {"data": [{"price": {"id": prices["standard"]}}]},
                         {"has_more": True, "data": [{"price": {"id": prices["standard"]}}]},
                         *({"has_more": False, "data": [{"price": {"id": prices["standard"]}}, item]}
-                          for item in ({}, {"price": None}, {"price": {"id": None}})))))
+                          for item in ({}, {"price": None}, {"price": {"id": None}}, {"price": {"id": ""}})))))
             assert tiers(*fresh) == ("pro", "pro")
             Stripe.buy(None, "sub_unrelated", status="canceled")
             assert deliver(ended("sub_unrelated")) == 200
@@ -323,15 +340,35 @@ def exercise(binary):
             def snapshot():  # DUMP gives the whole value of a key of any type
                 return {name: redis_dump(name) for name in redis_keys()}
 
+            def compare(**changes):
+                run = subprocess.run([binary, "paid-accounts"], capture_output=True, text=True,
+                                     env=dict(environment, **changes))
+                # An account's line begins with its quoted name, and a log line doesn't.
+                return run.returncode, [x for x in run.stdout.splitlines() if x[0] == '"']
+
             held = snapshot()
-            lines = subprocess.run([binary, "paid-accounts"], check=True, capture_output=True,
-                                   text=True, env=environment).stdout.splitlines()
+            code, lines = compare()
+            assert code == 1, "an account that couldn't be compared passed for a clean result"
             assert snapshot() == held, "a comparison wrote something"
             assert '"puzzle" has pro and pays for something unclear in Stripe' in lines, lines
             assert '"gift" has enterprise and pays for free' in lines, lines
             assert '"garbled" has pro and pays for pro' in lines, lines
             assert '"old" has pro and pays for pro' in lines, lines
             assert not any('"slow"' in line for line in lines), lines
+            Stripe.status["sub_puzzle"] = "active"
+            code, lines = compare()
+            assert code == 0 and '"puzzle" has pro and pays for pro' in lines, lines
+
+            # Part of the accounts is no answer, and the Stripe key goes nowhere else.
+            with ThreadingTCPServer(("127.0.0.1", 0), BrokenScan) as broken:
+                broken.daemon_threads, broken.redis_port, broken.failed = True, redis_port, False
+                threading.Thread(target=broken.serve_forever, daemon=True).start()
+                url = f"redis://127.0.0.1:{broken.server_address[1]}/"
+                assert compare(HERALD_REDIS_URL=url) == (1, []) and broken.failed
+                broken.shutdown()
+            for url in ("http://127.0.0.1:80@stripe.invalid", "https://stripe.invalid", "x"):
+                code, lines = compare(STRIPE_API_URL=url)
+                assert code not in (0, 1) and not lines, (url, code, lines)
 
             upgraded = stored()
             for args in (("nobody", "pro"), ("tier-sample", "gold"), ("tier-sample",)):

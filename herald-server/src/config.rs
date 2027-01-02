@@ -123,10 +123,15 @@ impl Config {
             .filter(|s| !s.is_empty());
 
         // The Stripe key goes to this address, so nothing but a test's own may replace it.
-        let stripe_api_url = std::env::var("STRIPE_API_URL")
-            .ok()
-            .filter(|url| url.starts_with("http://127.0.0.1:"))
-            .unwrap_or_else(|| "https://api.stripe.com".to_string());
+        let stripe_api_url = match std::env::var("STRIPE_API_URL") {
+            Ok(url) if !url.is_empty() => {
+                let local = reqwest::Url::parse(&url)
+                    .is_ok_and(|u| u.scheme() == "http" && u.host_str() == Some("127.0.0.1"));
+                assert!(local, "STRIPE_API_URL is for tests, and must be on http://127.0.0.1");
+                url
+            }
+            _ => "https://api.stripe.com".to_string(),
+        };
 
         let base_url = std::env::var("HERALD_BASE_URL")
             .unwrap_or_else(|_| "https://proxy.herald.tools".to_string());
