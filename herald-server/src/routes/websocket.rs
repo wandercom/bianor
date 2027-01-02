@@ -279,7 +279,7 @@ async fn handle_client_message(
                     return;
                 }
             };
-            let _ = queue::heartbeat(conn, &raw_id, 300).await;
+            let _ = queue::heartbeat(conn, &account.customer_id, endpoint_name, &raw_id, 300).await;
         }
         ClientMessage::Auth { .. } => {
             let _ = send_json(
