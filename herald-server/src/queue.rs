@@ -340,19 +340,24 @@ async fn move_to_dlq(
     Ok(())
 }
 
-/// Extend visibility timeout for a message (heartbeat).
+/// Extend visibility timeout for a message (heartbeat). Like ack and nack, it
+/// only acts on a message in flight on this account's endpoint.
 pub async fn heartbeat(
     conn: &mut redis::aio::ConnectionManager,
+    customer_id: &str,
+    endpoint: &str,
     message_id: &str,
     extend_secs: u64,
 ) -> Result<bool, HeraldError> {
-    let vk = visibility_key(message_id);
-    let exists: bool = conn.exists(&vk).await?;
-    if !exists {
+    let in_flight: Vec<String> = conn
+        .lrange(inflight_key(customer_id, endpoint), 0, -1)
+        .await?;
+    if !in_flight.iter().any(|id| id == message_id) {
         return Ok(false);
     }
-    let _: () = conn.expire(&vk, extend_secs as i64).await?;
-    Ok(true)
+    Ok(conn
+        .expire(visibility_key(message_id), extend_secs as i64)
+        .await?)
 }
 
 /// Reaper: find expired visibility keys and requeue their messages.

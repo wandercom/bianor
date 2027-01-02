@@ -255,17 +255,24 @@ pub async fn nack_message(
 /// POST /endpoints/{endpoint_name}/messages/{message_id}/heartbeat
 pub async fn heartbeat(
     State(state): State<AppState>,
-    Path((_endpoint_name, wire_id)): Path<(String, String)>,
+    Path((endpoint_name, wire_id)): Path<(String, String)>,
     Query(params): Query<HeartbeatParams>,
     req: axum::extract::Request,
 ) -> Result<impl IntoResponse, HeraldError> {
     let api_key = auth::extract_api_key(&req)?;
     let raw_id = crypto::parse_wire_message_id(&wire_id)?;
     let mut conn = state.redis.clone();
-    let _account = auth::lookup_account(&mut conn, &api_key).await?;
+    let account = auth::lookup_account(&mut conn, &api_key).await?;
 
     let extend = params.extend.unwrap_or(300).clamp(30, 43200);
-    let extended = queue::heartbeat(&mut conn, &raw_id, extend).await?;
+    let extended = queue::heartbeat(
+        &mut conn,
+        &account.customer_id,
+        &endpoint_name,
+        &raw_id,
+        extend,
+    )
+    .await?;
 
     if !extended {
         return Err(HeraldError::NotFound(format!(

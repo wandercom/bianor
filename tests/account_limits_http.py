@@ -61,9 +61,8 @@ def stream(port, endpoint, *sent):
                 pass
             for message in sent:
                 data = json.dumps(message).encode()
-                assert len(data) < 126
                 # A mask of zeros leaves the data as it is.
-                connection.sendall(bytes([0x81, 0x80 | len(data)]) + bytes(4) + data)
+                connection.sendall(struct.pack(">BBH", 0x81, 0x80 | 126, len(data)) + bytes(4) + data)
             while True:
                 kind, size = answers.read(2)
                 if size == 126:
@@ -169,6 +168,28 @@ def exercise(binary):
             assert request("/brief/full", b"fits")[0] == 200
             status, answer = request("/brief/full", b"over")
             assert status == 429 and json.loads(answer)["error"]["code"] == "queue_depth_exceeded"
+
+            # Only the account that holds a message can keep it longer, and only through its endpoint.
+            other = register("other")
+            answers = stream(http_port, "live", {"type": "auth", "api_key": key})
+            assert next(answers)["type"] == "auth_ok"
+            assert request("/brief/live", b"held")[0] == 200
+            held = next(answers)["message_id"]
+            answers.close()
+            lease = "visibility:" + held.removeprefix("msg_")
+            for token, endpoint, expected in ((other, "live", 404), (key, "inbox", 404), (key, "live", 200)):
+                redis_cli("EXPIRE", lease, "100")
+                path = f"/endpoints/{endpoint}/messages/{held}/heartbeat"
+                assert request(path, b"", key=token)[0] == expected, endpoint
+                assert (int(redis_cli("TTL", lease)) > 100) == (expected == 200)
+                redis_cli("EXPIRE", lease, "100")
+                answers = stream(http_port, endpoint, {"type": "auth", "api_key": token},
+                                 {"type": "heartbeat", "message_id": held},
+                                 {"type": "ack", "message_id": "not-a-message"})
+                # The relay answers in order, so the error shows that it's done with the heartbeat.
+                assert [next(answers)["type"] for _ in range(2)] == ["auth_ok", "error"]
+                assert (int(redis_cli("TTL", lease)) > 100) == (expected == 200), endpoint
+                answers.close()
 
             # Nobody can change an account's limits, and the old addresses don't store what they're sent.
             held = redis_cli("--no-raw", "KEYS", "*"), redis_cli("GET", "apikey:" + key)
