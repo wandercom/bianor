@@ -105,6 +105,11 @@ class BrokenScan(StreamRequestHandler):
 
     def handle(self):
         with socket.create_connection(("127.0.0.1", self.server.redis_port)) as redis:
+            def answers():
+                while answer := redis.recv(65536):
+                    self.request.sendall(answer)
+
+            threading.Thread(target=answers, daemon=True).start()
             pages = 0
             while sent := self.request.recv(65536):
                 pages += b"SCAN" in sent
@@ -113,7 +118,7 @@ class BrokenScan(StreamRequestHandler):
                     self.request.sendall(b"-ERR no second page\r\n")
                 else:
                     redis.sendall(sent)
-                    self.request.sendall(redis.recv(65536))
+            redis.shutdown(socket.SHUT_RDWR)
 
 
 class StripeServer(ThreadingHTTPServer):
@@ -383,7 +388,7 @@ def exercise(binary):
 
             def compare(**changes):
                 run = subprocess.run([binary, "paid-accounts"], capture_output=True, text=True,
-                                     env=dict(environment, **changes))
+                                     timeout=60, env=dict(environment, **changes))
                 # An account's line begins with its quoted name, and a log line doesn't.
                 return run.returncode, [x for x in run.stdout.splitlines() if x[0] == '"']
 
@@ -395,6 +400,8 @@ def exercise(binary):
             assert '"gift" has enterprise and pays for free' in lines, lines
             assert '"garbled" has pro and pays for pro' in lines, lines
             assert '"old" has pro and pays for pro' in lines, lines
+            # It comes after the one that couldn't be compared.
+            assert lines[-1].startswith('"tier-sample" has pro'), lines
             assert not any('"slow"' in line for line in lines), lines
             Stripe.status["sub_puzzle"] = "active"
             code, lines = compare()
