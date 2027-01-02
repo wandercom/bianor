@@ -145,7 +145,6 @@
       "parent_id": "herald-server",
       "children": [
         "herald-server_src_auth",
-        "herald-server_src_billing",
         "herald-server_src_config",
         "herald-server_src_crypto",
         "herald-server_src_error",
@@ -170,21 +169,10 @@
       "implementation_status": "pending",
       "test_results": null
     },
-    "herald-server_src_billing": {
-      "component_id": "herald-server_src_billing",
-      "name": "Billing",
-      "description": "Module herald-server/src/billing.rs: tier_to_price, tier_price_label, upgrade_tier, parse_tier, get_billing (+5 more)",
-      "depth": 3,
-      "parent_id": "herald-server_src",
-      "children": [],
-      "contract": null,
-      "implementation_status": "pending",
-      "test_results": null
-    },
     "herald-server_src_config": {
       "component_id": "herald-server_src_config",
       "name": "Config",
-      "description": "Module herald-server/src/config.rs: limits, from_env, Config, TierLimits, Tier (+2 more)",
+      "description": "Module herald-server/src/config.rs: from_env, Config",
       "depth": 3,
       "parent_id": "herald-server_src",
       "children": [],
@@ -288,7 +276,7 @@
     "herald-server_src_routes_ingest": {
       "component_id": "herald-server_src_routes_ingest",
       "name": "Ingest",
-      "description": "Module herald-server/src/routes/ingest.rs: ingest_webhook, serialize_headers, lookup_tier",
+      "description": "Module herald-server/src/routes/ingest.rs: ingest_webhook, serialize_headers",
       "depth": 4,
       "parent_id": "herald-server_src_routes",
       "children": [],

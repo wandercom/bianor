@@ -52,10 +52,6 @@ name = "smoke_herald_server_src_auth"
 path = "smoke/test_herald-server_src_auth.rs"
 
 [[test]]
-name = "smoke_herald_server_src_billing"
-path = "smoke/test_herald-server_src_billing.rs"
-
-[[test]]
 name = "smoke_herald_server_src_config"
 path = "smoke/test_herald-server_src_config.rs"
 

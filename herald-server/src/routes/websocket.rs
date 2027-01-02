@@ -89,15 +89,6 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, endpoint_name: St
         }
     };
 
-    // Check WebSocket permission
-    if !account.tier.limits().websocket_allowed {
-        let msg = ServerMessage::AuthError {
-            reason: "WebSocket not available on your tier".into(),
-        };
-        let _ = send_json(&mut socket, &msg).await;
-        return;
-    }
-
     // Send auth confirmation
     if send_json(&mut socket, &ServerMessage::AuthOk)
         .await
@@ -144,27 +135,25 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, endpoint_name: St
                 };
 
                 for msg in messages {
-                    let decrypted_body = match crypto::decrypt(
-                        &state.config.service_encryption_key, &msg.body,
-                    ) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            tracing::error!(error = %e, "decrypt error");
-                            continue;
+                    let decrypted_body = if msg.encryption == "none" {
+                        msg.body
+                    } else {
+                        match crypto::decrypt(&state.config.service_encryption_key, &msg.body) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                tracing::error!(error = %e, "decrypt error");
+                                continue;
+                            }
                         }
                     };
 
                     let body_b64 = base64::engine::general_purpose::STANDARD.encode(&decrypted_body);
 
-                    let headers = if account.tier.limits().headers_included {
-                        msg.headers.as_ref()
+                    let headers = msg.headers.as_ref()
                             .and_then(|h| base64::engine::general_purpose::STANDARD.decode(h).ok())
                             .and_then(|encrypted| crypto::decrypt(&state.config.service_encryption_key, &encrypted).ok())
                             .and_then(|decrypted| String::from_utf8(decrypted).ok())
-                            .and_then(|json_str| serde_json::from_str(&json_str).ok())
-                    } else {
-                        None
-                    };
+                            .and_then(|json_str| serde_json::from_str(&json_str).ok());
 
                     let server_msg = ServerMessage::Message {
                         message_id: crypto::wire_message_id(&msg.message_id),

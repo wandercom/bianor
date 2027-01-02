@@ -1,12 +1,10 @@
 mod auth;
-mod billing;
 mod config;
 mod crypto;
 mod error;
 mod queue;
 mod routes;
 mod state;
-mod stripe;
 
 use std::time::Duration;
 
@@ -14,50 +12,11 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::Router;
-use redis::AsyncCommands;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
 use crate::state::AppState;
-
-/// The relay operator's local commands: `set-tier CUSTOMER_ID TIER` and `paid-accounts`.
-async fn run_command(args: &[String]) -> Result<(), &'static str> {
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let change = match args[..] {
-        ["set-tier", customer_id, tier] => Some((
-            customer_id,
-            billing::parse_tier(tier)
-                .map_err(|_| "expected tier free, standard, pro or enterprise")?,
-        )),
-        ["paid-accounts"] => None,
-        _ => return Err("usage: herald-server [set-tier CUSTOMER_ID TIER | paid-accounts]"),
-    };
-
-    // Match Config::from_env's Redis default without loading server secrets.
-    let url = std::env::var("HERALD_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1/".into());
-    let client = redis::Client::open(url).map_err(|_| "invalid Redis URL")?;
-    let mut conn = redis::aio::ConnectionManager::new(client)
-        .await
-        .map_err(|_| "failed to connect to Redis")?;
-    let Some((customer_id, tier)) = change else {
-        let (lines, settled) = billing::paid_accounts(&mut conn, &Config::from_env())
-            .await
-            .map_err(|_| "failed to compare accounts with Stripe")?;
-        for line in lines {
-            println!("{line}");
-        }
-        return if settled { Ok(()) } else { Err("some accounts couldn't be compared") };
-    };
-    match conn.exists(format!("customer_apikey:{customer_id}")).await {
-        Ok(true) => {}
-        Ok(false) => return Err("unknown account"),
-        Err(_) => return Err("failed to read the account"),
-    }
-    billing::upgrade_tier(&mut conn, customer_id, tier)
-        .await
-        .map_err(|_| "failed to update tier")
-}
 
 #[tokio::main]
 async fn main() {
@@ -69,13 +28,10 @@ async fn main() {
         .json()
         .init();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if !args.is_empty() {
-        if let Err(message) = run_command(&args).await {
-            eprintln!("{message}");
-            std::process::exit(1);
-        }
-        return;
+    // An argument is a mistake, never a second server beside the running one.
+    if std::env::args_os().len() > 1 {
+        eprintln!("herald-server takes no arguments");
+        std::process::exit(1);
     }
 
     let config = Config::from_env();
@@ -115,10 +71,6 @@ async fn main() {
         .merge(routes::family::router())
         // Account registration (no auth — returns API key)
         .route("/register", post(routes::register::register))
-        // Billing and tier management
-        .route("/account/billing", get(billing::get_billing))
-        .route("/account/tier", post(billing::set_tier))
-        .route("/stripe/webhook", post(billing::stripe_webhook))
         // Inbound webhook ingestion (no auth — providers POST freely)
         .route(
             "/{customer_id}/{endpoint_name}",

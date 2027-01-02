@@ -7,10 +7,13 @@ use base64::Engine as _;
 use serde_json::json;
 
 use crate::auth;
-use crate::config::Tier;
+use crate::config::{
+    MAX_MESSAGES_PER_DAY, MAX_PAYLOAD_BYTES, MAX_QUEUE_DEPTH, MAX_RETENTION_SECS,
+};
 use crate::crypto;
 use crate::error::HeraldError;
 use crate::queue::{self, Message};
+use crate::routes::register::RESERVED_CUSTOMER_IDS;
 use crate::state::AppState;
 
 /// POST /:customer_id/:endpoint_name
@@ -28,6 +31,12 @@ pub async fn ingest_webhook(
         ));
     }
 
+    // No account can have such a name, so a path that the relay doesn't serve
+    // never fills a queue that nobody can read.
+    if RESERVED_CUSTOMER_IDS.contains(&customer_id.as_str()) {
+        return Err(HeraldError::NotFound("no such endpoint".into()));
+    }
+
     let mut conn = state.redis.clone();
     let endpoint = format!("{customer_id}/{endpoint_name}");
 
@@ -42,25 +51,21 @@ pub async fn ingest_webhook(
         auth::validate_ingest_auth(&ingest_auth, &headers, &body)?;
     }
 
-    // Look up account tier (for now, default to Free if not found)
-    let tier = lookup_tier(&mut conn, &customer_id).await;
-    let limits = tier.limits();
-
     // C003: Check payload size
-    if body.len() > limits.max_payload_bytes {
+    if body.len() > MAX_PAYLOAD_BYTES {
         return Err(HeraldError::PayloadTooLarge {
             size: body.len(),
-            limit: limits.max_payload_bytes,
+            limit: MAX_PAYLOAD_BYTES,
         });
     }
 
     // C003: Check rate limit
-    if !queue::check_rate_limit(&mut conn, &customer_id, limits.max_messages_per_day).await? {
+    if !queue::check_rate_limit(&mut conn, &customer_id, MAX_MESSAGES_PER_DAY).await? {
         return Err(HeraldError::RateLimited);
     }
 
     // C004: Check queue depth
-    if !queue::check_queue_depth(&mut conn, &customer_id, &endpoint_name, limits.max_queue_depth)
+    if !queue::check_queue_depth(&mut conn, &customer_id, &endpoint_name, MAX_QUEUE_DEPTH)
         .await?
     {
         return Err(HeraldError::QueueFull);
@@ -123,7 +128,7 @@ pub async fn ingest_webhook(
     };
 
     let retention_secs =
-        customer_config.effective_retention_secs(limits.retention.as_secs());
+        customer_config.effective_retention_secs(MAX_RETENTION_SECS);
     queue::enqueue(&mut conn, &customer_id, &msg, retention_secs).await?;
 
     Ok((
@@ -147,20 +152,4 @@ fn serialize_headers(headers: &HeaderMap) -> String {
         }
     }
     serde_json::Value::Object(map).to_string()
-}
-
-/// Look up the tier for a customer. Falls back to Free if unknown.
-async fn lookup_tier(conn: &mut redis::aio::ConnectionManager, customer_id: &str) -> Tier {
-    let tier_str: Option<String> = redis::cmd("GET")
-        .arg(format!("tier:{customer_id}"))
-        .query_async(conn)
-        .await
-        .unwrap_or(None);
-
-    match tier_str.as_deref() {
-        Some("standard") => Tier::Standard,
-        Some("pro") => Tier::Pro,
-        Some("enterprise") => Tier::Enterprise,
-        _ => Tier::Free,
-    }
 }

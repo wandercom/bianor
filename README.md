@@ -112,7 +112,7 @@ cargo build --release -p herald-cli
 - Dead letter queue after configurable retries
 - WebSocket streaming with first-message auth
 - Pluggable storage (Redis, PostgreSQL, SQLite, filesystem)
-- BYOK encryption (Pro tier)
+- BYOK encryption
 - Self-hostable, MIT licensed
 
 ## Ecosystem

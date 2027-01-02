@@ -26,11 +26,11 @@
   affected_components: ["queue_module", "redis"]
 
 - id: C004
-  boundary: "Tier isolation"
-  condition: "Free tier abuse MUST NOT degrade paid tier service"
-  violation: "Free tier load impacts paid tier response times or availability"
+  boundary: "Account isolation"
+  condition: "One account's abuse MUST NOT degrade service for the others"
+  violation: "One account's load impacts other accounts' response times or availability"
   severity: must
-  rationale: "Revenue protection and SLA compliance"
+  rationale: "Accounts share one relay and have the same limits"
   classification_tier: null
   affected_components: ["ingest_module", "queue_module"]
 
@@ -54,10 +54,10 @@
 
 - id: C007
   boundary: "Rate limiting"
-  condition: "Rate limits MUST be enforced at ingestion edge per tier"
-  violation: "Requests exceed tier limits without HTTP 429 response"
+  condition: "Rate limits MUST be enforced at ingestion edge per account"
+  violation: "Requests exceed the account limits without HTTP 429 response"
   severity: must
-  rationale: "Prevents system overload and ensures tier boundaries"
+  rationale: "Prevents system overload and keeps accounts within their limits"
   classification_tier: null
   affected_components: ["ingest_module", "queue_module"]
 
