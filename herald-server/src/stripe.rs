@@ -6,6 +6,7 @@ use crate::billing::parse_tier;
 use crate::config::Config;
 use crate::error::HeraldError;
 
+/// The one client for every call to Stripe, so that connections are reused.
 pub static STRIPE: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
 
 /// Read from Stripe. An error fails the event, so that Stripe delivers it again.

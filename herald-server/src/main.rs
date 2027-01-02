@@ -98,11 +98,14 @@ async fn execute(
                     })?
             }
             Command::PaidAccounts => {
-                for line in billing::paid_accounts(&mut redis, &Config::from_env())
+                let (lines, settled) = billing::paid_accounts(&mut redis, &Config::from_env())
                     .await
-                    .map_err(|_| "failed to compare accounts with Stripe")?
-                {
+                    .map_err(|_| "failed to compare accounts with Stripe")?;
+                for line in lines {
                     println!("{line}");
+                }
+                if !settled {
+                    return Err("some accounts couldn't be compared");
                 }
             }
         }

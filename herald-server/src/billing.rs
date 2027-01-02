@@ -252,7 +252,7 @@ async fn entitled(
                     .filter(|_| subscription["items"]["has_more"] == false)
                     .and_then(|items| items.iter().map(|i| i["price"]["id"].as_str()).collect());
                 let prices = prices
-                    .filter(|prices| !prices.is_empty())
+                    .filter(|prices| !prices.is_empty() && !prices.contains(&""))
                     .ok_or_else(|| unclear("no price of a subscription"))?;
                 let now = ["enterprise", "pro", "standard"]
                     .into_iter()
@@ -267,11 +267,11 @@ async fn entitled(
 }
 
 /// The relay operator's check, which changes nothing: each account with a paid
-/// tier, and the tier that Stripe says is paid for.
+/// tier and the tier that Stripe says is paid for, and whether all of them were settled.
 pub async fn paid_accounts(
     conn: &mut redis::aio::MultiplexedConnection,
     config: &Config,
-) -> Result<Vec<String>, HeraldError> {
+) -> Result<(Vec<String>, bool), HeraldError> {
     let bought = checkouts(config).await?;
     // The client's own iterator ends early on an error, as if that were all.
     let mut keys: Vec<String> = Vec::new();
@@ -292,6 +292,7 @@ pub async fn paid_accounts(
     keys.sort();
     keys.dedup();
     let mut lines = Vec::new();
+    let mut settled = true;
     for key in keys {
         let stored: String = conn.get(&key).await?;
         let customer_id = &key["tier:".len()..];
@@ -300,11 +301,14 @@ pub async fn paid_accounts(
                 Ok(own) => entitled(config, &own).await.map(tier_name),
                 Err(unclear) => Err(unclear),
             }
-            .unwrap_or("something unclear in Stripe");
+            .unwrap_or_else(|_| {
+                settled = false;
+                "something unclear in Stripe"
+            });
             lines.push(format!("{customer_id:?} has {stored} and pays for {paid}"));
         }
     }
-    Ok(lines)
+    Ok((lines, settled))
 }
 
 /// Parse the tier names shared by checkout metadata and the local command.
