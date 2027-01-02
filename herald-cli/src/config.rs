@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
+use std::fmt;
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -29,8 +30,42 @@ struct RawConfig {
     #[serde(default = "default_max_concurrent")]
     max_concurrent: usize,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_handlers")]
     handlers: HashMap<String, Handler>,
+}
+
+fn deserialize_handlers<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashMap<String, Handler>, D::Error> {
+    struct HandlersVisitor;
+
+    impl<'de> de::Visitor<'de> for HandlersVisitor {
+        type Value = HashMap<String, Handler>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a map")
+        }
+
+        fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut handlers = HashMap::new();
+            while let Some(id) = map.next_key::<String>()? {
+                match handlers.entry(id) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(map.next_value()?);
+                    }
+                    Entry::Occupied(entry) => {
+                        return Err(de::Error::custom(format_args!(
+                            "duplicate entry with key {:?}",
+                            entry.key()
+                        )));
+                    }
+                }
+            }
+            Ok(handlers)
+        }
+    }
+
+    deserializer.deserialize_map(HandlersVisitor)
 }
 
 impl TryFrom<RawConfig> for Config {
@@ -218,6 +253,9 @@ impl Config {
             .join("config.yaml")
     }
 }
+
+#[cfg(test)]
+mod handler_id_orders;
 
 #[cfg(test)]
 mod tests {
