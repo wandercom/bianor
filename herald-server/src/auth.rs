@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
-use crate::config::Tier;
 use crate::crypto;
 use crate::error::HeraldError;
 
@@ -19,8 +18,6 @@ use crate::error::HeraldError;
 #[derive(Debug, Clone)]
 pub struct Account {
     pub customer_id: String,
-    pub tier: Tier,
-    pub api_key: String,
     /// Unix seconds when this account was first registered. May be 0
     /// for accounts created before created_at was tracked.
     pub created_at: i64,
@@ -72,19 +69,10 @@ pub async fn lookup_account(
                 .ok_or_else(|| HeraldError::Internal("missing customer_id".into()))?
                 .to_string();
 
-            let tier = match val["tier"].as_str().unwrap_or("free") {
-                "standard" => Tier::Standard,
-                "pro" => Tier::Pro,
-                "enterprise" => Tier::Enterprise,
-                _ => Tier::Free,
-            };
-
             let created_at = val["created_at"].as_i64().unwrap_or(0);
 
             Ok(Account {
                 customer_id,
-                tier,
-                api_key: api_key.to_string(),
                 created_at,
             })
         }
@@ -97,19 +85,10 @@ pub async fn register_account(
     conn: &mut redis::aio::ConnectionManager,
     api_key: &str,
     customer_id: &str,
-    tier: Tier,
     created_at: i64,
 ) -> Result<(), HeraldError> {
-    let tier_str = match tier {
-        Tier::Free => "free",
-        Tier::Standard => "standard",
-        Tier::Pro => "pro",
-        Tier::Enterprise => "enterprise",
-    };
-
     let json = serde_json::json!({
         "customer_id": customer_id,
-        "tier": tier_str,
         "created_at": created_at,
     });
 
@@ -270,7 +249,7 @@ pub struct CustomerConfig {
     /// Encryption mode for message bodies. Default: service.
     #[serde(default)]
     pub encryption: EncryptionMode,
-    /// Retention in days. Capped by tier maximum. Default: tier default.
+    /// Retention in days. Capped by the relay's maximum, which is also the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention_days: Option<u32>,
 }
@@ -285,14 +264,14 @@ impl Default for CustomerConfig {
 }
 
 impl CustomerConfig {
-    /// Resolve effective retention in seconds, capped by tier maximum.
-    pub fn effective_retention_secs(&self, tier_max_secs: u64) -> u64 {
+    /// Resolve effective retention in seconds, capped by the relay's maximum.
+    pub fn effective_retention_secs(&self, max_secs: u64) -> u64 {
         match self.retention_days {
             Some(days) => {
                 let requested = (days as u64) * 86400;
-                requested.min(tier_max_secs)
+                requested.min(max_secs)
             }
-            Option::None => tier_max_secs,
+            Option::None => max_secs,
         }
     }
 }
@@ -514,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn test_effective_retention_uses_tier_max_when_no_override() {
+    fn test_effective_retention_uses_max_when_no_override() {
         let config = CustomerConfig::default();
         assert_eq!(config.effective_retention_secs(7 * 86400), 7 * 86400);
     }
@@ -529,12 +508,11 @@ mod tests {
     }
 
     #[test]
-    fn test_effective_retention_caps_at_tier_max() {
+    fn test_effective_retention_caps_at_max() {
         let config = CustomerConfig {
             encryption: EncryptionMode::Service,
             retention_days: Some(90),
         };
-        // Free tier max is 7 days
         assert_eq!(config.effective_retention_secs(7 * 86400), 7 * 86400);
     }
 }

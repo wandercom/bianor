@@ -25,11 +25,12 @@ use std::path::PathBuf;
 
 const SOURCE_REL: &str = "herald-server/src/config.rs";
 const SYMBOLS: &[&str] = &[
-    "limits",
     "from_env",
     "Config",
-    "TierLimits",
-    "Tier",
+    "MAX_MESSAGES_PER_DAY",
+    "MAX_QUEUE_DEPTH",
+    "MAX_PAYLOAD_BYTES",
+    "MAX_RETENTION_SECS",
 ];
 
 fn workspace_root() -> PathBuf {

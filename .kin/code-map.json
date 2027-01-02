@@ -250,23 +250,6 @@
       }
     },
     {
-      "id": "code-mod-herald-2a77294eadd7",
-      "type": "file",
-      "name": "herald-server/src/billing.rs",
-      "filePath": "herald-server/src/billing.rs",
-      "summary": "Language: Rust | Path: herald-server/src/billing.rs | ~317 lines ## Classes - TierChangeRequest",
-      "tags": [
-        "code",
-        "rust"
-      ],
-      "complexity": 10,
-      "languageNotes": {
-        "language": "Rust",
-        "kindexType": "artifact",
-        "toolTier": "C"
-      }
-    },
-    {
       "id": "code-mod-herald-27d6f17cd15b",
       "type": "file",
       "name": "herald-server/src/routes/register.rs",
@@ -386,23 +369,6 @@
       }
     },
     {
-      "id": "code-sym-herald-6d54d48a8ace",
-      "type": "class",
-      "name": "TierChangeRequest",
-      "filePath": "herald-server/src/billing.rs",
-      "summary": "class TierChangeRequest (herald-server/src/billing.rs:184)",
-      "tags": [
-        "code",
-        "rust"
-      ],
-      "complexity": 1,
-      "languageNotes": {
-        "language": "Rust",
-        "kindexType": "concept",
-        "toolTier": ""
-      }
-    },
-    {
       "id": "code-sym-herald-fb52d1f60460",
       "type": "class",
       "name": "HandlerResult",
@@ -425,40 +391,6 @@
       "name": "Config",
       "filePath": "herald-server/src/config.rs",
       "summary": "class Config (herald-server/src/config.rs:4)",
-      "tags": [
-        "code",
-        "rust"
-      ],
-      "complexity": 1,
-      "languageNotes": {
-        "language": "Rust",
-        "kindexType": "concept",
-        "toolTier": ""
-      }
-    },
-    {
-      "id": "code-sym-herald-4c9b30c3deb0",
-      "type": "class",
-      "name": "Tier",
-      "filePath": "herald-server/src/config.rs",
-      "summary": "class Tier (herald-server/src/config.rs:21)",
-      "tags": [
-        "code",
-        "rust"
-      ],
-      "complexity": 1,
-      "languageNotes": {
-        "language": "Rust",
-        "kindexType": "concept",
-        "toolTier": ""
-      }
-    },
-    {
-      "id": "code-sym-herald-13ef3e73b28b",
-      "type": "class",
-      "name": "TierLimits",
-      "filePath": "herald-server/src/config.rs",
-      "summary": "class TierLimits (herald-server/src/config.rs:29)",
       "tags": [
         "code",
         "rust"
@@ -1209,34 +1141,6 @@
       "weight": 0.5
     },
     {
-      "source": "code-mod-herald-2a77294eadd7",
-      "target": "code-mod-herald-cff36a9fa57b",
-      "type": "depends_on",
-      "direction": "outbound",
-      "weight": 0.5
-    },
-    {
-      "source": "code-mod-herald-2a77294eadd7",
-      "target": "code-mod-herald-f27185e19e45",
-      "type": "depends_on",
-      "direction": "outbound",
-      "weight": 0.5
-    },
-    {
-      "source": "code-mod-herald-2a77294eadd7",
-      "target": "code-mod-herald-f2013e79e6a0",
-      "type": "depends_on",
-      "direction": "outbound",
-      "weight": 0.5
-    },
-    {
-      "source": "code-mod-herald-2a77294eadd7",
-      "target": "code-mod-herald-681a3161ed45",
-      "type": "depends_on",
-      "direction": "outbound",
-      "weight": 0.5
-    },
-    {
       "source": "code-mod-herald-27d6f17cd15b",
       "target": "code-mod-herald-cff36a9fa57b",
       "type": "depends_on",
@@ -1370,13 +1274,6 @@
       "weight": 0.6
     },
     {
-      "source": "code-sym-herald-6d54d48a8ace",
-      "target": "code-mod-herald-2a77294eadd7",
-      "type": "contains",
-      "direction": "outbound",
-      "weight": 0.6
-    },
-    {
       "source": "code-sym-herald-fb52d1f60460",
       "target": "code-mod-herald-c324ac487c0d",
       "type": "contains",
@@ -1385,20 +1282,6 @@
     },
     {
       "source": "code-sym-herald-2f40ecde1b62",
-      "target": "code-mod-herald-c58a1cb09a75",
-      "type": "contains",
-      "direction": "outbound",
-      "weight": 0.6
-    },
-    {
-      "source": "code-sym-herald-4c9b30c3deb0",
-      "target": "code-mod-herald-c58a1cb09a75",
-      "type": "contains",
-      "direction": "outbound",
-      "weight": 0.6
-    },
-    {
-      "source": "code-sym-herald-13ef3e73b28b",
       "target": "code-mod-herald-c58a1cb09a75",
       "type": "contains",
       "direction": "outbound",
@@ -1655,7 +1538,6 @@
       "description": "Kindex-inferred core layer.",
       "nodeIds": [
         "code-mod-herald-1b2a3bb402c7",
-        "code-mod-herald-2a77294eadd7",
         "code-mod-herald-467c4e609449",
         "code-mod-herald-4e2c3a83dac7",
         "code-mod-herald-64ef24ed1e56",
@@ -1680,7 +1562,6 @@
         "code-sym-herald-05116a24e374",
         "code-sym-herald-058eb15730a4",
         "code-sym-herald-0bae3c22983b",
-        "code-sym-herald-13ef3e73b28b",
         "code-sym-herald-1768fe6c1197",
         "code-sym-herald-1d65ef25ca9e",
         "code-sym-herald-21e8bc9e1d10",
@@ -1688,7 +1569,6 @@
         "code-sym-herald-32c785bffdd1",
         "code-sym-herald-3d01679f9679",
         "code-sym-herald-47c95e14d342",
-        "code-sym-herald-4c9b30c3deb0",
         "code-sym-herald-501cae7a44a5",
         "code-sym-herald-527c31381ac2",
         "code-sym-herald-5664c58cfa6d",
@@ -1696,7 +1576,6 @@
         "code-sym-herald-5c59a69e1512",
         "code-sym-herald-62b1973c1ff5",
         "code-sym-herald-6784c029c7d0",
-        "code-sym-herald-6d54d48a8ace",
         "code-sym-herald-8c8f1271b4ff",
         "code-sym-herald-a301e313ed03",
         "code-sym-herald-a536419de59c",
@@ -1738,7 +1617,6 @@
       "description": "Review 15 node(s) in the Core layer.",
       "nodeIds": [
         "code-mod-herald-1b2a3bb402c7",
-        "code-mod-herald-2a77294eadd7",
         "code-mod-herald-467c4e609449",
         "code-mod-herald-4e2c3a83dac7",
         "code-mod-herald-64ef24ed1e56",
@@ -1763,7 +1641,6 @@
         "code-sym-herald-05116a24e374",
         "code-sym-herald-058eb15730a4",
         "code-sym-herald-0bae3c22983b",
-        "code-sym-herald-13ef3e73b28b",
         "code-sym-herald-1768fe6c1197",
         "code-sym-herald-1d65ef25ca9e",
         "code-sym-herald-21e8bc9e1d10",
@@ -1771,7 +1648,6 @@
         "code-sym-herald-32c785bffdd1",
         "code-sym-herald-3d01679f9679",
         "code-sym-herald-47c95e14d342",
-        "code-sym-herald-4c9b30c3deb0",
         "code-sym-herald-501cae7a44a5",
         "code-sym-herald-527c31381ac2",
         "code-sym-herald-5664c58cfa6d",
@@ -1779,7 +1655,6 @@
         "code-sym-herald-5c59a69e1512",
         "code-sym-herald-62b1973c1ff5",
         "code-sym-herald-6784c029c7d0",
-        "code-sym-herald-6d54d48a8ace",
         "code-sym-herald-8c8f1271b4ff",
         "code-sym-herald-a301e313ed03",
         "code-sym-herald-a536419de59c",

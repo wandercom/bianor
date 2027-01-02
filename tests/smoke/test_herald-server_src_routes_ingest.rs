@@ -27,7 +27,6 @@ const SOURCE_REL: &str = "herald-server/src/routes/ingest.rs";
 const SYMBOLS: &[&str] = &[
     "ingest_webhook",
     "serialize_headers",
-    "lookup_tier",
 ];
 
 fn workspace_root() -> PathBuf {
