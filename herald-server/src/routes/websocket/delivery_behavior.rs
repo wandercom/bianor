@@ -23,25 +23,23 @@ fn service_message() -> queue::Message {
     }
 }
 
-fn serialized_delivery(msg: &queue::Message, include_headers: bool) -> Value {
-    let frame = delivery_frame(&KEY, msg, None, include_headers).unwrap();
+fn serialized_delivery(msg: &queue::Message) -> Value {
+    let frame = delivery_frame(&KEY, msg, None).unwrap();
     serde_json::to_value(frame).unwrap()
 }
 
 #[test]
-fn delivery_preserves_metadata_and_respects_header_access() {
+fn delivery_preserves_metadata_and_headers() {
     let msg = service_message();
-    let mut expected = json!({
+    let expected = json!({
         "type": "message",
         "message_id": format!("msg_{RAW_ID}"),
         "received_at": 1_700_000_123,
         "deliver_count": 3,
-        "body": "aGVsbG8="
+        "body": "aGVsbG8=",
+        "headers": {"x-event": "created"}
     });
-    assert_eq!(serialized_delivery(&msg, false), expected);
-
-    expected["headers"] = json!({"x-event": "created"});
-    assert_eq!(serialized_delivery(&msg, true), expected);
+    assert_eq!(serialized_delivery(&msg), expected);
 }
 
 #[test]
@@ -55,7 +53,7 @@ fn missing_or_unreadable_headers_are_omitted_without_losing_the_body() {
         Some(encrypted_headers(b"{")),
     ] {
         msg.headers = headers;
-        let frame = serialized_delivery(&msg, true);
+        let frame = serialized_delivery(&msg);
         assert_eq!(frame["body"], "aGVsbG8=");
         assert!(frame.get("headers").is_none(), "{frame}");
     }
@@ -65,7 +63,7 @@ fn missing_or_unreadable_headers_are_omitted_without_losing_the_body() {
 fn damaged_service_body_suppresses_delivery() {
     let mut msg = service_message();
     *msg.body.last_mut().unwrap() ^= 1;
-    assert!(delivery_frame(&KEY, &msg, None, true).is_none());
+    assert!(delivery_frame(&KEY, &msg, None).is_none());
 }
 
 #[test]
@@ -78,10 +76,10 @@ fn empty_plaintext_is_delivered_only_when_explicitly_stored() {
         ..service_message()
     };
     // Invalid Base64 and missing storage both yield empty bytes in the queue.
-    assert!(delivery_frame(&KEY, &msg, Some("!!!"), false).is_none());
-    assert!(delivery_frame(&KEY, &msg, None, false).is_none());
+    assert!(delivery_frame(&KEY, &msg, Some("!!!")).is_none());
+    assert!(delivery_frame(&KEY, &msg, None).is_none());
 
-    let frame = delivery_frame(&KEY, &msg, Some(""), false).unwrap();
+    let frame = delivery_frame(&KEY, &msg, Some("")).unwrap();
     let json = serde_json::to_value(frame).unwrap();
     assert_eq!(json["type"], "message");
     assert_eq!(json["body"], "");

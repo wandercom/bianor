@@ -41,7 +41,7 @@ field_hints:
     rationale: "API keys provide system access and require encryption plus audit"
   
   - backend_owner: "redis"
-    field_description: "Rate limit configurations and current usage counters per tier"
+    field_description: "Rate limit configurations and current usage counters per account"
     likely_classification: COMPLIANCE
     likely_annotations: ["audit_field", "immutable"]
     rationale: "Rate limits enforce SLA compliance and require audit trail"

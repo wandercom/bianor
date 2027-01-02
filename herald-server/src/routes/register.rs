@@ -10,7 +10,6 @@ use serde_json::json;
 use subtle::ConstantTimeEq;
 
 use crate::auth::{self, CustomerConfig, IngestAuth};
-use crate::config::Tier;
 use crate::error::HeraldError;
 use crate::queue;
 use crate::state::AppState;
@@ -30,7 +29,7 @@ pub struct RegisterRequest {
 
 /// Reserved customer_ids that would collide with top-level routes or look
 /// like service identifiers. Kept lowercase; matched after validation.
-const RESERVED_CUSTOMER_IDS: &[&str] = &[
+pub const RESERVED_CUSTOMER_IDS: &[&str] = &[
     "account", "ack", "admin", "api", "billing", "dlq", "docs", "endpoints",
     "health", "heartbeat", "login", "logout", "messages", "nack", "queue",
     "register", "root", "stream", "stripe", "system", "www",
@@ -120,8 +119,7 @@ pub async fn register(
     let created_at = queue::now_seconds();
 
     // Register the account
-    auth::register_account(&mut conn, &api_key, &body.customer_id, Tier::Free, created_at)
-        .await?;
+    auth::register_account(&mut conn, &api_key, &body.customer_id, created_at).await?;
 
     // Store reverse mapping for idempotency
     let _: () = redis::cmd("SET")
